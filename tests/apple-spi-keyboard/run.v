@@ -13,7 +13,7 @@ const original_revision = 'fb74d12ab3ac2510500fbd3393f3374864d23967'
 const hardware_only = ['kernel_read32', 'kernel_write32', 'kernel_now_us', 'kernel_delay_us',
 	'vinix_apple_spi_keyboard_init']
 const quiet = ['-Wno-unused-function', '-Wno-unused-parameter', '-Wno-unused-label',
-	'-Wno-unused-variable', '-Wno-int-to-pointer-cast', '-fwrapv', '-fno-strict-aliasing']
+	'-Wno-unused-variable', '-fwrapv', '-fno-strict-aliasing']
 
 struct Config {
 	root        string
@@ -137,8 +137,8 @@ fn (c Config) audit(path string, nm string) !json2.Any {
 }
 
 fn (c Config) fixture(kind string, output string, arch string, features []string) ! {
-	mut argv := [c.path('tests/apple-spi-keyboard/compile-fixture'), '--kind', kind, '--arch',
-		arch, '--entry']
+	mut argv := [c.path('tests/apple-spi-keyboard/compile-fixture'), '--kind', kind,
+		'--arch', arch, '--entry']
 	argv << features
 	argv << output
 	c.inherited(argv)!
@@ -208,8 +208,8 @@ fn (c Config) execute() ! {
 	receipt['source_hashes'] = source_hashes
 	receipt['host_provider'] = applehost.copy_provider(c.root, c.output('spicore'), 'spi', false, c.host_arch == 'arm64')!
 	applehost.generate(c.output('spicore'), c.output('core.c'), c.host_arch, ['nofloat'])!
-	c.inherited([c.path('tests/apple-ans/compile-fixture'), '--kind', 'platform', '--arch',
-		c.host_arch, c.output('platform.c')])!
+	c.inherited([c.path('tests/apple-ans/compile-fixture'), '--kind', 'platform',
+		'--arch', c.host_arch, c.output('platform.c')])!
 	quotes := ['-iquote', here, '-iquote', c.path('kernel/c'), '-iquote', c.path('tests/apple-ans'),
 		'-iquote', c.path('tests/apple-spi-touchpad')]
 	mut common := [hosttest.env_default('CC', 'clang')]
@@ -217,7 +217,7 @@ fn (c Config) execute() ! {
 		common << ['-arch', if c.host_arch == 'arm64' { 'arm64' } else { 'x86_64' }]
 	}
 	common << ['-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-		'-fno-omit-frame-pointer', '-include', c.path('tests/apple-spi-keyboard/v3_compat.h')]
+		'-fno-omit-frame-pointer']
 	for name in ['core', 'platform'] {
 		mut argv := common.clone()
 		argv << quiet
@@ -271,8 +271,8 @@ fn (c Config) execute() ! {
 	applehost.generate(c.output('native/spicore'), c.output('core-native.c'), arch, ['nofloat'])!
 	c.fixture(c.suite, c.output('fixture-native.c'), arch, ['--guest'])!
 	c.fixture(c.suite, c.output('reference-entry.c'), arch, ['--guest', '--reference'])!
-	c.inherited([c.path('tests/apple-ans/compile-fixture'), '--kind', 'platform', '--arch', arch,
-		c.output('platform-native.c')])!
+	c.inherited([c.path('tests/apple-ans/compile-fixture'), '--kind', 'platform',
+		'--arch', arch, c.output('platform-native.c')])!
 	mut cc := []string{}
 	if c.arch == 'aarch64' {
 		sysroot := c.path('build-aarch64-userland/sysroot')
@@ -286,10 +286,7 @@ fn (c Config) execute() ! {
 	} else {
 		cc = [hosttest.env_default('CC_AMD64', '/opt/homebrew/Cellar/musl-cross/0.9.11/libexec/bin/x86_64-linux-musl-gcc')]
 	}
-	// V emits calls to v3_aligned_memdup before its own prelude definition in
-	// some host-tool builds; declare it early so strict C hosts accept them.
-	flags := join(['-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-include',
-		c.root + '/tests/apple-spi-keyboard/v3_compat.h'], quotes)
+	flags := join(['-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror'], quotes)
 	mut imports := map[string]json2.Any{}
 	for name in ['core-native', 'fixture-native', 'reference-entry', 'platform-native'] {
 		mut extra := if name == 'core-native' {
@@ -320,7 +317,7 @@ fn (c Config) execute() ! {
 			init,
 		]))!
 		command := applehost.guest_command(c.root, init, c.arch, c.kernel, c.guest + '-' + variant, '3600', lines(expected, true), ['SPI FIXTURE FAIL'])
-		json_write(c.output(variant + '-native-inputs.json'), json2.Any({
+	json_write(c.output(variant + '-native-inputs.json'), json2.Any({
 			'arch':          json2.Any(c.arch)
 			'provider':      json2.Any(native_provider)
 			'imports':       json2.Any(imports)
