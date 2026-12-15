@@ -11,6 +11,10 @@ import event.eventstruct
 import time
 import errno
 
+#include <stdio.h>
+
+fn C.printf_benchmark(charptr, ...voidptr) i32
+
 // The most descriptors a process may have: Linux's nr_open, and the hard
 // RLIMIT_NOFILE a process starts with. Its table starts with initial_fds
 // slots and grows as descriptors past them are made (file.grow_fd_table), so
@@ -70,6 +74,9 @@ pub mut:
 	policy        int = sched_other
 	priority      int // 1..99 under SCHED_FIFO/RR, 0 under every other policy
 	reset_on_fork bool
+	// Linux utilization hints, in units of 1/1024 of the largest CPU.
+	util_min u32
+	util_max u32 = 1024
 	// SCHED_DEADLINE, all in nanoseconds: at most `dl_runtime` of CPU every
 	// `dl_period`, to be finished `dl_deadline` after the period opens.
 	dl_runtime  u64
@@ -85,7 +92,11 @@ pub mut:
 }
 
 pub fn (s &SchedParams) is_realtime() bool {
-	return s.policy == sched_fifo || s.policy == sched_rr || s.policy == sched_deadline
+	return sched_policy_is_realtime(s.policy)
+}
+
+pub fn sched_policy_is_realtime(policy int) bool {
+	return policy == sched_fifo || policy == sched_rr || policy == sched_deadline
 }
 
 // Is this thread scheduled by something other than its turn? SCHED_BATCH is
@@ -185,11 +196,37 @@ pub fn default_rlimits() [rlimit_nlimits]RLimit {
 		cur: 8 * 1024 * 1024
 		max: rlim_infinity
 	}
+	// Persistent register dumps require an explicit soft limit.
+	limits[rlimit_core].cur = 0
 	limits[rlimit_nproc] = RLimit{
 		cur: max_pid - 1
 		max: max_pid - 1
 	}
+	// No real-time priority without privilege, as on Linux: a process that
+	// could make itself SCHED_FIFO could keep a processor from everyone
+	// else. CAP_SYS_NICE authorizes privileged callers (may_set_sched_params).
+	limits[rlimit_rtprio] = RLimit{}
+	// Nice increases require explicit resource admission or CAP_SYS_NICE.
+	limits[rlimit_nice] = RLimit{}
+	// Linux's MQ_BYTES_MAX: what one user's POSIX message queues may reserve.
+	limits[rlimit_msgqueue] = RLimit{
+		cur: 819200
+		max: 819200
+	}
 	return limits
+}
+
+pub struct NumaPolicy {
+pub:
+	mode i32
+	home_node i32 = -1
+	mask u64
+}
+
+pub struct NumaInterleaveCursor {
+pub mut:
+	node i32 = -1
+	remaining u8
 }
 
 pub struct Process {
@@ -216,6 +253,9 @@ pub mut:
 	// makes a just-created process indistinguishable from the zero value a
 	// caller compares against, which breaks runc's hasInit() check.
 	start_time_ticks         u64
+	// Unique across PID reuse. GPU completions can outlive their submitter.
+	accounting_id            u64
+	gpu_time_ns              u64 // protected by the process-table lock
 	pagemap                  &memory.Pagemap = unsafe { nil }
 	thread_stack_top         u64
 	// The top of the stack exec gave the program's first thread, which
@@ -226,12 +266,18 @@ pub mut:
 	saved_auxv []u8
 	threads                  []&Thread
 	threads_lock             klock.Lock
+	// Kernel-only lease chain; protected by threads_lock and preserved by exec.
+	workload_lease &WorkloadLease = unsafe { nil }
 	fds_lock                 klock.Lock
 	rlimits_lock             klock.Lock
 	// The descriptor table, initial_fds entries allocated with the process,
 	// grown under fds_lock, and freed when it is reaped. Held inline it made
 	// every process 10 KiB, which the allocator rounds up to four pages.
 	fds                      []voidptr
+	// file.FdReservation nodes borrowed from active callers, under fds_lock.
+	// Reservations occupy numbers but never expose a descriptor to lookup,
+	// close, fork snapshots or /proc. New processes start with an empty chain.
+	fds_reserved             voidptr
 	children                 []&Process
 	children_lock            klock.Lock
 	// All child state changes wake every waiter regardless of child count.
@@ -250,16 +296,38 @@ pub mut:
 	wait_stop_signal        int
 	wait_stop_epoch         u64
 	wait_continue_epoch     u64
+	// Explicit parent tracing shares job_lock with wait publication. A stop
+	// borrows immutable registers and signal info on the stopped thread's stack.
+	tracer_id               u64
+	trace_stop              voidptr
+	trace_wait_code         int
+	trace_generation        u64
+	trace_wait_epoch        u64
+	trace_exec_tid          i32
+	trace_options           u32
 	wait_exit_ready         bool
 	wait_busy               bool
 	wait_reaped             bool
 	child_generation        u64
 	child_waiters           voidptr
+	// Ordinary process-directed signals remain claimable by any sibling.
+	// Thread-directed signals and POSIX timer metadata stay on their Thread.
+	shared_pending_signals u64
+	// Senders of the pending process-directed signals in shared_signal_sent,
+	// valid only while the signal is pending. See SignalSource.
+	shared_signal_sent    u64
+	shared_signal_sources [64]SignalSource
 	mmap_anon_non_fixed_base u64
-	// Program break. It gets its own arena so that growing it can never run
-	// into the anonymous mmap region or the thread stacks.
-	brk_base          u64
-	brk_current       u64
+	// A vfork parent pins this object until its child releases the old map.
+	// The completion flag also handles a wake before the parent starts waiting.
+	vfork_pending bool
+	vfork_done eventstruct.Event
+	// sched's ITIMER_REAL list lock protects all of these inline timer fields.
+	itimer_previous &Process = unsafe { nil }
+	itimer_next &Process = unsafe { nil }
+	itimer_linked bool
+	itimer_deadline_us u64
+	itimer_interval_us u64
 	current_directory voidptr
 	current_mount     lib.MountContext
 	fs_lock           klock.Lock
@@ -296,8 +364,17 @@ pub mut:
 	// Linux PR_SET_DUMPABLE governs access to process layout as well as any
 	// future core writer. An ordinary new program starts dumpable.
 	dumpable u32 = 1
-	// A parent may no longer change its child's process group after exec.
-	did_exec u32
+	// Linux gives a process a SysV semaphore undo list the first time it creates
+	// a thread with CLONE_SYSVSEM, as both libcs' pthread_create do. Vinix keeps
+	// no undo lists (semop refuses SEM_UNDO), but kcmp(KCMP_SYSVSEM) reports
+	// whether one would exist. A fork child starts without one.
+	sysvsem_undo bool
+	// Whether the program this process runs was given a fixed layout: exec
+	// decides it from ADDR_NO_RANDOMIZE in the exec'ing thread's personality,
+	// and fork keeps it. Later mmap hints and the first break follow it.
+	layout_fixed bool
+	// Changes when exec commits. Zero also allows a parent to set the group.
+	exec_count u64
 	stack_policy_mode u32
 	stack_policy_violations u64
 	// The immutable syscall table is shared by fork children; this lock pins
@@ -319,6 +396,9 @@ pub mut:
 	gid     u32
 	egid    u32
 	sgid    u32
+	// The filesystem ids, which follow euid and egid; see fsuid.v.
+	fsuid u32
+	fsgid u32
 	groups  []u32
 	rlimits [rlimit_nlimits]RLimit
 	// Creation mask inherited across fork and preserved by exec.
@@ -346,6 +426,8 @@ pub mut:
 	disk_write_bytes u64
 	net_recv_bytes u64
 	net_send_bytes u64
+	event_wakeups u64
+	idle_dispatches u64
 	// Serializes per-thread accounting and the shared CPU timers, including
 	// simultaneous ticks from threads running on different CPUs.
 	cpu_lock klock.Lock
@@ -361,18 +443,14 @@ pub mut:
 	children_usage UsageCounters
 	peak_rss_bytes u64
 	children_peak_rss_bytes u64
-	// POSIX nice value. The scheduler scales this process' timeslices from
-	// -20 (highest normal priority) through 19 (lowest).
+	// Initial nice value for fresh tasks. Individual tasks keep their own
+	// override, from -20 (highest normal priority) through 19 (lowest).
 	nice int
-	// NUMA memory policy, from set_mempolicy(2) and mbind(2). Zero is
-	// MPOL_DEFAULT: an anonymous page comes from the node the faulting thread
-	// is running on. Inherited across fork and preserved by exec, as on Linux.
-	mempolicy_mode     int
-	mempolicy_nodemask u64
-	// Where MPOL_INTERLEAVE is up to. It lives on the process so that its
-	// threads interleave together instead of each starting from node zero.
-	mempolicy_interleave u64
-
+	// Linux retains the leader as a zombie until wait reaps the process.
+	// Our thread slot is released earlier; priority operations retain only
+	// these scalars, protected by the process table lock.
+	retired_leader_nice int
+	leader_nice_retired bool
 	// Container state; see container.v. The directory absolute paths start
 	// from (nil means the system root), the namespaces this process is in,
 	// its capability sets and its cgroup.
@@ -383,11 +461,16 @@ pub mut:
 	caps            Capabilities
 	mac_domain     u32
 	mac_next_domain u32
-	no_new_privs    bool
-	// The seccomp programs a process has installed, newest first, and
-	// whether it is in strict mode instead; see seccomp.v.
-	seccomp_mode    int
-	seccomp         &SeccompFilter = unsafe { nil }
+	// Diagnostic copy of the leader's flag, retained after its Thread retires.
+	// Live prctl, inheritance and exec authorization use only Thread state.
+	leader_no_new_privs u32
+	// Who logged in, and which login this is; see login.v.
+	login_uid       u32 = 0xffffffff
+	login_session   u32
+	// Diagnostic leader state retained after its Thread retires. These scalar
+	// snapshots own no filter; live enforcement/inheritance uses Thread state.
+	leader_seccomp_mode u32
+	leader_seccomp_filters int
 	child_subreaper bool
 	pdeathsig       int
 	cgroup          voidptr
@@ -416,6 +499,14 @@ pub mut:
 	// x86: the LDT modify_ldt(2) gave the process, a sched.Ldt, or nil.
 	// Changed under sched's ldt_lock; see sched/segments_amd64.v.
 	ldt voidptr
+}
+
+// The caller owns a live thread and its process (a running syscall/IRQ or a
+// process-table/list borrow). Pending bits are atomically claimed at dispatch.
+pub fn pending_signals(t &Thread) u64 {
+	private := katomic.load(&t.pending_signals)
+	if t.process == unsafe { nil } { return private }
+	return private | katomic.load(&t.process.shared_pending_signals)
 }
 
 // Read-mostly limits are naturally aligned u64s.  Writers serialize complete
@@ -561,6 +652,8 @@ fn find_free_id() ?int {
 	return none
 }
 
+__global last_accounting_id u64
+
 pub fn allocate_pid(process &Process) ?int {
 	pid_lock.acquire()
 	defer {
@@ -570,6 +663,8 @@ pub fn allocate_pid(process &Process) ?int {
 	i := find_free_id()?
 	processes[i] = unsafe { process }
 	mut p := unsafe { process }
+	last_accounting_id++
+	p.accounting_id = last_accounting_id
 	if p.start_time_ticks == 0 {
 		// USER_HZ is 100 on aarch64 Linux, so a tick is 10 ms. The value only
 		// has to be non-zero and stable per process; tick-granularity
@@ -609,6 +704,10 @@ pub fn free_pid(pid int) {
 
 	mut reaped := processes[pid]
 	if reaped != unsafe { nil } { reap_pidfd_locked(mut reaped) }
+	if reaped != unsafe { nil } {
+		directory_releasing(reaped.root_directory)
+		directory_releasing(reaped.current_directory)
+	}
 	release_process_number(reaped)
 	processes[pid] = unsafe { nil }
 	remember_released_id(pid)
@@ -663,7 +762,8 @@ __global (
 	reaped_waiters &Process = unsafe { nil }
 )
 
-// Acquired under children_lock, or from an existing reference.
+// Acquired under children_lock or the process-table lock, or from an existing
+// reference. A table lookup must pin before dropping the table lock.
 pub fn pin_process(p &Process) {
 	mut process := unsafe { p }
 	katomic.inc(mut &process.wait_pins)
@@ -747,7 +847,7 @@ pub fn pin_next_group_member(pgid int, sid int, after int) &Process {
 
 // free_process_memory frees a reaped process and what only it owned. Its
 // descriptors, address space, unveil set, namespaces and pid went at exit and
-// reap; its seccomp filters and cgroup are shared and stay.
+// reap; each Thread releases its seccomp reference at final reclamation.
 fn free_process_memory(p &Process) {
 	mut process := unsafe { p }
 	syscall_policy_reset(mut process)
@@ -775,6 +875,7 @@ fn free_process_memory(p &Process) {
 fn release_thread_slot(tid int) {
 	t := threads_by_tid[tid]
 	if t != unsafe { nil } {
+		retire_leader_nice_locked(t)
 		adjust_policy_count(t.sched.is_special(), false)
 		release_thread_number(t)
 		mut released := unsafe { t }
@@ -923,6 +1024,11 @@ fn bind_tid_locked(tid int, thrd &Thread) bool {
 		}
 	}
 	if !reserve_cgroup_task(mut charged, replacing) { return false }
+	if thrd.process != unsafe { nil } && tid == thrd.process.pid {
+		// Exec replaces the old leader with a live task at the same PID.
+		mut owner := thrd.process
+		owner.leader_nice_retired = false
+	}
 	threads_by_tid[tid] = unsafe { thrd }
 	adjust_policy_count(false, thrd.sched.is_special())
 	return true
@@ -957,7 +1063,7 @@ pub fn thread_affinity(tid int) ?u64 {
 	if !mac_peer_allowed(current_thread().process, t.process) {
 		errno.set(errno.eperm); return none
 	}
-	return t.affinity_mask
+	return katomic.load(&t.affinity_mask)
 }
 
 pub fn set_thread_affinity(tid int, mask u64) bool {
@@ -975,7 +1081,7 @@ pub fn set_thread_affinity(tid int, mask u64) bool {
 	if !mac_peer_allowed(current_thread().process, t.process) {
 		errno.set(errno.eperm); return false
 	}
-	t.affinity_mask = mask
+	katomic.store(mut &t.affinity_mask, mask)
 	// Forget which memory node this thread was at home on. The scheduler looks
 	// for threads whose home node matches the CPU it is picking for before it
 	// will take any thread at all, so a thread pinned to the CPUs of a
@@ -983,7 +1089,7 @@ pub fn set_thread_affinity(tid int, mask u64) bool {
 	// scan by any thread already at home there -- for ever. The next CPU to run
 	// it claims it again, which is the right answer anyway: a thread told to run
 	// somewhere else does not belong where it used to be.
-	t.numa_node = -1
+	katomic.store(mut &t.numa_node, -1)
 	return true
 }
 
@@ -1010,6 +1116,10 @@ pub fn thread_sched_params(tid int) ?SchedParams {
 // started one yet, and one leaving SCHED_DEADLINE owes nothing to a period it
 // is no longer in.
 pub fn set_thread_sched_params(tid int, params SchedParams) bool {
+	return set_thread_sched_params_with_util(tid, params, false)
+}
+
+pub fn set_thread_sched_params_with_util(tid int, params SchedParams, change_util bool) bool {
 	if tid <= 0 || tid >= max_pid {
 		errno.set(errno.esrch)
 		return false
@@ -1026,11 +1136,16 @@ pub fn set_thread_sched_params(tid int, params SchedParams) bool {
 	}
 	was_special := t.sched.is_special()
 	mut next := params
+	if !change_util { next.util_min = t.sched.util_min; next.util_max = t.sched.util_max }
 	next.dl_budget_ns = 0
 	next.dl_period_end = 0
 	next.dl_abs_deadline = 0
 	t.sched = next
+	$if amd64 && linuxkpi ? {
+		katomic.store(mut &t.linuxkpi_policy, u32(next.policy))
+	}
 	adjust_policy_count(was_special, next.is_special())
+	refresh_priority_donations()
 	return true
 }
 
@@ -1098,16 +1213,15 @@ fn command_name_bounds(name string) (int, int) {
 	return start, end
 }
 
-// The real, effective, saved and filesystem ids of a status Uid: or Gid: line;
-// the filesystem id is the effective one here.
-fn add_id_fields(mut text lib.Text, real u32, effective u32, saved u32) {
+// The real, effective, saved and filesystem ids of a status Uid: or Gid: line.
+fn add_id_fields(mut text lib.Text, real u32, effective u32, saved u32, filesystem u32) {
 	text.add_unsigned(u64(real))
 	text.add_byte(`\t`)
 	text.add_unsigned(u64(effective))
 	text.add_byte(`\t`)
 	text.add_unsigned(u64(saved))
 	text.add_byte(`\t`)
-	text.add_unsigned(u64(effective))
+	text.add_unsigned(u64(filesystem))
 }
 
 fn add_command_name(mut text lib.Text, name string) {
@@ -1115,6 +1229,83 @@ fn add_command_name(mut text lib.Text, name string) {
 	for i in start .. end {
 		text.add_byte(name[i])
 	}
+}
+
+// Borrowed under the table lock; PR_SET_NAME uses that lock when replacing
+// either string. An explicit empty name differs from an unnamed task.
+fn selected_command_bounds(process &Process, task &Thread) (string, int, int) {
+	if task != unsafe { nil } && task.comm_named {
+		return task.comm, 0, task.comm.len
+	}
+	start, end := command_name_bounds(process.name)
+	return process.name, start, end
+}
+
+fn add_task_command(mut text lib.Text, process &Process, task &Thread, escaped bool) {
+	name, start, end := selected_command_bounds(process, task)
+	limit := if end - start > 15 { start + 15 } else { end }
+	for i in start .. limit {
+		if escaped && name[i] == `\n` { text.add('\\n') }
+		else if escaped && name[i] == `\\` { text.add('\\\\') }
+		else { text.add_byte(name[i]) }
+	}
+}
+
+// The caller supplies a zeroed 16-byte stack buffer and copies it to userspace
+// after this snapshot releases the table lock. No borrowed bytes escape.
+pub fn copy_current_command(destination voidptr) {
+	lock_table()
+	defer { unlock_table() }
+	task := current_thread()
+	copy_command(task.process, task, destination)
+}
+
+// A scalar reference to a process and its PID numbers. The budget generation
+// is unique per userspace process and remains stable through exec and reap.
+pub struct ProcessIdentity {
+	pid int
+	generation u64
+	pid_namespace u64
+	local_pid int
+}
+
+pub fn process_identity(process &Process) ProcessIdentity {
+	ns := process.numbered_in
+	return ProcessIdentity{
+		pid: process.pid
+		generation: process.kernel_owner.generation
+		pid_namespace: if ns == unsafe { nil } { u64(0) } else { ns.id }
+		local_pid: process.ns_pid
+	}
+}
+
+// Translate the PID for the caller and the UID for user_namespace.
+// Copy the command if this exact process is still in the table. The caller
+// supplies 16 zeroed bytes.
+pub fn copy_process_identity(identity ProcessIdentity, user_namespace &Namespace, destination voidptr) (int, u32, bool) {
+	lock_table()
+	defer { unlock_table() }
+	viewer := current_thread().process
+	ns := viewer.numbered_in
+	pid := if !numbers_own(ns) {
+		identity.pid
+	} else if ns.id == identity.pid_namespace {
+		identity.local_pid
+	} else {
+		0
+	}
+	process := process_at(identity.pid)
+	if process == unsafe { nil } || process.kernel_owner.generation != identity.generation {
+		return pid, visible_id(user_namespace, 0, false), false
+	}
+	copy_command(process, threads_by_tid[identity.pid], destination)
+	return pid, visible_id(user_namespace, process.euid, false), true
+}
+
+fn copy_command(process &Process, task &Thread, destination voidptr) {
+	name, start, end := selected_command_bounds(process, task)
+	limit := if end - start > 15 { start + 15 } else { end }
+	for i in start .. limit { unsafe { (&u8(destination))[i - start] = name[i] } }
 }
 
 // The program a process is running, as an absolute path. Empty when the kernel
@@ -1139,7 +1330,7 @@ pub fn process_command(pid int) string {
 	// Formatting helpers borrow this builder; str() returns independent owned bytes.
 	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
 	unsafe { *text = lib.new_text(32) }
-	add_command_name(mut text, process.name)
+	add_task_command(mut text, process, threads_by_tid[pid], false)
 	return text.str()
 }
 
@@ -1148,21 +1339,16 @@ pub fn process_command(pid int) string {
 pub fn thread_command(pid int, tid int) string {
 	lock_table()
 	defer { unlock_table() }
-	mut process := process_at(pid)
+	process := process_at(pid)
 	if process == unsafe { nil } {
 		return ''
 	}
-	process.threads_lock.acquire()
-	for t in process.threads {
-		if t.tid == tid && t.comm.len > 0 {
-			name := t.comm.clone()
-			process.threads_lock.release()
-			return name
-		}
-	}
-	process.threads_lock.release()
-	mut text := lib.new_text(32)
-	add_command_name(mut text, process.name)
+	if tid <= 0 || tid >= max_pid { return '' }
+	task := threads_by_tid[tid]
+	if task == unsafe { nil } || voidptr(task.process) != voidptr(process) { return '' }
+	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
+	unsafe { *text = lib.new_text(32) }
+	add_task_command(mut text, process, task, false)
 	return text.str()
 }
 
@@ -1187,7 +1373,8 @@ pub fn process_limits_text(pid int) string {
 	limits := process.rlimits
 	unlock_table()
 
-	mut text := lib.new_text(1500)
+	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
+	unsafe { *text = lib.new_text(1500) }
 	add_column(mut text, 'Limit', 26)
 	add_column(mut text, 'Soft Limit', 21)
 	add_column(mut text, 'Hard Limit', 21)
@@ -1276,9 +1463,6 @@ pub fn thread_ids(pid int) []int {
 	return ids
 }
 
-// Whether some process or thread stands in `directory`: has it as its working
-// directory or its root. Neither holds a reference on it, so removing the
-// directory has to ask. A process whose thread list is busy counts as one.
 // mark_programs_in_use sets in_use[i] for each of `nodes` some process runs,
 // as its exe_node: /proc/<pid>/exe reads it for as long as the process is
 // listed, exited or not. One pass over the table for all of them.
@@ -1301,6 +1485,9 @@ pub fn mark_programs_in_use(nodes []voidptr, mut in_use []bool) {
 	}
 }
 
+// Cwd/root fields are read under their owning locks. Conservatively retain a
+// directory if an owner is busy; never wait under the process table lock for
+// a thread being published or removed. The reaper retries after a grace.
 pub fn directory_in_use(directory voidptr) bool {
 	lock_table()
 	defer { unlock_table() }
@@ -1309,19 +1496,22 @@ pub fn directory_in_use(directory voidptr) bool {
 		if process == unsafe { nil } {
 			continue
 		}
-		if process.current_directory == directory || process.root_directory == directory {
-			return true
-		}
 		mut owner := unsafe { process }
+		if !owner.fs_lock.test_and_acquire() { return true }
+		held := owner.current_directory == directory || owner.root_directory == directory
+		owner.fs_lock.release()
+		if held { return true }
 		if !owner.threads_lock.test_and_acquire() {
 			return true
 		}
 		mut inside := false
 		for t in process.threads {
-			if t.fs != unsafe { nil } && (t.fs.current_directory == directory
-				|| t.fs.root_directory == directory) {
-				inside = true
-				break
+			if t.fs != unsafe { nil } {
+				mut own := t.fs
+				if !own.lock.test_and_acquire() { inside = true; break }
+				inside = own.current_directory == directory || own.root_directory == directory
+				own.lock.release()
+				if inside { break }
 			}
 		}
 		owner.threads_lock.release()
@@ -1361,14 +1551,26 @@ pub fn dump_tasks() {
 }
 
 fn dump_threads() {
-	lock_table()
+	C.kprintf(c'sysrq: task dump\n')
+	// Waiting on a table lock that is never released would make the dump one
+	// more stuck thread. It gives up after about a second and says so.
+	mut taken := false
+	for attempt := 0; attempt < 20000000; attempt++ {
+		if pid_lock.test_and_acquire() {
+			taken = true
+			break
+		}
+	}
+	if !taken {
+		C.kprintf(c'sysrq: the process table lock is still held; no thread list\n')
+		return
+	}
 	defer { unlock_table() }
 	for pid := 1; pid < max_pid; pid++ {
 		process := process_at(pid)
 		if process == unsafe { nil } {
 			continue
 		}
-		state := match process_state(process) { `Z` { c'Z' } `T` { c'T' } `S` { c'S' } else { c'R' } }
 		start, end := command_name_bounds(process.name)
 		command := unsafe { process.name.str + start }
 		// The list is only safe to walk under its lock: a thread leaving takes
@@ -1377,25 +1579,38 @@ fn dump_threads() {
 		mut owner := unsafe { process }
 		if !owner.threads_lock.test_and_acquire() {
 			C.kprintf(c'sysrq: pid=%lld ppid=%lld %s %.*s (thread list busy)\n', i64(pid),
-				i64(process.ppid), state, i32(end - start), command)
+				i64(process.ppid), c'?', i32(end - start), command)
+			$if prod && amd64 {
+				C.printf_benchmark(c'sysrq: pid=%lld ppid=%lld %s %.*s (thread list busy)\n', i64(pid),
+					i64(process.ppid), c'?', i32(end - start), command)
+			}
 			continue
 		}
+		state := match process_state_unlocked(process) { `Z` { c'Z' } `T` { c'T' } `S` { c'S' } else { c'R' } }
 		for t in process.threads {
 			nr, arg0 := t.current_syscall()
 			args := t.syscall_args_text()
 			C.kprintf(c'sysrq: pid=%lld ppid=%lld tid=%lld %s %.*s syscall=%lld arg0=0x%llx %.*s\n',
 				i64(pid), i64(process.ppid), i64(t.tid), state, i32(end - start), command,
 				i64(nr), u64(arg0), i32(args.len), args.str)
+			// On x86-64, ordinary kernel output is console-only in production. Explicit
+			// task diagnostics must also reach serial-only guests and machines.
+			$if prod && amd64 {
+				C.printf_benchmark(c'sysrq: pid=%lld ppid=%lld tid=%lld %s %.*s syscall=%lld arg0=0x%llx %.*s\n',
+					i64(pid), i64(process.ppid), i64(t.tid), state, i32(end - start), command,
+					i64(nr), u64(arg0), i32(args.len), args.str)
+			}
 			unsafe { args.free() }
 		}
 		owner.threads_lock.release()
 	}
 }
 
-// The first fields of /proc/<pid>/stat. Everything Vinix does not account for
+// The first fields of /proc/<pid>/stat and /proc/<pid>/task/<tid>/stat.
+// Everything Vinix does not account for
 // is reported as zero rather than invented; readers take the fields they know.
 // Ids are shown as `viewer` numbers them.
-pub fn process_stat_line(pid int, viewer &Namespace) string {
+pub fn process_stat_line(pid int, tid int, viewer &Namespace) string {
 	lock_table()
 	defer { unlock_table() }
 	process := process_at(pid)
@@ -1404,19 +1619,31 @@ pub fn process_stat_line(pid int, viewer &Namespace) string {
 	}
 	threads := if process.threads.len > 0 { process.threads.len } else { 1 }
 
-	// The main thread's policy is what `ps -c` and `top` report for the
-	// process. Under a real-time policy Linux puts -1 - rt_priority in the
-	// priority field, which is how those tools tell the two bands apart.
-	params := threads_by_tid[pid].sched_or_default()
-	mut priority := 20 + process.nice
+	// The table lock retains the selected thread through this snapshot.
+	target := threads_by_tid[if tid == 0 { pid } else { tid }]
+	if tid != 0 && (target == unsafe { nil } || voidptr(target.process) != voidptr(process)) { return '' }
+	// Process stat uses the leader; task stat uses that thread's policy.
+	// Linux's real-time priority field is -1 - rt_priority.
+	params := target.sched_or_default()
+	// Process counters include every sibling (and retired siblings); task
+	// records report only that thread. CPU snapshots include its current turn.
+	minor_faults := if tid == 0 { katomic.load(&process.usage.minor_faults) } else { katomic.load(&target.usage.minor_faults) }
+	major_faults := if tid == 0 { katomic.load(&process.usage.major_faults) } else { katomic.load(&target.usage.major_faults) }
+	mut user_ns := u64(0)
+	mut system_ns := u64(0)
+	if tid == 0 {
+		user_ns, system_ns = process_cpu_times(process, 0)
+	} else {
+		user_ns, system_ns = thread_cpu_times(target, 0)
+	}
+	nice := if target == unsafe { nil } { process.nice } else { nice_value(target) }
+	mut priority := 20 + nice
 	if params.policy == sched_fifo || params.policy == sched_rr {
 		priority = -1 - params.priority
 	}
 
-	// Fields 21 to 39, which nothing here keeps, and then rt_priority and
-	// policy in 40 and 41.
-	state := match process_state(process) { `Z` { 'Z' } `T` { 'T' } `S` { 'S' } else { 'R' } }
-	shown_pid := pid_in(process, viewer)
+	state := match task_state(process, target) { `Z` { 'Z' } `T` { 'T' } `S` { 'S' } else { 'R' } }
+	shown_pid := if tid == 0 { pid_in(process, viewer) } else { tid_in(target, viewer) }
 	shown_ppid := pid_in(process_at(process.ppid), viewer)
 	shown_pgid := pgid_in(process, viewer)
 	shown_sid := sid_in(process, viewer)
@@ -1424,7 +1651,7 @@ pub fn process_stat_line(pid int, viewer &Namespace) string {
 	unsafe { *text = lib.new_text(256) }
 	text.add_decimal(shown_pid)
 	text.add(' (')
-	add_command_name(mut text, process.name)
+	add_task_command(mut text, process, target, false)
 	text.add(') ')
 	text.add(state)
 	text.add_byte(` `)
@@ -1435,17 +1662,17 @@ pub fn process_stat_line(pid int, viewer &Namespace) string {
 	text.add_decimal(shown_sid)
 	// User/system and reaped children CPU time, in clock ticks.
 	text.add(' 0 -1 0 ')
-	text.add_unsigned(katomic.load(&process.usage.minor_faults))
+	text.add_unsigned(minor_faults)
 	text.add_byte(` `)
 	text.add_unsigned(katomic.load(&process.children_usage.minor_faults))
 	text.add_byte(` `)
-	text.add_unsigned(katomic.load(&process.usage.major_faults))
+	text.add_unsigned(major_faults)
 	text.add_byte(` `)
 	text.add_unsigned(katomic.load(&process.children_usage.major_faults))
 	text.add_byte(` `)
-	text.add_unsigned(katomic.load(&process.cpu_user_ns) / 10000000)
+	text.add_unsigned(user_ns / 10000000)
 	text.add_byte(` `)
-	text.add_unsigned(katomic.load(&process.cpu_system_ns) / 10000000)
+	text.add_unsigned(system_ns / 10000000)
 	text.add_byte(` `)
 	text.add_unsigned(katomic.load(&process.children_cpu_user_ns) / 10000000)
 	text.add_byte(` `)
@@ -1453,13 +1680,13 @@ pub fn process_stat_line(pid int, viewer &Namespace) string {
 	text.add_byte(` `)
 	text.add_decimal(priority)
 	text.add_byte(` `)
-	text.add_decimal(process.nice)
+	text.add_decimal(nice)
 	text.add_byte(` `)
 	text.add_decimal(threads)
 	text.add(' 0 ')
 	text.add_unsigned(process.start_time_ticks)
 	text.add(' 0 ')
-	text.add_unsigned(if process.pagemap == unsafe { nil } { u64(0) } else { katomic.load(&process.pagemap.resident_bytes) / memory.page_size })
+	text.add_unsigned(process.pagemap.resident_size() / memory.page_size)
 	text.add(' 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ')
 	text.add_decimal(params.priority)
 	text.add_byte(` `)
@@ -1477,7 +1704,7 @@ fn (t &Thread) sched_or_default() SchedParams {
 	return t.sched
 }
 
-pub fn process_status_text(pid int, viewer &Namespace) string {
+pub fn process_status_text(pid int, tid int, viewer &Namespace) string {
 	lock_table()
 	defer { unlock_table() }
 	process := process_at(pid)
@@ -1486,15 +1713,23 @@ pub fn process_status_text(pid int, viewer &Namespace) string {
 	}
 	threads := if process.threads.len > 0 { process.threads.len } else { 1 }
 	caps := process.caps
-	no_new_privs := if process.no_new_privs { 1 } else { 0 }
-	state := match process_state(process) { `Z` { 'Z (zombie)' } `T` { 'T (stopped)' } `S` { 'S (sleeping)' } else { 'R (running)' } }
+	// The table lock keeps the selected task alive through this snapshot.
+	target := threads_by_tid[if tid == 0 { pid } else { tid }]
+	if tid != 0 && (target == unsafe { nil } || voidptr(target.process) != voidptr(process)) { return '' }
+	nnp := if target == unsafe { nil } || voidptr(target.process) != voidptr(process) {
+		katomic.load(&process.leader_no_new_privs)
+	} else { no_new_privs_state(target) }
+	seccomp_state, seccomp_filters := seccomp_status(process, target)
+	state := match task_state(process, target) { `Z` { 'Z (zombie)' } `T` { 'T (stopped)' } `S` { 'S (sleeping)' } else { 'R (running)' } }
 	shown_pid := pid_in(process, viewer)
+	// Process status selects the leader; task status selects its own thread.
+	shown_tid := if tid == 0 { shown_pid } else { tid_in(target, viewer) }
 	shown_ppid := pid_in(process_at(process.ppid), viewer)
 	// Borrowed synchronously by formatting helpers; the owned bytes are consumed below.
 	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
 	unsafe { *text = lib.new_text(512) }
 	text.add('Name:\t')
-	add_command_name(mut text, process.name)
+	add_task_command(mut text, process, target, true)
 	text.add('\nUmask:\t0')
 	text.add_radix(u64(process.umask), 8, 0)
 	text.add('\nState:\t')
@@ -1502,25 +1737,27 @@ pub fn process_status_text(pid int, viewer &Namespace) string {
 	text.add('\nTgid:\t')
 	text.add_decimal(shown_pid)
 	text.add('\nNgid:\t0\nPid:\t')
-	text.add_decimal(shown_pid)
+	text.add_decimal(shown_tid)
 	text.add('\nPPid:\t')
 	text.add_decimal(shown_ppid)
 	text.add('\nTracerPid:\t0\nUid:\t')
-	add_id_fields(mut text, process.uid, process.euid, process.suid)
+	add_id_fields(mut text, process.uid, process.euid, process.suid, process.fsuid)
 	text.add('\nGid:\t')
-	add_id_fields(mut text, process.gid, process.egid, process.sgid)
-	// NSpid lists the process's number in every namespace from the reader's
+	add_id_fields(mut text, process.gid, process.egid, process.sgid, process.fsgid)
+	// NSpid lists the selected thread's number in every namespace from the reader's
 	// down to its own.
 	text.add('\nNSpid:\t')
 	if !numbers_own(viewer) && numbers_own(process.numbered_in) {
-		text.add_decimal(pid)
+		text.add_decimal(if tid == 0 { pid } else { tid })
 		text.add_byte(`\t`)
-		text.add_decimal(process.ns_pid)
+		text.add_decimal(if tid == 0 { process.ns_pid } else { target.ns_tid })
 	} else {
-		text.add_decimal(shown_pid)
+		text.add_decimal(shown_tid)
 	}
 	text.add('\nThreads:\t')
 	text.add_decimal(threads)
+	text.add('\nVinixAccountingId:\t')
+	text.add_unsigned(process.accounting_id)
 	text.add('\nVmLck:\t')
 	text.add_unsigned(memory.locked_bytes(process.pagemap) / 1024)
 	text.add(' kB')
@@ -1535,11 +1772,11 @@ pub fn process_status_text(pid int, viewer &Namespace) string {
 	text.add('\nCapAmb:\t')
 	text.add_radix(caps.ambient, 16, 16)
 	text.add('\nNoNewPrivs:\t')
-	text.add_decimal(no_new_privs)
+	text.add_decimal(int(nnp))
 	text.add('\nSeccomp:\t')
-	text.add_decimal(process.seccomp_mode)
+	text.add_decimal(int(seccomp_state))
 	text.add('\nSeccomp_filters:\t')
-	text.add_decimal(seccomp_filter_count(process))
+	text.add_decimal(seccomp_filters)
 	text.add_byte(`\n`)
 	return lib.finish_text(*text)
 }

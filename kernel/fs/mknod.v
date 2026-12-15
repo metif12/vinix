@@ -12,6 +12,7 @@ import kbudget
 import errno
 import katomic
 import klock
+import lib
 import pipe
 import proc
 import resource
@@ -33,16 +34,26 @@ pub mut:
 	can_mmap bool
 
 	backing &resource.Resource = unsafe { nil }
-	// Snapshot the backing capability, never the caller's rdev or mode. In
+	// Retain the actual backing capability, never the caller's rdev or mode. In
 	// particular a basename alias may describe a block disk as a character
 	// node, which must not turn disk writes into unprotected stream writes.
-	block_extent resource.BlockIdentity
 	// The node's own interface value for this, handed to every open that the
 	// backing device does not decide. Making one per open left it behind.
 	boxed &resource.Resource = unsafe { nil }
 }
 
-fn (this &MknodDeviceResource) block_identity() resource.BlockIdentity { return this.block_extent }
+fn (this &MknodDeviceResource) block_identity() resource.BlockIdentity {
+	mut backing := this.backing
+	return resource.block_identity(mut backing)
+}
+
+fn (mut this MknodDeviceResource) block_status() resource.BlockStatus {
+	return resource.block_status(mut this.backing) or { resource.BlockStatus{version: 0} }
+}
+
+fn (mut this MknodDeviceResource) discard(offset u64, bytes u64) ? {
+	resource.discard_resource(mut this.backing, offset, bytes)?
+}
 
 // A device that decides what an open returns, as /dev/tty and /dev/ptmx do,
 // must decide it for the container's node too.
@@ -83,6 +94,32 @@ fn (mut this MknodDeviceResource) ioctl(handle voidptr, request u64, argp voidpt
 fn (mut this MknodDeviceResource) mmap(handle voidptr, page u64, flags int) voidptr {
 	mut backing := this.backing
 	return backing.mmap(handle, page, flags)
+}
+
+fn (mut this MknodDeviceResource) admit_mapping_range(handle voidptr, offset u64, length u64,
+	mut request resource.MappingAdmission) bool {
+	mut backing := this.backing
+	return resource.admit_mapping_range(mut backing, handle, offset, length, mut request)
+}
+
+fn (mut this MknodDeviceResource) mapping_can_grow() bool {
+	mut backing := this.backing
+	return resource.mapping_can_grow(mut backing)
+}
+
+fn (mut this MknodDeviceResource) retain_mapping_range(handle voidptr, offset u64, length u64, flags int) bool {
+	mut backing := this.backing
+	return resource.retain_mapping_range(mut backing, handle, offset, length, flags)
+}
+
+fn (mut this MknodDeviceResource) release_mapping_range(handle voidptr, offset u64, length u64, flags int) {
+	mut backing := this.backing
+	resource.release_mapping_range(mut backing, handle, offset, length, flags)
+}
+
+fn (mut this MknodDeviceResource) mapping_attributes(handle voidptr, offset u64) u64 {
+	mut backing := this.backing
+	return resource.mapping_attributes(mut backing, handle, offset)
 }
 
 fn (mut this MknodDeviceResource) grow(_handle voidptr, _new_size u64) ? {
@@ -203,7 +240,7 @@ fn make_device_node(mut parent VFSNode, name string, mode u32, rdev u64) ?&VFSNo
 
 fn install_device_node(mut parent VFSNode, name string, mode u32, rdev u64, backing &resource.Resource) ?&VFSNode {
  node := prepare_device_node(mut parent, name, mode, rdev, backing)?
- unsafe { parent.children[name] = node }
+ publish_child(parent, name, node)
  return node
 }
 
@@ -222,7 +259,6 @@ fn prepare_device_node(mut parent VFSNode, name string, mode u32, rdev u64, back
 		kernel_charge: wrapper_charge
 		refcount: 1
 		backing:  unsafe { backing }
-		block_extent: resource.block_identity(mut actual_backing)
 	}
 	res.stat.mode = mode
 	res.stat.rdev = rdev
@@ -276,9 +312,7 @@ fn make_fifo_node(mut parent VFSNode, name string, mode u32) ?&VFSNode {
 		errno.set(failure)
 		return none
 	}
-	unsafe {
-		parent.children[name] = node
-	}
+	publish_child(parent, name, node)
 	return node
 }
 
@@ -294,16 +328,21 @@ pub fn syscall_mknodat(_ voidptr, dirfd int, _path charptr, mode u32, dev u64) (
 	// A device node needs the privilege to make one; a FIFO or a plain file
 	// does not, exactly as on Linux.
 	if (kind == stat.ifchr || kind == stat.ifblk)
-		&& (!proc.mac_trusted() || !proc.current_has_capability(proc.cap_mknod)) {
+		&& (!proc.mac_trusted() || !proc.current_has_capability(proc.cap_mknod)
+		|| !cgroup_device_mknod_permitted(kind, dev)) {
 		return errno.err, errno.eperm
 	}
 
-	parent := get_parent_dir(dirfd, path) or { return errno.err, errno.get() }
+	identity := unsafe { &lib.MountContext(C.vinix_stack_alloc(sizeof(lib.MountContext))) }
+	parent := parent_and_mount_for(dirfd, path, identity) or { return errno.err, errno.get() }
+	vfs_lock.acquire()
+	defer { vfs_lock.release() }
 	// A view into `path`: the node made below is given a copy of its own.
-	parent_of_tgt_node, target_node, basename := walk_path(parent, path, 0, true)
+	parent_of_tgt_node, target_node, basename := walk_path_on_mount(parent, path, 0, true, identity)
 	if unsafe { parent_of_tgt_node == 0 } {
 		return errno.err, errno.get()
 	}
+	require_linked(parent_of_tgt_node) or { return errno.err, errno.get() }
 	// pledge(2) asks "dpath" for a FIFO or a device and "cpath" for a file.
 	policy_access := if kind == stat.ififo || kind == stat.ifchr || kind == stat.ifblk {
 		proc.policy_device
@@ -316,7 +355,7 @@ pub fn syscall_mknodat(_ voidptr, dirfd int, _path charptr, mode u32, dev u64) (
 	if unsafe { target_node != 0 } {
 		return errno.err, errno.eexist
 	}
-	if read_only(parent_of_tgt_node) {
+	if read_only_on_mount(parent_of_tgt_node, identity) {
 		return errno.err, errno.erofs
 	}
 	if !attr_allows_dir_add(parent_of_tgt_node) {
@@ -325,15 +364,14 @@ pub fn syscall_mknodat(_ voidptr, dirfd int, _path charptr, mode u32, dev u64) (
 	require_access(parent_of_tgt_node, access_write | access_exec) or {
 		return errno.err, errno.get()
 	}
+	if is_mqueue_directory(parent_of_tgt_node) && kind != 0 && kind != stat.ifreg {
+		return errno.err, errno.eperm
+	}
 
 	mut dir := unsafe { parent_of_tgt_node }
 	umask := proc.current_thread().process.umask
 	final_mode := (mode & ~umask) & 0o7777
 
-	vfs_lock.acquire()
-	defer {
-		vfs_lock.release()
-	}
 	// A FIFO or a device node in an overlay directory is made in its upper
 	// layer.
 	if dir.overlay != unsafe { nil } && (kind == stat.ififo || kind == stat.ifchr
@@ -345,7 +383,9 @@ pub fn syscall_mknodat(_ voidptr, dirfd int, _path charptr, mode u32, dev u64) (
 	}
 	match kind {
 		0, stat.ifreg {
-			internal_create_with_acl(dir, basename, stat.ifreg | (mode & 0o7777), 0, true) or {
+			// Keep the same attachment for the regular-file creation walk too.
+			internal_create_resolved_locked(dir, basename, stat.ifreg | (mode & 0o7777),
+				0, true, identity, 0, false, true, 0) or {
 				return errno.err, errno.get()
 			}
 		}
@@ -375,7 +415,7 @@ pub fn syscall_mknodat(_ voidptr, dirfd int, _path charptr, mode u32, dev u64) (
 // Dynamically retired device wrappers cannot be resurrected by a lockless
 // lookup. Other published devices may start with a zero static refcount.
 fn retain_open_origin(mut res resource.Resource) ? {
- if mut res is MknodDeviceResource {
+ if res is MknodDeviceResource || res is LogicalVolume {
   for {
    refs := katomic.load(&res.refcount)
    if refs == 0 { errno.set(errno.enoent); return none }

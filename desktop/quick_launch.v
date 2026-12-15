@@ -6,7 +6,8 @@
 // Quick Launch: a Spotlight-style application search overlay.
 module main
 
-import ui2
+import ui
+import desktop.workflowcore
 
 const quick_launch_key = '\x1b[32;9u'
 const quick_launch_cmd_release = '\x1b[57444;1:3u'
@@ -17,6 +18,7 @@ const quick_launch_up_keys = ['\x1b[A', '\x1bOA']
 const quick_launch_panel_action = 'switch.-1'
 const quick_launch_backdrop_action = 'switch.-2'
 const quick_launch_max_results = 7
+const quick_launch_max_query = 4096
 const quick_launch_panel_width = 620
 const quick_launch_search_height = 58
 const quick_launch_row_height = 48
@@ -41,10 +43,11 @@ fn (mut d Desktop) toggle_quick_launch() {
 	if d.start_menu_open {
 		d.close_start_menu()
 	}
+	d.refresh_package_apps()
 	d.quick_launch_reset_query()
-	for d.switcher.ids.len < available_apps.len {
-		d.switcher.ids << '${action_switch_prefix}${d.switcher.ids.len}'
-	}
+	d.quick_launch_search_changed()
+	// Action IDs describe the seven visible slots, including filesystem results.
+	for d.switcher.ids.len < quick_launch_max_results { d.switcher.ids << '${action_switch_prefix}${d.switcher.ids.len}' }
 	d.switcher.quick_launch = true
 	d.switcher.active = true
 	d.switcher.shown = true
@@ -55,7 +58,7 @@ fn (mut d Desktop) toggle_quick_launch() {
 
 fn (mut d Desktop) quick_launch_reset_query() {
 	d.quick_launch_free_query()
-	d.switcher.query = []u8{cap: start_menu_max_query}
+	d.switcher.query = []u8{cap: quick_launch_max_query}
 	// The launcher only appends and removes bytes. No slice escapes from this
 	// buffer, so replacing it later can release the old allocation directly.
 	unsafe { d.switcher.query.flags |= .noslices }
@@ -78,12 +81,12 @@ fn (d &Desktop) quick_launch_query_text() string {
 fn (d &Desktop) quick_launch_match_count() int {
 	query := d.quick_launch_query_text()
 	mut count := 0
-	for factory in available_apps {
-		if app_matches(factory.title, query) {
+	for index in 0 .. desktop_menu_count() {
+		if desktop_menu_matches(index, query) {
 			count++
 		}
 	}
-	return count
+	return count + d.switcher.search.results.len
 }
 
 fn (d &Desktop) quick_launch_visible_limit() int {
@@ -105,16 +108,15 @@ fn (d &Desktop) quick_launch_visible_count() int {
 	return if count < limit { count } else { limit }
 }
 
-// quick_launch_app_index maps a visible result number back to the one canonical
-// application registry. Quick Launch deliberately has no second app database.
+// Built-ins and package entries share the same ordering in every launcher.
 fn (d &Desktop) quick_launch_app_index(result_index int) ?int {
 	if result_index < 0 {
 		return none
 	}
 	query := d.quick_launch_query_text()
 	mut result := 0
-	for app_index, factory in available_apps {
-		if !app_matches(factory.title, query) {
+	for app_index in 0 .. desktop_menu_count() {
+		if !desktop_menu_matches(app_index, query) {
 			continue
 		}
 		if result == result_index {
@@ -141,9 +143,29 @@ fn (mut d Desktop) quick_launch_launch_selected() {
 	if d.switcher.query.len == 0 {
 		return
 	}
-	app_index := d.quick_launch_app_index(d.switcher.index) or { return }
+	if app_index := d.quick_launch_app_index(d.switcher.index) {
+		d.switcher_close()
+		d.launch_menu_app(app_index)
+		return
+	}
+	query := d.quick_launch_query_text()
+	mut app_count := 0
+	for index in 0 .. desktop_menu_count() { if desktop_menu_matches(index, query) { app_count++ } }
+	i := d.switcher.index - app_count
+	if i < 0 || i >= d.switcher.search.results.len { return }
+	result := d.switcher.search.results[i]
+	// Recheck the one selected item before opening it; a delayed result may
+	// have disappeared or been replaced since its worker finished.
+	current := workflowcore.identify(result.path) or { d.quick_launch_search_changed(); return }
+	if !result.identity.same_node(current) || C.access(&char(result.path.str), C.R_OK | if result.directory { C.X_OK } else { 0 }) != 0 {
+		d.quick_launch_search_changed()
+		return
+	}
+	path := result.path.clone()
+	defer { unsafe { path.free() } }
 	d.switcher_close()
-	d.launch_index(app_index)
+	if result.directory { d.open_document_in_handler('vinix-files', path) }
+	else { d.open_workflow_document(path) }
 }
 
 // quick_launch_take_keys owns all keyboard input while the overlay is open.
@@ -189,6 +211,7 @@ fn (mut d Desktop) quick_launch_take_keys(input string) string {
 					}
 					d.switcher.query.delete_last()
 					d.switcher.index = 0
+					d.quick_launch_search_changed()
 					d.dirty = true
 				}
 			}
@@ -200,9 +223,10 @@ fn (mut d Desktop) quick_launch_take_keys(input string) string {
 				d.quick_launch_move_selection(1)
 			}
 			else {
-				if ch >= 0x20 && ch != 0x7f && d.switcher.query.len < start_menu_max_query {
+				if ch >= 0x20 && ch != 0x7f && d.switcher.query.len < quick_launch_max_query {
 					d.switcher.query << ch
 					d.switcher.index = 0
+					d.quick_launch_search_changed()
 					d.dirty = true
 				}
 			}
@@ -272,10 +296,9 @@ fn (mut d Desktop) quick_launch_take_sequence(input string, at int) int {
 }
 
 // quick_launch_element is a centered search field with a short result stack,
-// intentionally closer to Spotlight than to a menu. Every result is one entry
-// from available_apps and therefore launches through the desktop's normal app
-// path.
-fn (d &Desktop) quick_launch_element() ui2.Element {
+// intentionally closer to Spotlight than to a menu. Application entries use
+// the shared built-in/package registry, followed by cached folders/documents.
+fn (d &Desktop) quick_launch_element() ui.Element {
 	mut width := quick_launch_panel_width
 	if width > d.canvas.width - 32 {
 		width = d.canvas.width - 32
@@ -302,10 +325,10 @@ fn (d &Desktop) quick_launch_element() ui2.Element {
 	mut panel_children := frame_elements(result_count + 3)
 	query := d.quick_launch_query_text()
 	search_text := if query.len > 0 { query } else { tr('quick_launch.search') }
-	panel_children << ui2.button_with_image('', search_text, 'builtin:search', ui2.rect(f64(quick_launch_panel_padding), f64(quick_launch_panel_padding), f64(width - 2 * quick_launch_panel_padding), f64(quick_launch_search_height)), ui2.BoxStyle{
+	panel_children << ui.button_with_image('', search_text, 'builtin:search', ui.rect(f64(quick_launch_panel_padding), f64(quick_launch_panel_padding), f64(width - 2 * quick_launch_panel_padding), f64(quick_launch_search_height)), ui.BoxStyle{
 		bg: quick_launch_field_bg
 		radius: 10
-	}, ui2.TextStyle{
+	}, ui.TextStyle{
 		color: if query.len > 0 { quick_launch_text } else { quick_launch_muted }
 		size: 18
 		align: .left
@@ -313,15 +336,15 @@ fn (d &Desktop) quick_launch_element() ui2.Element {
 
 	row_y := quick_launch_panel_padding + quick_launch_search_height + 8
 	if result_count == 0 {
-		panel_children << ui2.label('quick-launch.empty', tr('quick_launch.empty'), ui2.rect(24, f64(row_y + 9), f64(width - 48), 30), ui2.TextStyle{
+		panel_children << ui.label('quick-launch.empty', tr(if d.quick_launch_search_pending() { 'quick_launch.searching' } else { 'quick_launch.empty' }), ui.rect(24, f64(row_y + 9), f64(width - 48), 30), ui.TextStyle{
 			color: quick_launch_muted
 			size: 13
 			align: .left
 		})
 	} else {
 		mut result := 0
-		for factory in available_apps {
-			if !app_matches(factory.title, query) {
+		for app_index in 0 .. desktop_menu_count() {
+			if !desktop_menu_matches(app_index, query) {
 				continue
 			}
 			if result >= result_count {
@@ -330,10 +353,14 @@ fn (d &Desktop) quick_launch_element() ui2.Element {
 			id := d.switcher.ids[result]
 			selected := result == d.switcher.index
 			hovered := d.hover == id
-			panel_children << ui2.button_with_image(id, app_title_text(factory.title), factory.icon, ui2.rect(f64(quick_launch_panel_padding), f64(row_y + result * quick_launch_row_height), f64(width - 2 * quick_launch_panel_padding), f64(quick_launch_row_height)), ui2.BoxStyle{
+			name := desktop_menu_name(app_index)
+			panel_children << ui.button_with_image(id,
+				if app_index < available_apps.len { app_title_text(name) } else { name },
+				if app_index < available_apps.len { available_apps[app_index].icon } else { 'builtin:window' },
+				ui.rect(f64(quick_launch_panel_padding), f64(row_y + result * quick_launch_row_height), f64(width - 2 * quick_launch_panel_padding), f64(quick_launch_row_height)), ui.BoxStyle{
 				bg: if selected { d.theme().accent } else if hovered { quick_launch_hover } else { quick_launch_bg }
 				radius: 7
-			}, ui2.TextStyle{
+			}, ui.TextStyle{
 				color: if selected { u32(0xffffff) } else { quick_launch_text }
 				size: 14
 				bold: selected
@@ -341,13 +368,20 @@ fn (d &Desktop) quick_launch_element() ui2.Element {
 			})
 			result++
 		}
+		for path in d.switcher.search.results {
+			if result >= result_count { break }
+			id := d.switcher.ids[result]
+			selected := result == d.switcher.index
+			panel_children << ui.Element{...ui.button_with_image(id, path.path.clone(), if path.directory { 'builtin:folder' } else { 'builtin:file' }, ui.rect(f64(quick_launch_panel_padding), f64(row_y + result * quick_launch_row_height), f64(width - 2 * quick_launch_panel_padding), f64(quick_launch_row_height)), ui.BoxStyle{bg: if selected { d.theme().accent } else if d.hover == id { quick_launch_hover } else { quick_launch_bg }, radius: 7}, ui.TextStyle{color: if selected { u32(0xffffff) } else { quick_launch_text }, size: 12, align: .left}), key: workflow_owned_text_key}
+			result++
+		}
 	}
 
-	panel := ui2.clickable_view(quick_launch_panel_action, ui2.rect(f64(panel_x), f64(panel_y), f64(width), f64(panel_height)), ui2.BoxStyle{
+	panel := ui.clickable_view(quick_launch_panel_action, ui.rect(f64(panel_x), f64(panel_y), f64(width), f64(panel_height)), ui.BoxStyle{
 		bg: quick_launch_bg
 		radius: 13
 	}, panel_children)
-	return ui2.clickable_view(quick_launch_backdrop_action, ui2.rect(0, 0, f64(d.canvas.width), f64(d.canvas.height)), ui2.BoxStyle{
+	return ui.clickable_view(quick_launch_backdrop_action, ui.rect(0, 0, f64(d.canvas.width), f64(d.canvas.height)), ui.BoxStyle{
 		transparent: true
 	}, frame_child(panel))
 }

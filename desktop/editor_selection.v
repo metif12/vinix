@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // UTF-8 document selections and acknowledged guest clipboard operations.
 module main
 
-import ui2
+import ui
 
 const editor_action_select_all = 'editor.selection.all'
 const editor_action_copy = 'editor.selection.copy'
@@ -114,7 +115,8 @@ fn (mut a TextEditorApp) selection_navigation(final u8) {
 }
 
 fn (mut a TextEditorApp) expire_key_escape(now u64) bool {
-	if !a.key_csi_active || (now != ~u64(0) && now >= a.key_csi_ms && now - a.key_csi_ms < 100) { return false }
+	document_changed := a.poll_document_service(now)
+	if !a.key_csi_active || (now != ~u64(0) && now >= a.key_csi_ms && now - a.key_csi_ms < 100) { return document_changed }
 	bare := a.key_csi_len == -1
 	a.key_csi_active = false
 	a.key_csi_len = 0
@@ -131,9 +133,13 @@ fn (mut a TextEditorApp) expire_key_escape(now u64) bool {
 	return true
 }
 
-fn (mut a TextEditorApp) poll() bool { return a.expire_key_escape(desktop_monotonic_ms()) }
+fn (mut a TextEditorApp) poll() bool {
+	mut changed:=a.expire_key_escape(desktop_monotonic_ms())
+	if a.portal_open { if path:=session_dialog_take('editor.open') { a.portal_open=false; if path.len>0 { a.set_path(path); a.open_document(); changed=true }; unsafe { path.free() } } }
+	return changed
+}
 
-fn (a &TextEditorApp) next_poll_ms() u64 { return if a.key_csi_active { u64(100) } else { u64(2000) } }
+fn (a &TextEditorApp) next_poll_ms() u64 { return if a.key_csi_active { u64(100) } else if a.portal_open { u64(200) } else { u64(2000) } }
 
 fn (mut a TextEditorApp) copy_selection(cut bool) {
 	if !a.has_selection() { return }
@@ -234,7 +240,7 @@ fn (mut a TextEditorApp) pointer_event(phase AppPointerPhase, button AppPointerB
 	}
 }
 
-fn (a &TextEditorApp) build_selection_highlight(mut lines []ui2.Element, start int, end int, row int, width int) {
+fn (a &TextEditorApp) build_selection_highlight(mut lines []ui.Element, start int, end int, row int, width int) {
 	if !a.has_selection() { return }
 	left, right := a.selection_bounds()
 	if right <= start || left > end { return }
@@ -244,5 +250,5 @@ fn (a &TextEditorApp) build_selection_highlight(mut lines []ui2.Element, start i
 	columns := editor_columns(a.text, first, last) + if right > end && end < a.text.len { 1 } else { 0 }
 	w := editor_clamp(columns * editor_character_width, 0, if width > x { width - x } else { 0 })
 	if w == 0 { return }
-	lines << ui2.view('editor.selection.highlight', ui2.rect(f64(x), f64(editor_padding + row * editor_row_height), f64(w), editor_row_height), ui2.BoxStyle{ bg: editor_path_focus }, [])
+	lines << ui.view('editor.selection.highlight', ui.rect(f64(x), f64(editor_padding + row * editor_row_height), f64(w), editor_row_height), ui.BoxStyle{ bg: editor_path_focus }, [])
 }

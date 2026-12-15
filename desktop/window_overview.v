@@ -5,7 +5,7 @@
 // applications again or formatting strings while the pointer moves.
 module main
 
-import ui2
+import ui
 
 const action_window_overview = 'taskbar.overview'
 const window_overview_button_width = 28
@@ -14,7 +14,7 @@ const window_overview_dismiss = 'overview.dismiss'
 const window_overview_previous = 'overview.previous'
 const window_overview_next = 'overview.next'
 const window_overview_workspace_ids = ['overview.workspace.0', 'overview.workspace.1',
-	'overview.workspace.2', 'overview.workspace.3']
+	'overview.workspace.2', 'overview.workspace.3','overview.workspace.4','overview.workspace.5','overview.workspace.6','overview.workspace.7','overview.workspace.8','overview.workspace.9','overview.workspace.10','overview.workspace.11','overview.workspace.12','overview.workspace.13','overview.workspace.14','overview.workspace.15']
 const key_window_overview = '\x1b[1;13A'
 const window_overview_sequences = [key_window_overview, '\x1b[A', '\x1b[B', '\x1b[C', '\x1b[D',
 	'\x1bOA', '\x1bOB', '\x1bOC', '\x1bOD', '\x1b[Z']
@@ -52,8 +52,8 @@ fn (layout WindowOverviewLayout) capacity() int {
 	return layout.columns * layout.rows
 }
 
-fn window_overview_layout(screen_width int, screen_height int) WindowOverviewLayout {
-	usable := desktop_usable_height(screen_height)
+fn window_overview_layout(screen_width int, screen_height int, bar_height int) WindowOverviewLayout {
+	usable := desktop_usable_height(screen_height, bar_height)
 	margin := if usable < 300 { 8 } else { window_overview_margin }
 	x := if screen_width > 2 * margin { margin } else { 0 }
 	y := if usable > 2 * margin { margin } else { 0 }
@@ -137,41 +137,19 @@ fn (mut d Desktop) reconcile_window_overview() {
 		d.overview.selected_id = d.window_overview_id_at(0) or { 0 }
 		0
 	}
-	layout := window_overview_layout(d.canvas.width, d.canvas.height)
+	layout := window_overview_layout(d.canvas.width, d.canvas.height, d.taskbar_height())
 	d.overview.page = position / layout.capacity()
 }
 
 // Cancel a raw application's held gestures before a modal takes input.
-// The real device level stays intact until its later release, which the modal
-// consumes. Forwarding the cancellation uses the original captured window.
+// The real device buttons stay held until the user releases them.
 fn (mut d Desktop) cancel_window_overlay_app_pointer() {
 	if d.pointer_capture == 0 {
 		return
 	}
-	buttons := d.buttons
-	capture := d.pointer_capture
-	for slot in 0 .. 4 {
-		flag := match slot {
-			0 { button_left }
-			1 { button_right }
-			2 { button_middle }
-			else { button_back }
-		}
-		if buttons & flag == 0 {
-			continue
-		}
-		button := match slot {
-			0 { AppPointerButton.left }
-			1 { AppPointerButton.right }
-			2 { AppPointerButton.middle }
-			else { AppPointerButton.back }
-		}
-		d.buttons &= ~flag
-		d.pointer_capture = capture
+	for button in [AppPointerButton.left, .right, .middle, .back]! {
 		d.forward_pointer_to_window(d.pointer_x, d.pointer_y, .up, button, 0)
 	}
-	d.buttons = buttons
-	d.pointer_capture = 0
 }
 
 fn (mut d Desktop) open_window_overview() {
@@ -251,7 +229,7 @@ fn (mut d Desktop) commit_window_overview(id int) {
 
 fn (mut d Desktop) page_window_overview(direction int) {
 	d.reconcile_window_overview()
-	layout := window_overview_layout(d.canvas.width, d.canvas.height)
+	layout := window_overview_layout(d.canvas.width, d.canvas.height, d.taskbar_height())
 	count := d.window_overview_count()
 	pages := (count + layout.capacity() - 1) / layout.capacity()
 	if pages <= 1 {
@@ -279,6 +257,7 @@ fn (mut d Desktop) window_overview_pointer_down(action string, world ActionWorld
 	}
 	for workspace, id in window_overview_workspace_ids {
 		if action == id {
+			if workspace>=d.workspace_total() { return true }
 			if workspace != d.current_workspace {
 				d.switch_workspace(workspace)
 				d.open_window_overview()
@@ -304,7 +283,7 @@ fn (mut d Desktop) window_overview_sequence(sequence string) {
 	if !d.overview.active {
 		return
 	}
-	layout := window_overview_layout(d.canvas.width, d.canvas.height)
+	layout := window_overview_layout(d.canvas.width, d.canvas.height, d.taskbar_height())
 	match sequence {
 		'\x1b[A', '\x1bOA' { d.step_window_overview(-layout.columns) }
 		'\x1b[B', '\x1bOB' { d.step_window_overview(layout.columns) }
@@ -358,7 +337,7 @@ fn (mut d Desktop) take_window_overview_keys(keys string) string {
 					matched = true
 					d.overview.pending_len = 0
 					was_active := d.overview.active
-					if candidate == key_window_overview || was_active {
+					if (candidate == key_window_overview && !d.session_binding_exists('overview')) || was_active {
 						d.window_overview_sequence(candidate)
 						owned_input = true
 					} else if !owned_input {
@@ -409,13 +388,13 @@ fn (mut d Desktop) take_window_overview_keys(keys string) string {
 	return result
 }
 
-fn (d &Desktop) window_overview_card(index int, x int, y int, width int, height int) ui2.Element {
+fn (d &Desktop) window_overview_card(index int, x int, y int, width int, height int) ui.Element {
 	window := &d.windows[index]
 	selected := window.id == d.overview.selected_id
 	hovered := d.hover == window.id_preview
 	mut children := frame_elements(4)
-	children << ui2.label('', app_title_text(window.title), ui2.rect(10, 7, f64(width - 20), 21),
-		ui2.TextStyle{ color: taskbar_preview_text, size: 13, bold: selected, lines: 1 })
+	children << ui.label('', d.window_display_title(window), ui.rect(10, 7, f64(width - 20), 21),
+		ui.TextStyle{ color: taskbar_preview_text, size: 13, bold: selected, lines: 1 })
 	image_y := 32
 	image_width := if width - 20 > 0 { width - 20 } else { 1 }
 	image_height := if height - image_y - 27 > 0 { height - image_y - 27 } else { 1 }
@@ -434,23 +413,23 @@ fn (d &Desktop) window_overview_card(index int, x int, y int, width int, height 
 				image_width
 			}
 		}
-		children << ui2.image('', window.id_thumbnail, ui2.rect(f64((width - thumb_width) / 2),
+		children << ui.image('', window.id_thumbnail, ui.rect(f64((width - thumb_width) / 2),
 			f64(image_y + (image_height - thumb_height) / 2), f64(thumb_width), f64(thumb_height)))
 	} else if height >= 70 {
 		icon_size := if image_height < 48 { image_height } else { 48 }
 		icon := if window.icon.len > 0 { window.icon } else { 'builtin:window' }
-		children << ui2.button_with_image('', '', icon,
-			ui2.rect(f64((width - icon_size) / 2), f64(image_y + (image_height - icon_size) / 2),
-				f64(icon_size), f64(icon_size)), ui2.BoxStyle{ transparent: true },
-			ui2.TextStyle{ color: taskbar_preview_text })
+		children << ui.button_with_image('', '', icon,
+			ui.rect(f64((width - icon_size) / 2), f64(image_y + (image_height - icon_size) / 2),
+				f64(icon_size), f64(icon_size)), ui.BoxStyle{ transparent: true },
+			ui.TextStyle{ color: taskbar_preview_text })
 	}
 	if window.minimized && height >= 70 {
-		children << ui2.label('', tr('desktop.overview.minimized'),
-			ui2.rect(10, f64(height - 23), f64(width - 20), 18),
-			ui2.TextStyle{ color: taskbar_preview_text, size: 11, align: .center })
+		children << ui.label('', tr('desktop.overview.minimized'),
+			ui.rect(10, f64(height - 23), f64(width - 20), 18),
+			ui.TextStyle{ color: taskbar_preview_text, size: 11, align: .center })
 	}
-	return ui2.clickable_view(window.id_preview, ui2.rect(f64(x), f64(y), f64(width), f64(height)),
-		ui2.BoxStyle{
+	return ui.clickable_view(window.id_preview, ui.rect(f64(x), f64(y), f64(width), f64(height)),
+		ui.BoxStyle{
 			bg:     if selected {
 				app_accent
 			} else if hovered {
@@ -463,18 +442,20 @@ fn (d &Desktop) window_overview_card(index int, x int, y int, width int, height 
 		children)
 }
 
-fn (mut d Desktop) window_overview_element() ui2.Element {
+fn (mut d Desktop) window_overview_element() ui.Element {
 	d.reconcile_window_overview()
-	layout := window_overview_layout(d.canvas.width, d.canvas.height)
+	layout := window_overview_layout(d.canvas.width, d.canvas.height, d.taskbar_height())
 	count := d.window_overview_count()
 	mut children := frame_elements(layout.capacity() + workspace_count + 5)
-	children << ui2.label('', tr('desktop.overview.title'),
-		ui2.rect(window_overview_padding, 12, f64(layout.width - 2 * window_overview_padding), 26),
-		ui2.TextStyle{ color: taskbar_preview_text, size: 20, bold: true })
+	children << ui.label('', tr('desktop.overview.title'),
+		ui.rect(window_overview_padding, 12, f64(layout.width - 2 * window_overview_padding), 26),
+		ui.TextStyle{ color: taskbar_preview_text, size: 20, bold: true })
 	for workspace, id in window_overview_workspace_ids {
-		children << ui2.button(id, workspace_labels[workspace],
-			ui2.rect(f64(window_overview_padding + workspace * 42), 40, 34, 24),
-			ui2.BoxStyle{
+		if workspace>=d.workspace_total() { break }
+		space:=if d.workspace_total()<=4 { 42 } else { (layout.width-2*window_overview_padding)/d.workspace_total() }
+		children << ui.button(id, workspace_labels[workspace],
+			ui.rect(f64(window_overview_padding + workspace * space), 40, f64(space-8), 24),
+			ui.BoxStyle{
 				bg:     if workspace == d.current_workspace {
 					app_accent
 				} else {
@@ -482,7 +463,7 @@ fn (mut d Desktop) window_overview_element() ui2.Element {
 				}
 				radius: 5
 			},
-			ui2.TextStyle{ color: taskbar_preview_text, size: 12, align: .center })
+			ui.TextStyle{ color: taskbar_preview_text, size: 12, align: .center })
 	}
 	start := d.overview.page * layout.capacity()
 	mut slot := 0
@@ -505,29 +486,29 @@ fn (mut d Desktop) window_overview_element() ui2.Element {
 		slot++
 	}
 	if count == 0 {
-		children << ui2.label('', tr('desktop.overview.empty'),
-			ui2.rect(window_overview_padding, window_overview_padding + window_overview_header_height,
+		children << ui.label('', tr('desktop.overview.empty'),
+			ui.rect(window_overview_padding, window_overview_padding + window_overview_header_height,
 				f64(layout.width - 2 * window_overview_padding), 30),
-			ui2.TextStyle{ color: taskbar_preview_text, size: 14, align: .center })
+			ui.TextStyle{ color: taskbar_preview_text, size: 14, align: .center })
 	}
 	footer_y := layout.height - window_overview_footer_height - window_overview_padding
-	children << ui2.label('', tr('desktop.overview.hint'),
-		ui2.rect(window_overview_padding, f64(footer_y), f64(layout.width - 2 * window_overview_padding), 18),
-		ui2.TextStyle{ color: taskbar_preview_text, size: 11, lines: 1 })
+	children << ui.label('', tr('desktop.overview.hint'),
+		ui.rect(window_overview_padding, f64(footer_y), f64(layout.width - 2 * window_overview_padding), 18),
+		ui.TextStyle{ color: taskbar_preview_text, size: 11, lines: 1 })
 	if count > layout.capacity() {
-		children << ui2.button(window_overview_previous, tr('desktop.overview.previous'),
-			ui2.rect(window_overview_padding, f64(footer_y + 20), 94, 23),
-			ui2.BoxStyle{ bg: taskbar_preview_box, radius: 4 },
-			ui2.TextStyle{ color: taskbar_preview_text, size: 11 })
-		children << ui2.button(window_overview_next, tr('desktop.overview.next'),
-			ui2.rect(window_overview_padding + 102, f64(footer_y + 20), 94, 23),
-			ui2.BoxStyle{ bg: taskbar_preview_box, radius: 4 },
-			ui2.TextStyle{ color: taskbar_preview_text, size: 11 })
+		children << ui.button(window_overview_previous, tr('desktop.overview.previous'),
+			ui.rect(window_overview_padding, f64(footer_y + 20), 94, 23),
+			ui.BoxStyle{ bg: taskbar_preview_box, radius: 4 },
+			ui.TextStyle{ color: taskbar_preview_text, size: 11 })
+		children << ui.button(window_overview_next, tr('desktop.overview.next'),
+			ui.rect(window_overview_padding + 102, f64(footer_y + 20), 94, 23),
+			ui.BoxStyle{ bg: taskbar_preview_box, radius: 4 },
+			ui.TextStyle{ color: taskbar_preview_text, size: 11 })
 	}
-	panel := ui2.clickable_view(window_overview_panel,
-		ui2.rect(f64(layout.x), f64(layout.y), f64(layout.width), f64(layout.height)),
-		ui2.BoxStyle{ bg: taskbar_preview_bg, radius: 12 }, children)
-	return ui2.clickable_view(window_overview_dismiss,
-		ui2.rect(0, 0, f64(d.canvas.width), f64(d.canvas.height)),
-		ui2.BoxStyle{ transparent: true }, frame_child(panel))
+	panel := ui.clickable_view(window_overview_panel,
+		ui.rect(f64(layout.x), f64(layout.y), f64(layout.width), f64(layout.height)),
+		ui.BoxStyle{ bg: taskbar_preview_bg, radius: 12 }, children)
+	return ui.clickable_view(window_overview_dismiss,
+		ui.rect(0, 0, f64(d.canvas.width), f64(d.canvas.height)),
+		ui.BoxStyle{ transparent: true }, frame_child(panel))
 }

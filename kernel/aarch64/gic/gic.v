@@ -18,6 +18,7 @@ import memory
 // Interrupt IDs
 const intid_timer = u32(27) // EL1 Virtual Timer PPI (INTID 27)
 const intid_reschedule = u32(1) // Scheduler SGI, Group 1 Non-Secure
+const intid_sync_core = u32(2) // Synchronous instruction-pipeline rendezvous
 const intid_spurious = u32(1023)
 
 // QEMU virt GIC addresses (from DTB: intc@8000000)
@@ -26,10 +27,13 @@ const gicr_base_phys = u64(0x080a0000)
 
 // GICD register offsets
 const gicd_ctlr = u64(0x0000)
+const gicd_typer = u64(0x0004)
+const gicd_icenabler = u64(0x0180)
 
 // GICD_CTLR bits
 const gicd_ctlr_enable_grp1_ns = u64(1) << 1
 const gicd_ctlr_are_ns = u64(1) << 4
+const gicd_ctlr_rwp = u32(1) << 31
 
 // GICR register offsets, from the base of one CPU's redistributor frame. The
 // ones past 0x10000 are in the frame's second 64 KiB page, which is where a
@@ -46,6 +50,7 @@ const gicr_stride = u64(0x20000)
 
 __global (
 	gic_timer_callback fn (voidptr)
+	gic_sync_core_callback fn ()
 	gicd_base          u64
 	gicr_base          u64
 )
@@ -215,12 +220,19 @@ pub fn initialise(hhdm u64) {
 	start()
 }
 
-// Bring up a GIC at the addresses firmware reported (the ACPI MADT on a UEFI
-// machine such as VirtualBox's). They are anywhere in the physical address
-// space, so they are mapped as Device memory first.
-pub fn initialise_at(dist_phys u64, redist_phys u64, redist_len u64) {
+// Map the GIC layout described by ACPI or a flattened device tree.
+pub fn initialise_at(dist_phys u64, redist_phys u64, redist_len u64, mask_firmware_spis bool) {
 	gicd_base = memory.map_mmio(dist_phys, 0x10000)
 	gicr_base = memory.map_mmio(redist_phys, if redist_len != 0 { redist_len } else { gicr_stride })
+	if mask_firmware_spis {
+		// A phone bootloader can leave SPIs enabled from its own drivers.
+		// Mask them before the distributor starts delivering to Vinix.
+		groups := (gicd_read32(gicd_typer) & 0x1f) + 1
+		for group := u32(1); group < groups; group++ {
+			gicd_write32(gicd_icenabler + u64(group) * 4, u32(0xffffffff))
+		}
+		for gicd_read32(gicd_ctlr) & gicd_ctlr_rwp != 0 {}
+	}
 	start()
 }
 
@@ -339,10 +351,22 @@ pub fn set_timer_handler(handler fn (voidptr)) {
 // ICC_SGI1R_EL1 names the complete MPIDR affinity path. RS=0 supports
 // Aff0 0..15 without depending on the optional Range Selector extension.
 pub fn send_reschedule(mpidr u64) bool {
+	return send_sgi(mpidr, intid_reschedule)
+}
+
+pub fn set_sync_core_handler(handler fn ()) {
+	gic_sync_core_callback = handler
+}
+
+pub fn send_sync_core(mpidr u64) bool {
+	return send_sgi(mpidr, intid_sync_core)
+}
+
+fn send_sgi(mpidr u64, intid u32) bool {
 	if !is_initialised() || mpidr & 0xff >= 16 { return false }
 	value := ((mpidr >> 32) & 0xff) << 48
 		| ((mpidr >> 16) & 0xff) << 32
-		| u64(intid_reschedule) << 24
+		| u64(intid) << 24
 		| ((mpidr >> 8) & 0xff) << 16
 		| u64(1) << (mpidr & 0xf)
 	// Publish the queue before the destination observes the interrupt.
@@ -364,6 +388,11 @@ pub fn poll_iar1() u32 {
 // Handle an interrupt in polled mode (bypass exception vector).
 // Used as HVF workaround since QEMU+HVF doesn't inject IRQs to guest.
 pub fn dispatch_polled(intid u32, gpr_state voidptr) {
+	if intid == intid_sync_core {
+		write_icc_eoir1(intid)
+		if gic_sync_core_callback != unsafe { nil } { gic_sync_core_callback() }
+		return
+	}
 	if intid == intid_timer || intid == intid_reschedule {
 		if intid == intid_timer { cpu.write_cntv_ctl_el0(0x2) }
 		write_icc_eoir1(intid)
@@ -381,6 +410,11 @@ fn gic_dispatch(gpr_state voidptr) {
 	intid := read_icc_iar1()
 
 	if intid >= intid_spurious {
+		return
+	}
+	if intid == intid_sync_core {
+		write_icc_eoir1(intid)
+		if gic_sync_core_callback != unsafe { nil } { gic_sync_core_callback() }
 		return
 	}
 

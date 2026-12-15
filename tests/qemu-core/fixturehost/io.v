@@ -4,6 +4,7 @@ module fixturehost
 import os
 import hosttest
 import strings
+import time
 
 #include <stdio.h>
 #include <errno.h>
@@ -11,12 +12,13 @@ import strings
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <poll.h>
 #flag -I @DIR
 #include "spawn_abi.h"
 
 fn C.fopen(&char, &char) &C.FILE
-fn C.fread(voidptr, usize, usize, &C.FILE) usize
-fn C.fwrite(voidptr, usize, usize, &C.FILE) usize
+fn C.fread(voidptr, uint, uint, &C.FILE) uint
+fn C.fwrite(voidptr, uint, uint, &C.FILE) uint
 fn C.ferror(&C.FILE) i32
 fn C.clearerr(&C.FILE)
 fn C.fclose(&C.FILE) i32
@@ -26,6 +28,8 @@ fn C.posix_spawn_file_actions_init(voidptr) i32
 fn C.posix_spawn_file_actions_destroy(voidptr) i32
 fn C.posix_spawn_file_actions_adddup2(voidptr, i32, i32) i32
 fn C.posix_spawn_file_actions_addclose(voidptr, i32) i32
+fn C.posix_spawn_file_actions_addinherit_np(voidptr, i32) i32
+fn C.posix_spawn_file_actions_addclosefrom_np(voidptr, i32) i32
 fn C.posix_spawn_file_actions_addchdir_np(&C.posix_spawn_file_actions_t, &char) i32
 fn C.waitpid(i32, &i32, i32) i32
 fn C.WIFEXITED(i32) i32
@@ -35,6 +39,22 @@ fn C.posix_spawnattr_init(voidptr) i32
 fn C.posix_spawnattr_destroy(voidptr) i32
 fn C.posix_spawnattr_setsigdefault(voidptr, voidptr) i32
 fn C.posix_spawnattr_setflags(voidptr, i16) i32
+fn C.posix_spawnattr_setpgroup(voidptr, i32) i32
+fn C.killpg(i32, i32) i32
+// Some V libraries keep poll behind a C wrapper. Declare the native ABI here
+// too; when os exposes it, this must match its platform-specific nfds_t.
+$if macos || ios || freebsd || openbsd || dragonfly || android || termux {
+	fn C.poll(&C.pollfd, u32, i32) i32
+} $else {
+	fn C.poll(&C.pollfd, uint, i32) i32
+}
+
+struct C.pollfd {
+mut:
+	fd      i32
+	events  i16
+	revents i16
+}
 
 @[typedef]
 struct C.sigset_t {}
@@ -130,7 +150,7 @@ pub fn read(path string) !string {
 	mut result := strings.new_builder(8192)
 	mut buffer := []u8{len: 8192}
 	for {
-		count := int(C.fread(buffer.data, 1, usize(buffer.len), stream))
+		count := int(C.fread(buffer.data, 1, uint(buffer.len), stream))
 		number := C.errno
 		if count > 0 { result.write(buffer[..count])! }
 		if C.ferror(stream) != 0 {
@@ -154,7 +174,7 @@ pub fn write(path string, text string) ! {
 	}
 	mut closed := false
 	defer { if !closed { C.fclose(stream) } }
-	if C.fwrite(text.str, 1, usize(text.len), stream) != usize(text.len) {
+	if C.fwrite(text.str, 1, uint(text.len), stream) != uint(text.len) {
 		number := C.errno
 		return file_error(path, number)
 	}
@@ -167,7 +187,7 @@ pub fn write(path string, text string) ! {
 
 // Capture one merged pipe with inherited stdin and no deadline. POSIX spawn
 // reports exec errors directly, before any compile log is materialized.
-fn spawn_command_preferred(argv []string, env map[string]string, actions voidptr, excluded []i32, host_arch string) !i32 {
+fn spawn_command_preferred(argv []string, env map[string]string, actions voidptr, excluded []i32, host_arch string, own_group bool) !i32 {
 	if argv.len == 0 || argv.any(it.contains('\x00')) { return error('embedded null byte') }
 	mut c_arguments := []&char{cap: argv.len + 1}
 	for item in argv { c_arguments << &char(item.str) }
@@ -187,8 +207,32 @@ fn spawn_command_preferred(argv []string, env map[string]string, actions voidptr
 	defer { if isnil(actions) { C.posix_spawn_file_actions_destroy(&local_actions) } }
 	// close_fds preserves only the inherited standard streams. The live fd
 	// listing's own descriptor is closed before the actions are assembled.
-	mut descriptors := os.ls('/dev/fd') or { os.ls('/proc/self/fd') or { []string{} } }
-	if descriptors.len == 0 {
+	mut atomic_close := false
+	$if darwin {
+		if own_group {
+			// The SDK closes unmentioned descriptors at exec without taking a
+			// racy snapshot of another compiler worker's pipe lifetime.
+			atomic_close = true
+			for fd in 0 .. 3 {
+				flags := C.fcntl(fd, C.F_GETFD)
+				if flags >= 0 && flags & C.FD_CLOEXEC == 0 {
+					status := C.posix_spawn_file_actions_addinherit_np(action_pointer, fd)
+					if status != 0 { return file_error('', status) }
+				}
+			}
+		}
+	}
+	$if linux {
+		if own_group {
+			// glibc's child-side closefrom action avoids the same descriptor
+			// snapshot race while preserving the dup2/chdir actions above.
+			status := C.posix_spawn_file_actions_addclosefrom_np(action_pointer, 3)
+			if status != 0 { return file_error('', status) }
+			atomic_close = true
+		}
+	}
+	mut descriptors := if atomic_close { []string{} } else { os.ls('/dev/fd') or { os.ls('/proc/self/fd') or { []string{} } } }
+	if !atomic_close && descriptors.len == 0 {
 		limit := C.sysconf(C._SC_OPEN_MAX)
 		if limit < 0 { return error('Cannot enumerate inherited descriptors') }
 		for fd in 3 .. int(limit) { if C.fcntl(fd, C.F_GETFD) >= 0 { descriptors << fd.str() } }
@@ -196,7 +240,8 @@ fn spawn_command_preferred(argv []string, env map[string]string, actions voidptr
 	for name in descriptors {
 		if name.len == 0 || !name.bytes().all(it.is_digit()) { continue }
 		fd := name.int()
-		if fd < 3 || i32(fd) in excluded || C.fcntl(fd, C.F_GETFD) < 0 { continue }
+		flags := C.fcntl(fd, C.F_GETFD)
+		if fd < 3 || i32(fd) in excluded || flags < 0 { continue }
 		close_status := C.posix_spawn_file_actions_addclose(action_pointer, fd)
 		if close_status != 0 { return file_error('', close_status) }
 	}
@@ -222,7 +267,13 @@ fn spawn_command_preferred(argv []string, env map[string]string, actions voidptr
 		default_status := C.posix_spawnattr_setsigdefault(&attributes, &defaults)
 		if default_status != 0 { return file_error('', default_status) }
 	}
-	configured := C.posix_spawnattr_setflags(&attributes, i16(C.POSIX_SPAWN_SETSIGDEF))
+	if own_group {
+		group_status := C.posix_spawnattr_setpgroup(&attributes, 0)
+		if group_status != 0 { return file_error('', group_status) }
+	}
+	mut spawn_flags := C.POSIX_SPAWN_SETSIGDEF | if own_group { C.POSIX_SPAWN_SETPGROUP } else { 0 }
+	$if darwin { if atomic_close { spawn_flags |= C.POSIX_SPAWN_CLOEXEC_DEFAULT } }
+	configured := C.posix_spawnattr_setflags(&attributes, i16(spawn_flags))
 	if configured != 0 { return file_error('', configured) }
 	apply_arch_preference(&attributes, host_arch)!
 	mut pid := i32(0)
@@ -260,7 +311,7 @@ pub fn inherited_command_environment(argv []string, env map[string]string) ! {
 // Preserve the original caller's universal-binary preference without changing
 // command arguments, environment, signal restoration or descriptor ownership.
 pub fn inherited_command_environment_preferred(argv []string, env map[string]string, host_arch string) ! {
-	pid := spawn_command_preferred(argv, env, unsafe { nil }, []i32{}, host_arch)!
+	pid := spawn_command_preferred(argv, env, unsafe { nil }, []i32{}, host_arch, false)!
 	status := wait(pid)!
 	if status != 0 {
 		return CommandError{ argv: argv.clone(), status: status, output: '', inherited: true }
@@ -325,7 +376,7 @@ pub fn capture_in_preferred(argv []string, log string, env map[string]string, me
 		C.posix_spawn_file_actions_addclose(&actions, pipes[1])] {
 		if close_status != 0 { return file_error('', close_status) }
 	}
-	pid := spawn_command_preferred(argv, env, &actions, [pipes[0], pipes[1]], host_arch)!
+	pid := spawn_command_preferred(argv, env, &actions, [pipes[0], pipes[1]], host_arch, false)!
 	mut reaped := false
 	defer {
 		if !reaped {
@@ -339,7 +390,7 @@ pub fn capture_in_preferred(argv []string, log string, env map[string]string, me
 	mut output := strings.new_builder(8192)
 	mut buffer := [8192]u8{}
 	for {
-		count := C.read(pipes[0], &buffer[0], usize(buffer.len))
+		count := C.read(pipes[0], &buffer[0], uint(buffer.len))
 		number := C.errno
 		if count < 0 {
 			if number == C.EINTR { continue }
@@ -360,4 +411,215 @@ pub fn capture_in_preferred(argv []string, log string, env map[string]string, me
 		return CommandError{ argv: argv.clone(), status: status, output: text, binary_output: binary_output }
 	}
 	return text
+}
+
+pub struct CapturedCommand {
+pub:
+	status int
+	stdout string
+	stderr string
+}
+
+// subprocess.run(capture_output=True) keeps both binary streams and reports
+// nonzero exit statuses to its caller. Drain both pipes before waiting so a
+// full stderr pipe cannot block a child whose stdout is being consumed.
+pub fn capture_both_preferred(argv []string, env map[string]string, host_arch string) !CapturedCommand {
+	return capture_bounded(argv, env, host_arch, '', -1, unsafe { nil })
+}
+
+// A negative deadline and absent interrupt callback keep the unbounded API's
+// original blocking behavior. Bounded callers own kill/reap on every failure,
+// including a child that closes its output streams before it exits.
+pub fn capture_bounded(argv []string, env map[string]string, host_arch string, directory string,
+	timeout int, should_cancel fn () bool) !CapturedCommand {
+	return capture_streams_bounded(argv, env, host_arch, directory, f64(timeout), timeout.str(), should_cancel, false, false)
+}
+
+// Fractional deadlines and one merged pipe match subprocess's independent
+// instruction-budget fixture. Existing two-stream/integer APIs keep their ABI.
+pub fn capture_merged_bounded(argv []string, env map[string]string, host_arch string, directory string,
+	timeout f64, should_cancel fn () bool) !CapturedCommand {
+	return capture_streams_bounded(argv, env, host_arch, directory, timeout, timeout.str(), should_cancel, true, false)
+}
+
+// Native frontends can launch a compiler through a shell/V command. Retire
+// the private process group on cancellation so that wrapper descendants do
+// not outlive the command owner. The legacy direct-child APIs remain unchanged.
+pub fn capture_owned_bounded(argv []string, env map[string]string, host_arch string, directory string,
+	timeout f64, should_cancel fn () bool, merge bool) !CapturedCommand {
+	return capture_streams_bounded(argv, env, host_arch, directory, timeout, timeout.str(), should_cancel, merge, true)
+}
+
+fn capture_streams_bounded(argv []string, env map[string]string, host_arch string, directory string,
+	timeout f64, timeout_text string, should_cancel fn () bool, merge bool, own_group bool) !CapturedCommand {
+	mut output_pipe := [2]i32{}
+	mut error_pipe := [2]i32{}
+	if C.pipe(&output_pipe[0]) != 0 {
+		number := C.errno
+		return file_error('', number)
+	}
+	mut output_read_open := true
+	mut output_write_open := true
+	mut error_read_open := false
+	mut error_write_open := false
+	defer {
+		if output_read_open { C.close(output_pipe[0]) }
+		if output_write_open { C.close(output_pipe[1]) }
+		if error_read_open { C.close(error_pipe[0]) }
+		if error_write_open { C.close(error_pipe[1]) }
+	}
+	if C.pipe(&error_pipe[0]) != 0 {
+		number := C.errno
+		return file_error('', number)
+	}
+	error_read_open = true
+	error_write_open = true
+	// Keep pipe storage distinct from the standard streams even when a caller
+	// entered with one of those descriptors closed.
+	for index in 0 .. 4 {
+		fd := if index < 2 { output_pipe[index] } else { error_pipe[index - 2] }
+		if fd >= 3 { continue }
+		moved := C.fcntl(fd, C.F_DUPFD_CLOEXEC, 3)
+		if moved < 0 { number := C.errno; return file_error('', number) }
+		C.close(fd)
+		if index < 2 { output_pipe[index] = moved } else { error_pipe[index - 2] = moved }
+	}
+	for fd in [output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]] {
+		if C.fcntl(fd, C.F_SETFD, C.FD_CLOEXEC) != 0 {
+			number := C.errno
+			return file_error('', number)
+		}
+	}
+	mut actions := C.posix_spawn_file_actions_t{}
+	initialized := C.posix_spawn_file_actions_init(&actions)
+	if initialized != 0 { return file_error('', initialized) }
+	defer { C.posix_spawn_file_actions_destroy(&actions) }
+	if directory != '' {
+		if directory.contains('\x00') { return error('embedded null byte') }
+		changed := C.posix_spawn_file_actions_addchdir_np(&actions, directory.str)
+		if changed != 0 { return file_error(directory, changed) }
+	}
+	for configured in [C.posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1),
+		C.posix_spawn_file_actions_adddup2(&actions, if merge { output_pipe[1] } else { error_pipe[1] }, 2),
+		C.posix_spawn_file_actions_addclose(&actions, output_pipe[0]),
+		C.posix_spawn_file_actions_addclose(&actions, output_pipe[1]),
+		C.posix_spawn_file_actions_addclose(&actions, error_pipe[0]),
+		C.posix_spawn_file_actions_addclose(&actions, error_pipe[1])] {
+		if configured != 0 { return file_error('', configured) }
+	}
+	pid := spawn_command_preferred(argv, env, &actions,
+		[output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]], host_arch, own_group)!
+	started := time.sys_mono_now()
+	bounded := timeout >= 0 || should_cancel != unsafe { nil }
+	mut reaped := false
+	defer {
+		if !reaped {
+			if own_group { C.killpg(pid, C.SIGKILL) }
+			C.kill(pid, C.SIGKILL)
+			wait(pid) or {}
+		}
+	}
+	C.close(output_pipe[1])
+	output_write_open = false
+	C.close(error_pipe[1])
+	error_write_open = false
+	mut descriptors := [C.pollfd{fd: output_pipe[0], events: i16(C.POLLIN)},
+		C.pollfd{fd: error_pipe[0], events: i16(C.POLLIN)}]!
+	mut output := strings.new_builder(8192)
+	mut errors := strings.new_builder(8192)
+	mut buffer := [8192]u8{}
+	for output_read_open || error_read_open {
+		capture_checkpoint(started, timeout, timeout_text, should_cancel)!
+		if C.poll(&descriptors[0], 2, if bounded { 100 } else { -1 }) < 0 {
+			number := C.errno
+			if number == C.EINTR { continue }
+			return file_error('', number)
+		}
+		for index in 0 .. 2 {
+			if descriptors[index].fd < 0 || descriptors[index].revents == 0 { continue }
+			count := C.read(descriptors[index].fd, &buffer[0], uint(buffer.len))
+			number := C.errno
+			if count < 0 {
+				if number == C.EINTR { continue }
+				return file_error('', number)
+			}
+			if count == 0 {
+				C.close(descriptors[index].fd)
+				descriptors[index].fd = -1
+				if index == 0 { output_read_open = false } else { error_read_open = false }
+				continue
+			}
+			if index == 0 { output.write(buffer[..int(count)])! } else { errors.write(buffer[..int(count)])! }
+		}
+	}
+	mut status := 0
+	if bounded {
+		mut raw := i32(0)
+		for {
+			capture_checkpoint(started, timeout, timeout_text, should_cancel)!
+			result := C.waitpid(pid, &raw, C.WNOHANG)
+			if result == pid {
+				status = if C.WIFEXITED(raw) != 0 { int(C.WEXITSTATUS(raw)) } else { -int(C.WTERMSIG(raw)) }
+				break
+			}
+			if result < 0 && C.errno != C.EINTR { return file_error('', C.errno) }
+			time.sleep(10 * time.millisecond)
+		}
+	} else { status = wait(pid)! }
+	reaped = true
+	return CapturedCommand{status, output.str(), errors.str()}
+}
+
+fn capture_checkpoint(started u64, timeout f64, timeout_text string, should_cancel fn () bool) ! {
+	if should_cancel != unsafe { nil } && should_cancel() { return error_with_code('Host test interrupted', 130) }
+	if timeout >= 0 && f64(time.sys_mono_now() - started) >= timeout * f64(time.second) {
+		return error('Command timed out after ' + timeout_text + ' seconds')
+	}
+}
+
+// Stream long build logs directly to disk while retaining private-group
+// cancellation and wait ownership. A failed command leaves its partial log.
+pub fn logged_owned(argv []string, env map[string]string, host_arch string, directory string,
+	log string, should_cancel fn () bool) !int {
+	mut file := os.create(log)!
+	defer { file.close() }
+	mut fd := file.fd
+	mut moved := false
+	if fd < 3 {
+		fd = C.fcntl(fd, C.F_DUPFD_CLOEXEC, 3)
+		if fd < 0 { return file_error(log, C.errno) }
+		moved = true
+	}
+	defer { if moved { C.close(fd) } }
+	if C.fcntl(fd, C.F_SETFD, C.FD_CLOEXEC) != 0 { return file_error(log, C.errno) }
+	mut actions := C.posix_spawn_file_actions_t{}
+	status := C.posix_spawn_file_actions_init(&actions)
+	if status != 0 { return file_error(log, status) }
+	defer { C.posix_spawn_file_actions_destroy(&actions) }
+	if directory != '' {
+		if directory.contains('\x00') { return error('embedded null byte') }
+		changed := C.posix_spawn_file_actions_addchdir_np(&actions, directory.str)
+		if changed != 0 { return file_error(directory, changed) }
+	}
+	for configured in [C.posix_spawn_file_actions_adddup2(&actions, fd, 1),
+		C.posix_spawn_file_actions_adddup2(&actions, fd, 2), C.posix_spawn_file_actions_addclose(&actions, fd)] {
+		if configured != 0 { return file_error(log, configured) }
+	}
+	pid := spawn_command_preferred(argv, env, &actions, [fd], host_arch, true)!
+	mut reaped := false
+	defer {
+		if !reaped { C.killpg(pid, C.SIGKILL); C.kill(pid, C.SIGKILL); wait(pid) or {} }
+	}
+	mut raw := i32(0)
+	for {
+		capture_checkpoint(0, -1, '', should_cancel)!
+		result := C.waitpid(pid, &raw, C.WNOHANG)
+		if result == pid {
+			reaped = true
+			return if C.WIFEXITED(raw) != 0 { int(C.WEXITSTATUS(raw)) } else { -int(C.WTERMSIG(raw)) }
+		}
+		if result < 0 && C.errno != C.EINTR { return file_error(log, C.errno) }
+		time.sleep(10 * time.millisecond)
+	}
+	return 0
 }

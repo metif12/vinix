@@ -27,17 +27,33 @@ reusing space that a published inode pointer might still address.
 Run the production codec and I/O fault tests on the host:
 
 ```sh
-V=/path/to/v VEXE=/path/to/v python3 tests/ext2-xattr/host.py
+V=/path/to/v tests/ext2-xattr/host
 ```
+
+The host command is V. It copies the production codec, persistence, attribute
+copy and ACL sources into a fresh isolated directory and runs all four unchanged
+test suites against the original in-memory V fixtures. `--state-dir NEW_DIR`
+retains the generated sources and log; compiler flags follow `--`.
+`qualify-host.v COMPILER NEW_EVIDENCE arm|x86|san` cold-builds the command,
+runs those suites with the selected profile and records every generated V source
+hash. This qualification executes no Python or guest and changes no kernel code.
+The command builds each `_test.v` suite directly with V and owns its process,
+preserving compiler argument boundaries and avoiding a shared cached test driver.
 
 Build each kernel in a separate worktree, then run the native test with an
 existing musl sysroot or x86 musl cross compiler:
 
 ```sh
 VEXE=/path/to/v make -C kernel -j4 CC=clang V=/path/to/v ARCH=aarch64 LIMINE_MP=1
-python3 tests/ext2-xattr/run.py
-python3 tests/ext2-xattr/run.py --arch=x86_64 --kernel-dir=/absolute/x86/kernel
+./tests/ext2-xattr/run --source tests/ext2-xattr/test.c
+./tests/ext2-xattr/run --arch=x86_64 --kernel-dir=/absolute/x86/kernel --source tests/ext2-xattr/test.c
 ```
+
+The controller is V. It also accepts `--prebuilt-fixture` for an immutable SDK
+payload. The default maintained V fixture currently hits an unresolved `memdup`
+call in the pinned compiler's generated C; that separate issue is reported
+without changing the fixture or compiler checks. The independent C fixture
+remains available as shown above. See [native controller notes](../native-ext2-run/README.md).
 
 The guest checks binary and empty values, create/replace/remove flags, size
 queries, listings, namespace permissions, maximum names, capacity failures,

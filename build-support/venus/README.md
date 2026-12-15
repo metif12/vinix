@@ -6,10 +6,19 @@ and the Alpine 3.21 build dependencies are checked against pinned hashes.
 The runtime is staged under `build-aarch64-venus/staging/opt/venus` and stays
 separate from the X11 and Lavapipe libraries.
 
-The build needs the ARM64 musl cross toolchain, Python, Ninja, pkg-config and
+The repository's checksums, package preparation, library staging and V-to-C
+generation run through native V tools. The build needs the ARM64 musl cross
+toolchain, V, Ninja, pkg-config and
 OpenGothic's staged Vulkan loader, headers and host glslang tools. Build the
 engine first with `./scripts/build-opengothic-aarch64.sh --demo` or `--game`.
 `VINIX_VENUS_BUILD_DIR` and `VINIX_OPENGOTHIC_BUILD_DIR` override those outputs.
+
+Mesa's upstream generator SDK must be provisioned separately. The default
+entry point is `build-aarch64-venus/tools/bin/meson`; `VINIX_VENUS_MESON` selects
+another executable. Keep Meson 1.11.2, Mako 1.3.12, MarkupSafe 3.0.3, PyYAML
+6.0.3 and packaging 26.3 in that private SDK. The builder no longer creates a
+Python environment or invokes pip. Its dependency checks and staging can be
+qualified without executing Mesa's external generators.
 
 Boot with `VINIX_KEKVM_DIR="$HOME/code/kekvm" ./scripts/run-desktop-aarch64.sh --venus`.
 KekVM must have its GPU backend prepared with `make setup-gpu`. The launch
@@ -33,7 +42,7 @@ Short Venus waits poll for at most 2 ms before entering the driver's sleeping
 backoff. QEMU/HVF deliberately skips host sleep for intervals below 2 ms,
 which kept idle CPUs busy and contending with GPU work. On macOS the Venus
 launcher prepares a private QEMU copy with a 100 µs cutoff and enables
-Vinix's 1 ms virtual idle timer. `prepare-qemu.py` verifies the Mach-O symbol
+Vinix's 1 ms virtual idle timer. `prepare-qemu` runs V to verify the Mach-O symbol
 and complete instruction sequence before changing and signing that copy;
 an unknown bottle fails with an error. The original KekVM executable stays
 unchanged. Ordinary QEMU boots use a 4 ms virtual idle interval.

@@ -5,6 +5,7 @@ import memory
 import aarch64.cpu
 import aarch64.uart
 import dev.keyboard
+import wakesrc
 import klock
 
 fn C.vinix_call_void_fn(callback voidptr)
@@ -108,6 +109,7 @@ const abs_x = u16(0)
 const abs_y = u16(1)
 const rel_x = u16(0)
 const rel_y = u16(1)
+const rel_hwheel = u16(6)
 const rel_wheel = u16(8)
 
 // MMIO accessors with compiler barriers to prevent LDP/STP generation.
@@ -148,13 +150,14 @@ __global (
 	vi_alt_keys      = u8(0)
 	vi_alt_tab_chorded = false
 	vi_caps_active   = false
+	vi_num_active    = false
 	// Cmd, and whether a chord was sent while it was down. The desktop's
 	// window switcher is drawn for as long as Cmd is held, so unlike every
 	// other modifier this one's release has to be reported -- but only to
 	// someone who asked, which is what pressing Cmd-Tab counts as.
 	vi_meta_active   = false
 	vi_meta_chorded  = false
-	vi_outbuf        [64]u8
+	vi_outbuf        [4096]u8
 	vi_outlen        = u64(0)
 	// Pointer state, shared with /dev/pointer. `x`/`y` are raw device
 	// coordinates spanning 0..max, which is what an absolute device reports;
@@ -172,10 +175,17 @@ __global (
 	vi_ptr_pressed   = u32(0)
 	vi_ptr_released  = u32(0)
 	vi_ptr_scroll    = int(0)
+	vi_ptr_scroll_x  = int(0)
+	// Relative motion is scaled by this percentage before it is integrated;
+	// zero is 100. The remainders keep what a slow speed has not yet moved.
+	vi_ptr_speed     = int(0)
+	vi_ptr_rem_x     = int(0)
+	vi_ptr_rem_y     = int(0)
 	vi_ptr_callback  = voidptr(0)
 	// Another input driver polled alongside these devices; see
 	// set_extra_poller().
 	vi_extra_poller  = voidptr(0)
+	vi_event_held [256]bool
 )
 
 // /dev/pointer owns readiness and registers this after publishing its resource.
@@ -185,7 +195,7 @@ pub fn set_pointer_event_callback(callback voidptr) {
 	vi_ptr_callback = callback
 }
 
-// A USB keyboard or pointer (aarch64.xhci) reports through the same state as
+// A USB keyboard or pointer (dev.xhci) reports through the same state as
 // the virtio devices, so the console and /dev/pointer see one keyboard and one
 // pointer whichever bus they sit on. `callback` runs inside poll(), after the
 // virtio queues, and hands its events to the report_* functions below.
@@ -251,7 +261,7 @@ fn notify_pointer_event() {
 }
 
 fn vi_put(b u8) {
-	if vi_outlen < 64 {
+	if vi_outlen < u64(vi_outbuf.len) {
 		vi_outbuf[vi_outlen] = b
 		vi_outlen++
 	}
@@ -359,20 +369,49 @@ fn process_abs(code u16, value u32) {
 	}
 }
 
+// set_relative_speed scales relative pointer motion by `percent` (100 is the
+// device's own counts); /dev/pointer has already bounded it. Absolute devices
+// keep following where they are.
+pub fn set_relative_speed(percent int) {
+	vi_ptr_speed = percent
+	vi_ptr_rem_x = 0
+	vi_ptr_rem_y = 0
+}
+
+// scale_relative applies the speed to one delta, carrying the fraction a
+// division drops into the next so slow motion is not lost.
+fn scale_relative(delta int, vertical bool) int {
+	if vi_ptr_speed <= 0 || vi_ptr_speed == 100 {
+		return delta
+	}
+	total := delta * vi_ptr_speed + if vertical { vi_ptr_rem_y } else { vi_ptr_rem_x }
+	moved := total / 100
+	if vertical {
+		vi_ptr_rem_y = total - moved * 100
+	} else {
+		vi_ptr_rem_x = total - moved * 100
+	}
+	return moved
+}
+
 fn process_rel(code u16, value u32) {
 	// Relative axes arrive as a signed 32-bit delta.
 	delta := int(i32(value))
 	match code {
 		rel_x {
-			vi_ptr_x = clamp_axis(vi_ptr_x + delta, vi_ptr_max_x)
+			vi_ptr_x = clamp_axis(vi_ptr_x + scale_relative(delta, false), vi_ptr_max_x)
 			notify_pointer_event()
 		}
 		rel_y {
-			vi_ptr_y = clamp_axis(vi_ptr_y + delta, vi_ptr_max_y)
+			vi_ptr_y = clamp_axis(vi_ptr_y + scale_relative(delta, true), vi_ptr_max_y)
 			notify_pointer_event()
 		}
 		rel_wheel {
 			vi_ptr_scroll += delta
+			notify_pointer_event()
+		}
+		rel_hwheel {
+			vi_ptr_scroll_x += delta
 			notify_pointer_event()
 		}
 		else {}
@@ -380,8 +419,30 @@ fn process_rel(code u16, value u32) {
 }
 
 fn process_key(code u16, value u32) {
+	if console_key_events {
+		if code == 0 || code > 255 || value > 2 { return }
+		if value != 0 { wakesrc.report(.keyboard) }
+		vi_event_held[code] = value != 0
+		vi_shift_active = vi_event_held[42] || vi_event_held[54]
+		vi_ctrl_active = vi_event_held[29] || vi_event_held[97]
+		vi_alt_active = vi_event_held[56] || vi_event_held[100]
+		vi_alt_keys = (if vi_event_held[56] { u8(1) } else { u8(0) }) | (if vi_event_held[100] { u8(2) } else { u8(0) })
+		vi_meta_active = vi_event_held[125] || vi_event_held[126]
+		vi_meta_chorded = false
+		vi_alt_tab_chorded = false
+		if code == key_capslock && value == 1 { vi_caps_active = !vi_caps_active }
+		if code == 69 && value == 1 { vi_num_active = !vi_num_active }
+		mut bytes := [16]u8{}
+		n := keyboard.event_bytes(code, value, &bytes[0])
+		// Preserve whole records when the bounded input queue fills.
+		if vi_outlen + n <= u64(vi_outbuf.len) {
+			for i in 0 .. n { vi_put(bytes[i]) }
+		}
+		return
+	}
 	// Handle modifier keys (track press/release state)
 	match code {
+		69 { if value == 1 { vi_num_active = !vi_num_active }; return }
 		key_leftshift, key_rightshift {
 			vi_shift_active = value != 0
 			return
@@ -715,13 +776,23 @@ fn poll_device(idx int) {
 		ev_value := unsafe { *&u32(event_addr + 4) }
 		match ev_type {
 			ev_key {
+				// A key or a button going down ends a sleep, if it is allowed
+				// to. Its release does not: the release of the key that asked
+				// for the sleep arrives just as the machine has gone down.
 				if ev_code >= btn_left && ev_code <= btn_last {
+					if ev_value != 0 {
+						wakesrc.report(.pointer)
+					}
 					process_button(ev_code, ev_value)
 				} else {
+					if ev_value != 0 {
+						wakesrc.report(.keyboard)
+					}
 					process_key(ev_code, ev_value)
 				}
 			}
 			ev_abs {
+				wakesrc.report(.pointer)
 				process_abs(ev_code, ev_value)
 			}
 			ev_rel {

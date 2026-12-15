@@ -25,7 +25,39 @@ enum TaskbarMode {
 enum ThemeKind {
 	default_
 	macos
+	windows7
+	windows_xp
 }
+
+// GlassColor is one of the colours Windows 7 offers for its window borders,
+// Start menu and taskbar. `intensity` is that preset's own strength, 0..255:
+// how much of the glass is the colour rather than what is behind it.
+struct GlassColor {
+	name      string
+	color     u32
+	intensity u32
+}
+
+// The sixteen presets of Windows 7's Window Color and Appearance page, in its
+// order. The first, Sky, is what a new installation wears.
+const glass_colors = [
+	GlassColor{'Sky', 0x74b8fc, 0x6b},
+	GlassColor{'Twilight', 0x0045ac, 0xa8},
+	GlassColor{'Sea', 0x31cece, 0x80},
+	GlassColor{'Leaf', 0x15a600, 0x66},
+	GlassColor{'Lime', 0x98d937, 0x66},
+	GlassColor{'Sun', 0xfadc0e, 0x54},
+	GlassColor{'Pumpkin', 0xff9900, 0x80},
+	GlassColor{'Ruby', 0xce0f0f, 0xa8},
+	GlassColor{'Fuchsia', 0xff0099, 0x66},
+	GlassColor{'Blush', 0xfcc7f8, 0x70},
+	GlassColor{'Violet', 0x6f3ca2, 0x85},
+	GlassColor{'Lavender', 0x8c5a94, 0x52},
+	GlassColor{'Taupe', 0x95814a, 0x66},
+	GlassColor{'Chocolate', 0x501b1b, 0xa8},
+	GlassColor{'Slate', 0x555555, 0x80},
+	GlassColor{'Frost', 0xfbfbfb, 0x54},
+]
 
 // The language the desktop and its own applications speak. Each has a
 // translations/<code>.tr file; translations.v looks text up in it.
@@ -79,8 +111,13 @@ struct Settings {
 mut:
 	button_side  ButtonSide
 	taskbar_mode TaskbarMode
+	// Optional taskbar navigation controls start hidden; shortcuts remain active.
+	taskbar_show_overview   bool
+	taskbar_show_workspaces bool
 	theme        ThemeKind
-	language     DesktopLanguage
+	// Index into glass_colors: what the Windows 7 theme tints its glass with.
+	glass_color int
+	language    DesktopLanguage
 	// Clock defaults preserve the desktop's existing taskbar presentation.
 	clock_24_hour      bool = true
 	clock_show_seconds bool = true
@@ -94,6 +131,171 @@ mut:
 	// each, and the one typing uses now. The current one is always enabled.
 	keyboard_layouts u32 = keyboard_layout_default_mask
 	keyboard_layout  KeyboardLayout
+	// Minutes without input before the display turns off and before the
+	// machine sleeps; zero is never. See idle_timer.v.
+	//
+	// Both start at never. Turning the display off has only been run in host
+	// tests, never in a virtual machine or on a machine, and a default that
+	// can leave somebody in front of a black screen is not turned on until it
+	// has been. Whoever chooses a time gets one.
+	display_off_minutes int
+	sleep_minutes       int
+	// What closing the lid does and which performance profile the CPUs keep.
+	// The kernel holds both while it runs, so the desktop puts them back from
+	// here when it starts.
+	lid_action    LidAction
+	power_profile PowerProfile
+	// How far a trackpad or mouse moves the pointer, as a percentage of what
+	// the kernel's drivers do by themselves; one of pointer_speed_choices.
+	// The kernel holds it only while it runs, as it does the two above.
+	pointer_speed int = pointer_speed_default
+	// What the desktop draws with. See renderer.v.
+	renderer Renderer
+}
+
+// ── Graphics ───────────────────────────────────────────────────────
+
+// What draws the desktop. Automatic is the first of the others that works.
+enum Renderer {
+	automatic
+	gfx
+	mesa
+	software
+}
+
+// In the order Settings offers them.
+const renderers = [Renderer.automatic, .gfx, .mesa, .software]!
+
+// code names the renderer in the preference file.
+fn (r Renderer) code() string {
+	return match r {
+		.automatic { 'auto' }
+		.gfx { 'gfx' }
+		.mesa { 'mesa' }
+		.software { 'software' }
+	}
+}
+
+fn renderer_from_code(code string) ?Renderer {
+	for renderer in renderers {
+		if renderer.code() == code {
+			return renderer
+		}
+	}
+	return none
+}
+
+// ── Pointer ────────────────────────────────────────────────────────
+
+// The speeds Settings offers. Each scales the Apple touchpad's gains exactly,
+// and the kernel accepts 25..400.
+const pointer_speed_choices = [50, 75, 100, 150, 200, 300, 400]!
+const pointer_speed_default = 100
+
+fn pointer_speed_offered(percent int) bool {
+	for choice in pointer_speed_choices {
+		if choice == percent {
+			return true
+		}
+	}
+	return false
+}
+
+// ── Power ──────────────────────────────────────────────────────────
+
+// The idle timeouts Settings offers, in minutes. Zero is never.
+const idle_timeout_choices = [0, 1, 2, 5, 10, 15, 30, 60]!
+
+// What closing the lid does, in the kernel's words for /sys/power/lid/action.
+enum LidAction {
+	suspend
+	ignore
+}
+
+fn (a LidAction) code() string {
+	return match a {
+		.suspend { 'suspend' }
+		.ignore { 'ignore' }
+	}
+}
+
+fn lid_action_from_code(code string) ?LidAction {
+	if code == 'suspend' {
+		return .suspend
+	}
+	if code == 'ignore' {
+		return .ignore
+	}
+	return none
+}
+
+// The CPUs' performance profile. `automatic` leaves the choice to the kernel,
+// which follows the power source; the others are the kernel's own three.
+enum PowerProfile {
+	automatic
+	performance
+	balanced
+	power_saver
+}
+
+const power_profiles = [PowerProfile.automatic, .performance, .balanced, .power_saver]!
+
+// code names the profile in the preference file. All but `auto` are also what
+// /sys/devices/system/cpu/cpufreq/profile reads and takes.
+fn (p PowerProfile) code() string {
+	return match p {
+		.automatic { 'auto' }
+		.performance { 'performance' }
+		.balanced { 'balanced' }
+		.power_saver { 'power_saver' }
+	}
+}
+
+fn power_profile_from_code(code string) ?PowerProfile {
+	for profile in power_profiles {
+		if profile.code() == code {
+			return profile
+		}
+	}
+	return none
+}
+
+fn idle_timeout_offered(minutes int) bool {
+	for choice in idle_timeout_choices {
+		if choice == minutes {
+			return true
+		}
+	}
+	return false
+}
+
+// The display is not left on by a machine that has gone to sleep: when both
+// timeouts are set, the display's is not the later of the two.
+fn idle_timeouts_valid(display_off int, sleep int) bool {
+	return idle_timeout_offered(display_off) && idle_timeout_offered(sleep)
+		&& (display_off == 0 || sleep == 0 || display_off <= sleep)
+}
+
+// Choosing one timeout moves the other when the pair would no longer hold:
+// the one just chosen is the one the user meant.
+fn (mut s Settings) set_display_off_minutes(minutes int) {
+	if !idle_timeout_offered(minutes) {
+		return
+	}
+	s.display_off_minutes = minutes
+	if minutes != 0 && s.sleep_minutes != 0 && s.sleep_minutes < minutes {
+		s.sleep_minutes = minutes
+	}
+}
+
+fn (mut s Settings) set_sleep_minutes(minutes int) {
+	if !idle_timeout_offered(minutes) {
+		return
+	}
+	s.sleep_minutes = minutes
+	if minutes != 0 && s.display_off_minutes > minutes {
+		s.display_off_minutes = minutes
+	}
 }
 
 // ── Keyboard ───────────────────────────────────────────────────────
@@ -211,11 +413,23 @@ struct WallpaperColor {
 	bottom u32
 }
 
+// Preferences and the wire name a colour by its place here, so a place keeps
+// its colour: new ones join the end. The first is the default. Black took that
+// place from Midnight, which moved to the end, so that everyone who had not
+// chosen a colour gets the new one. Black, Ink, Carbon and Eclipse stay darker
+// than the body of a dark window, which would otherwise melt into them.
 const wallpaper_colors = [
-	WallpaperColor{'Midnight', 0x141d33, 0x3c5a86},
+	WallpaperColor{'Black', 0x000000, 0x171a20},
 	WallpaperColor{'Slate', 0x2b3038, 0x4d545e},
 	WallpaperColor{'Forest', 0x11301f, 0x2f6b46},
 	WallpaperColor{'Plum', 0x2a1533, 0x5d3a70},
 	WallpaperColor{'Ember', 0x33190f, 0x8a4426},
 	WallpaperColor{'Graphite', 0x6e6e73, 0x6e6e73},
+	WallpaperColor{'Midnight', 0x141d33, 0x3c5a86},
+	WallpaperColor{'Ink', 0x02040a, 0x0d1830},
+	WallpaperColor{'Carbon', 0x070707, 0x19191b},
+	WallpaperColor{'Eclipse', 0x171a21, 0x000000},
 ]
+const wallpaper_midnight = 6
+// How many colours a desktop had before Black, the first of them Midnight.
+const wallpaper_colors_older = 6

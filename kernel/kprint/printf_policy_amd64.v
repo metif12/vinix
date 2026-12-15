@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+
 module kprint
 
 import dev.serial
@@ -8,3 +11,9 @@ fn policy_serial(character u8, panic bool) {
 }
 
 fn policy_terminal(text &char, len u64) { term.print(text, len) }
+
+// A panic is to be read: it lights a screen that is dark for a sleep.
+fn policy_panic_terminal(text &char, len u64) {
+	term.screen_for_panic()
+	term.print(text, len)
+}

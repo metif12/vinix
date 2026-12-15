@@ -1,5 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2026 Alexander Medvednikov
+//
+// Apple's System Management Controller: the battery, the charger, the
+// temperatures and the fans of an Apple Silicon machine.
+//
+// One thread talks to the SMC. Ten times a second it takes what the firmware
+// has sent unasked, and once a second it reads: the charge percentage and
+// the telemetry the two device nodes are made of (/dev/battery,
+// /dev/battery-power; docs/m1-battery.md), and then the keys of class.v --
+// the battery and the charger for /sys/class/power_supply, the temperatures
+// and fans for /sys/class/thermal and /sys/class/hwmon. Everybody else reads
+// what that thread last published. The worker also handles lid polling,
+// charge limit and GPIO writes, and the platform's final power-off request.
+//
+// The mailbox words, the keys and what they mean are in core/, which has no
+// kernel in it and is tested on the build machine (tests/apple_smc/core).
+// In a kernel built with -d applesmc_selftest a simulated SMC answers in
+// place of the mailbox, on any machine, and a real one is never touched.
 @[has_globals]
 module smc
 
@@ -28,11 +45,17 @@ struct Snapshot {
 mut:
 	bytes  [128]u8
 	length int
+	// How much of it this open has been given.
+	taken int
 }
 
 // One Resource is shared by all opens. Each Handle gets its own small text
 // snapshot, retained across short reads and freed on the last close (including
 // dup/fork). A status bar should reopen the device for each new sample.
+//
+// The place in the snapshot is kept here, with the snapshot: the kernel hands
+// a character device no file offset (every read arrives with 0), so going by
+// the offset gave the same text again for ever and never the end of it.
 struct Battery {
 mut:
 	stat      stat.Stat
@@ -93,6 +116,127 @@ fn enabled(node &devicetree.DTNode) bool {
 	return values.len == 1 && (values[0] == 'okay' || values[0] == 'ok')
 }
 
+// Where the SMC is: its mailbox, and the SRAM its buffers and shared memory are in.
+struct Place {
+	mailbox   u64
+	sram      u64
+	sram_size u64
+}
+
+// From the tree m1n1 writes for Linux, whose addresses and names are the M1's.
+fn linux_place() ?Place {
+	node := devicetree.find_compatible('apple,t8103-smc') or {
+		println('apple-smc: no compatible M1 SMC; battery not registered')
+		return none
+	}
+	if !enabled(node) {
+		println('apple-smc: SMC node disabled in the device tree')
+		return none
+	}
+	sram := devicetree.get_named_reg(node, 'sram') or {
+		println('apple-smc: missing translated SRAM resource')
+		return none
+	}
+	channels := devicetree.get_u32_array(node, 'mboxes') or {
+		println('apple-smc: SMC node has no mboxes property')
+		return none
+	}
+	defer { unsafe { channels.free() } }
+	if channels.len != 1 {
+		println('apple-smc: expected one zero-argument mailbox')
+		return none
+	}
+	provider := devicetree.find_phandle(channels[0]) or {
+		println('apple-smc: mailbox phandle resolves to no node')
+		return none
+	}
+	if !enabled(provider) {
+		println('apple-smc: mailbox provider disabled in the device tree')
+		return none
+	}
+	cells := devicetree.get_u32(provider, '#mbox-cells') or {
+		println('apple-smc: mailbox provider has no #mbox-cells')
+		return none
+	}
+	compatible := devicetree.get_string_list(provider, 'compatible') or {
+		println('apple-smc: mailbox provider has no compatible property')
+		return none
+	}
+	defer { unsafe { compatible.free() } }
+	if cells != 0 || 'apple,asc-mailbox-v4' !in compatible {
+		println('apple-smc: unsupported mailbox provider')
+		return none
+	}
+	regs := devicetree.get_translated_reg_ranges(provider) or {
+		println('apple-smc: mailbox registers do not translate to an address')
+		return none
+	}
+	defer { unsafe { regs.free() } }
+	if regs.len != 1 || regs[0].base == 0 || regs[0].size < 0x1000
+		|| regs[0].base > ~u64(0) - 0xfff {
+		println('apple-smc: invalid mailbox register range')
+		return none
+	}
+
+	return Place{
+		mailbox:   regs[0].base
+		sram:      sram.base
+		sram_size: sram.size
+	}
+}
+
+// The mailbox of an ASC of the kind the SMC is, from its first register.
+const asc_mailbox = u64(0x8000)
+
+// From iBoot's own tree, as on the M5. The protocol is the M1's, so this is all
+// there is to it: Linux drives both with one driver (drivers/mfd/macsmc.c). The
+// firmware runs already. Its SRAM is in the nub, as an address of the CPU's.
+fn adt_place() ?Place {
+	chip := devicetree.adt_chip_id()
+	if chip != 0x6050 && chip != 0x8142 {
+		C.kprintf(c'apple-smc: no known SMC in SoC 0x%llx; battery not registered\n', u64(chip))
+		return none
+	}
+	node := devicetree.find_node('/arm-io/smc') or {
+		println('apple-smc: no SMC in the Apple device tree')
+		return none
+	}
+	role := devicetree.get_string_prop(node, 'role') or { '' }
+	kinds := devicetree.get_string_list(node, 'compatible') or {
+		println('apple-smc: SMC node has no compatible property')
+		return none
+	}
+	defer { unsafe { kinds.free() } }
+	if role != 'SMC' || 'iop,ascwrap-v6' !in kinds {
+		println('apple-smc: unsupported SMC node')
+		return none
+	}
+	regs := devicetree.get_translated_reg_ranges(node) or {
+		println('apple-smc: SMC registers do not translate to an address')
+		return none
+	}
+	defer { unsafe { regs.free() } }
+	if regs.len == 0 || regs[0].base == 0 || regs[0].size < asc_mailbox + 0x1000
+		|| regs[0].base > ~u64(0) - regs[0].size {
+		println('apple-smc: invalid SMC register range')
+		return none
+	}
+	for nub in node.children {
+		base := devicetree.get_le_u64(nub, 'region-base') or { continue }
+		size := devicetree.get_le_u64(nub, 'region-size') or { continue }
+		if base == 0 || size < u64(shmem_bytes) || size > 0x1000000 || base > ~u64(0) - size {
+			continue
+		}
+		return Place{
+			mailbox:   regs[0].base + asc_mailbox
+			sram:      base
+			sram_size: size
+		}
+	}
+	println('apple-smc: SMC node gives no SRAM')
+	return none
+}
+
 // Called only after DT parsing, scheduler/timer initialization and /dev mount.
 // Never guess register addresses on a missing or incompatible device tree.
 // Every path out of here says why. A machine that reaches the desktop and
@@ -103,72 +247,35 @@ pub fn initialise() {
 	if battery_device != unsafe { nil } {
 		return
 	}
+	$if applesmc_selftest ? {
+		// The SMC of this kernel is its own; see the top of this file.
+		selftest_initialise()
+		return
+	}
 	if !devicetree.is_available() {
 		println('apple-smc: no device tree; battery not registered')
 		return
 	}
-	node := devicetree.find_compatible('apple,t8103-smc') or {
-		println('apple-smc: no compatible M1 SMC; battery not registered')
-		return
+	place := if devicetree.is_apple_adt() {
+		adt_place() or { return }
+	} else {
+		linux_place() or { return }
 	}
-	if !enabled(node) {
-		println('apple-smc: SMC node disabled in the device tree')
-		return
-	}
-	sram := devicetree.get_named_reg(node, 'sram') or {
-		println('apple-smc: missing translated SRAM resource')
-		return
-	}
-	channels := devicetree.get_u32_array(node, 'mboxes') or {
-		println('apple-smc: SMC node has no mboxes property')
-		return
-	}
-	defer { unsafe { channels.free() } }
-	if channels.len != 1 {
-		println('apple-smc: expected one zero-argument mailbox')
-		return
-	}
-	provider := devicetree.find_phandle(channels[0]) or {
-		println('apple-smc: mailbox phandle resolves to no node')
-		return
-	}
-	if !enabled(provider) {
-		println('apple-smc: mailbox provider disabled in the device tree')
-		return
-	}
-	cells := devicetree.get_u32(provider, '#mbox-cells') or {
-		println('apple-smc: mailbox provider has no #mbox-cells')
-		return
-	}
-	compatible := devicetree.get_string_list(provider, 'compatible') or {
-		println('apple-smc: mailbox provider has no compatible property')
-		return
-	}
-	defer { unsafe { compatible.free() } }
-	if cells != 0 || 'apple,asc-mailbox-v4' !in compatible {
-		println('apple-smc: unsupported mailbox provider')
-		return
-	}
-	regs := devicetree.get_translated_reg_ranges(provider) or {
-		println('apple-smc: mailbox registers do not translate to an address')
-		return
-	}
-	defer { unsafe { regs.free() } }
-	if regs.len != 1 || regs[0].base == 0 || regs[0].size < 0x1000
-		|| regs[0].base > ~u64(0) - 0xfff {
-		println('apple-smc: invalid mailbox register range')
-		return
-	}
-
 	mut dev := &Battery{
-		mbox: mailbox.new_mailbox(regs[0].base)
+		mbox: mailbox.new_mailbox(place.mailbox)
 		state: memory.malloc(u64(smccore.vinix_smc_state_size()))
 		snapshots: map[u64]Snapshot{}
 	}
-	result := smccore.vinix_smc_boot(dev.state, voidptr(dev), send, recv, clock, relax,
-		cpu.read_cntfrq_el0(), sram.base, sram.size)
+	start(mut dev, send, recv, place.sram, place.sram_size, false)
+}
+
+// Start the client on a transport and publish what its SMC has. `dev` is
+// freed here when the SMC does not answer.
+fn start(mut dev Battery, to_smc smccore.Vinix_smc_send_fn, from_smc smccore.Vinix_smc_recv_fn, sram_base u64, sram_size u64, simulated bool) {
+	result := smccore.vinix_smc_boot(dev.state, voidptr(dev), to_smc, from_smc, clock, relax,
+		cpu.read_cntfrq_el0(), sram_base, sram_size)
 	if result < 0 {
-		C.printf(c'apple-smc: probe failed: %s\n', smccore.vinix_smc_error(result))
+		C.kprintf(c'apple-smc: probe failed: %s\n', smccore.vinix_smc_error(result))
 		// No DMA allocations were made and no firmware buffer points at dev.
 		unsafe {
 			free(dev.state)
@@ -182,8 +289,12 @@ pub fn initialise() {
 	dev.sampled_at = smccore.vinix_smc_sample_time(dev.state)
 	dev.frequency = cpu.read_cntfrq_el0()
 	battery_device = dev
+	// The keys behind the power supply and thermal classes, before anything
+	// can ask for them and before the thread that reads them exists.
+	class_probe(mut dev, simulated, initial)
 	if initial == -4 { // VINIX_SMC_NO_KEY: no supported battery on this machine.
 		println('apple-smc: BUIC/BRSC unavailable; battery not registered')
+		class_register(false)
 		spawn service()
 		return
 	}
@@ -204,37 +315,58 @@ pub fn initialise() {
 	power.status = file.pollin
 	battery_power_device = power
 	fs.devtmpfs_add_device(power, 'battery-power')
+	class_register(true)
 	// Publish all Resource fields before starting the polling worker.
 	// System endpoint traffic must be serviced even without userspace readers.
 	spawn service()
 	if initial >= 0 {
-		C.printf(c'apple-smc: /dev/battery: %d%%\n', initial)
+		C.kprintf(c'apple-smc: /dev/battery: %d%%\n', initial)
 	} else {
-		C.printf(c'apple-smc: /dev/battery: %s\n', smccore.vinix_smc_error(initial))
+		C.kprintf(c'apple-smc: /dev/battery: %s\n', smccore.vinix_smc_error(initial))
 	}
 }
 
 fn service() {
 	mut dev := battery_device
+	mut c := smc_class
 	// Reuse the timer rather than allocating one ten times per second.
 	// event.await consumes a pending timer event before sleep.
 	mut timer := time.new_timer(time.TimeSpec{tv_nsec: 100_000_000})
 	for {
 		event.await_one(mut timer.event, true) or {}
 		timer.disarm()
+		if katomic.cas(mut &c.power_off_state, power_off_requested, power_off_started) {
+			c.issue_power_off(dev.state)
+			katomic.store(mut &c.power_off_state, power_off_done)
+			break
+		}
+		c.poll_lid(dev.state)
+		if smccore.vinix_smc_failure(dev.state) < 0 {
+			C.kprintf(c'apple-smc: battery service stopped: %s\n', smccore.vinix_smc_error(smccore.vinix_smc_failure(dev.state)))
+			break
+		}
+		// Park telemetry and requests, with lid polling still available.
+		if c.stay_parked() {
+			timer.when = time.TimeSpec{tv_nsec: 100_000_000}
+			timer.arm()
+			continue
+		}
 		// No Resource spinlock during firmware waits: Vinix spinlocks mask
 		// interrupts. This worker alone owns the mutable protocol state.
-		result := smccore.vinix_smc_poll(dev.state, 64)
+		if katomic.load(&c.parked) != 0 {
+			smccore.invalidate_telemetry(dev.state)
+		}
+		mut result := smccore.vinix_smc_poll(dev.state, 64)
 		capacity := if result >= 0 { smccore.vinix_smc_refresh(dev.state) } else { result }
 		sampled_at := smccore.vinix_smc_sample_time(dev.state)
 		dev.l.acquire()
 		dev.sample = capacity
 		dev.sampled_at = sampled_at
 		dev.l.release()
+		mut flags := u32(0)
+		mut voltage := i32(0)
+		mut current := i32(0)
 		if battery_power_device != unsafe { nil } && result >= 0 {
-			mut flags := u32(0)
-			mut voltage := i32(0)
-			mut current := i32(0)
 			mut watts := i32(0)
 			power_result := smccore.vinix_smc_refresh_power(dev.state, &flags, &voltage, &current, &watts)
 			power_at := smccore.vinix_smc_power_time(dev.state)
@@ -247,20 +379,27 @@ fn service() {
 			power.current_ma = current
 			power.power_mw = watts
 			power.l.release()
+			if power_result < 0 {
+				flags = 0
+			}
+		}
+		if result >= 0 {
+			result = c.round(dev.state, capacity, flags, voltage, current)
 		}
 		if result < 0 {
-			C.printf(c'apple-smc: battery service stopped: %s\n', smccore.vinix_smc_error(result))
+			C.kprintf(c'apple-smc: battery service stopped: %s\n', smccore.vinix_smc_error(result))
 			break
 		}
 		timer.when = time.TimeSpec{tv_nsec: 100_000_000}
 		timer.arm()
 	}
+	c.gone()
 	unsafe { free(timer) }
 	sched.dequeue_and_die()
 }
 
-fn (mut this Battery) read(handle voidptr, buf voidptr, loc u64, count u64) ?i64 {
-	if count == 0 || loc >= u64(if this.power_only { 128 } else { 4 }) {
+fn (mut this Battery) read(handle voidptr, buf voidptr, _loc u64, count u64) ?i64 {
+	if count == 0 {
 		return 0
 	}
 	if handle == unsafe { nil } {
@@ -293,12 +432,14 @@ fn (mut this Battery) read(handle voidptr, buf voidptr, loc u64, count u64) ?i64
 		this.snapshots[key] = value
 		value
 	}
-	if loc >= u64(sample.length) {
+	if sample.taken >= sample.length {
 		return 0
 	}
-	remaining := u64(sample.length) - loc
+	remaining := u64(sample.length - sample.taken)
 	n := if count < remaining { count } else { remaining }
-	unsafe { C.memcpy(buf, voidptr(&sample.bytes[int(loc)]), n) }
+	unsafe { C.memcpy(buf, voidptr(&sample.bytes[sample.taken]), n) }
+	sample.taken += int(n)
+	this.snapshots[key] = sample
 	return i64(n)
 }
 

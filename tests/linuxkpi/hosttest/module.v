@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module hosttest
 
 import os
@@ -64,7 +65,7 @@ pub fn generate_header_primitives(output string, arch string, host bool, impleme
 	}
 	mut declarations := []string{}
 	common := os.read_file(os.join_path(source, 'common.v'))!
-	for name in ['spinlock_t', 'task_struct'] { declarations << foreign_type(common, name)! }
+	for name in ['spinlock_t', 'task_struct', 'vkh_const_char_p'] { declarations << foreign_type(common, name)! }
 	declarations << foreign_type(os.read_file(os.join_path(source, 'wait.v'))!, 'atomic_t')!
 	os.write_file(os.join_path(isolated, 'native_types.v'), '@[translated]\nmodule headercore\n' +
 		'#include "linuxkpi_header_primitive_v_contract.h"\n' + declarations.join('\n') + '\n')!
@@ -90,8 +91,31 @@ pub fn generate_module(source string, output string, arch string, defines []stri
 }
 
 pub fn generate_module_capture(source string, output string, arch string, defines []string) !Result {
-	selected := command(['sh', '-c', '. "$1/build-support/find-v.sh"; printf "%s" "$V"', 'find-v',
-		root()], '', -1, os.environ())!.stdout
+	return generate_module_with_capture(source, output, arch, defines, capture)
+}
+
+// Command owners may supply cancellation without changing the producer's
+// copy, ABI metadata, compiler flags or generated symbol policy.
+pub fn generate_module_with_capture(source string, output string, arch string, defines []string,
+	runner fn ([]string, string, int, map[string]string) !Result) !Result {
+	return generate_module_with_runners(source, output, arch, defines, command, runner)
+}
+
+// Opt in to the same supplied owner for selection and C emission. Existing
+// with_capture callers retain their original selection capture contract.
+pub fn generate_module_with_full_capture(source string, output string, arch string, defines []string,
+	runner fn ([]string, string, int, map[string]string) !Result) !Result {
+	return generate_module_with_runners(source, output, arch, defines, runner, runner)
+}
+
+fn generate_module_with_runners(source string, output string, arch string, defines []string,
+	selection_runner fn ([]string, string, int, map[string]string) !Result,
+	runner fn ([]string, string, int, map[string]string) !Result) !Result {
+	selection := ['sh', '-c', '. "$1/build-support/find-v.sh"; printf "%s" "$V"', 'find-v', root()]
+	selected_result := selection_runner(selection, '', -1, os.environ())!
+	// Preserve command()'s original selection failure diagnostic.
+	if selected_result.code != 0 { return error('Command failed: see ') }
+	selected := selected_result.stdout
 	work := work_dir('', 'vinix-v-module-')!
 	defer { module_remove_tree(work) or { eprintln(err) } }
 	name := module_name(source)
@@ -105,7 +129,8 @@ pub fn generate_module_capture(source string, output string, arch string, define
 	module_copy(source, module_join(work, name))!
 	mut imported_abiargs := false
 	for path in module_paths(source)! {
-		for line in module_read(path)!.split('\n') {
+		lines := module_read(path)!.split('\n')
+		for line in lines {
 			trimmed := module_trim(line)
 			if trimmed.starts_with('import abiargs') {
 				tail := trimmed['import abiargs'.len..]
@@ -124,7 +149,7 @@ pub fn generate_module_capture(source string, output string, arch string, define
 	argv << ['-o', output, work]
 	mut env := os.environ()
 	env['V_C_ERROR_BUG_REPORT_DISABLED'] = '1'
-	compiled := capture(argv, '', -1, env)!
+	compiled := runner(argv, '', -1, env)!
 	if compiled.code != 0 { return ModuleCommandError{argv, compiled} }
 	mut text := scalar_metadata(source, module_read(output)!)!
 	for symbol in ['_vinit', '_vcleanup', '_vinit_caller', '_vcleanup_caller', '_vno_main_init_caller',
@@ -132,7 +157,7 @@ pub fn generate_module_capture(source string, output string, arch string, define
 		text = module_replace(text, symbol, name + '_' + symbol, false)
 	}
 	if imported_abiargs { text = module_replace(text, 'abiargs__', name + '__abiargs__', true) }
-	if text.split('\n').any(it.contains('visibility("default"))) ') && it.all_after('visibility("default"))) ').contains(' backtrace(') && !it.all_after('visibility("default"))) ').all_before(' backtrace(').contains(';')) {
+	if module_has_export(text, 'backtrace') {
 		text = '#define __V_HAVE_EXECINFO_H 1\n' + text
 	}
 	module_write(output, text)!
@@ -144,7 +169,8 @@ fn readonly_metadata(source string, marker string) !map[string][]string {
 	mut paths := module_paths(source)!
 	paths.sort()
 	for path in paths {
-		for line in module_read(path)!.split('\n') {
+		lines := module_read(path)!.split('\n')
+		for line in lines {
 			if !line.starts_with(marker) { continue }
 			value := module_trim_right(line[marker.len..])
 			pieces := value.split('.')
@@ -206,14 +232,30 @@ fn module_signature(prototype string) !(string, string, string) {
 	if !prototype.ends_with(')') { return error('Unsupported exported declaration: ' + prototype) }
 	runes := prototype.runes()
 	for index, ch in runes {
-		if index == 0 || ch != ` ` { continue }
-		mut end := index + 1
+		if index == 0 || index + 1 == runes.len || ch != ` ` { continue }
+		parenthesized := runes[index + 1] == `(`
+		start := if parenthesized { index + 2 } else { index + 1 }
+		mut end := start
 		for end < runes.len && module_word(runes[end]) { end++ }
-		if end > index + 1 && end < runes.len && runes[end] == `(` {
-			return runes[..index].string(), runes[index + 1..end].string(), runes[end + 1..runes.len - 1].string()
+		if end == start { continue }
+		mut argument_start := end
+		if parenthesized {
+			if end == runes.len || runes[end] != `)` { continue }
+			argument_start++
+		}
+		if argument_start < runes.len && runes[argument_start] == `(` {
+			return runes[..index].string(), runes[start..end].string(), runes[argument_start + 1..runes.len - 1].string()
 		}
 	}
 	return error('Unsupported exported declaration: ' + prototype)
+}
+
+fn module_has_export(text string, symbol string) bool {
+	for prototype in module_prototypes(text) {
+		_, name, _ := module_signature(prototype) or { continue }
+		if name == symbol { return true }
+	}
+	return false
 }
 
 pub fn emit_module_header(source string, output string, header string) ! {
@@ -253,7 +295,8 @@ pub fn emit_module_header(source string, output string, header string) ! {
 		name_start := declaration.index(name) or { return error('substring not found') }
 		mut types := [module_trim(declaration[..name_start])]
 		parameter_text := declaration.all_after('(').all_before_last(');')
-		for parameter in parameter_text.split(',') { types << module_parameter_type(parameter) }
+		parameter_parts := parameter_text.split(',')
+		for parameter in parameter_parts { types << module_parameter_type(parameter) }
 		mut allowed := ['void', 'bool', 'char', 'short', 'int', 'long', 'float', 'double', 'const',
 			'signed', 'unsigned', 'size_t', 'intptr_t']
 		for prefix in ['', 'u'] {

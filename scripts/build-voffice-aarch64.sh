@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Package VOffice Writer and Calc for Vinix as the release asset that
 # `pkg install voffice` downloads. The desktop image never runs this: VOffice
 # is an optional application whose source is a separate checkout.
@@ -36,10 +36,10 @@ done
 
 if [ -n "${VINIX_UI2_SOURCE:-}" ]; then
     UI2_SOURCE="$VINIX_UI2_SOURCE"
-elif [ -f "$SCRIPT_DIR/../ui2/v.mod" ]; then
-    UI2_SOURCE="$SCRIPT_DIR/../ui2"
+elif [ -f "$SCRIPT_DIR/../ui/v.mod" ]; then
+    UI2_SOURCE="$SCRIPT_DIR/../ui"
 else
-    UI2_SOURCE="$SCRIPT_DIR/third_party/ui2"
+    UI2_SOURCE="$SCRIPT_DIR/third_party/ui"
 fi
 if [ -n "${VINIX_OFFICE_SOURCE:-}" ]; then
     OFFICE_SOURCE="$VINIX_OFFICE_SOURCE"
@@ -70,7 +70,7 @@ if [ ! -f "$OFFICE_SOURCE/v.mod" ] || [ ! -f "$OFFICE_SOURCE/cmd/excel/main.v" ]
     exit 1
 fi
 if [ ! -f "$UI2_SOURCE/v.mod" ]; then
-    echo "ERROR: ui2 not found at $UI2_SOURCE." >&2
+    echo "ERROR: ui not found at $UI2_SOURCE." >&2
     exit 1
 fi
 if [ ! -f "$SYSROOT/usr/lib/libc.a" ] || [ ! -d "$SYSROOT/usr/include" ]; then
@@ -115,7 +115,7 @@ fi
 
 echo "==> Building VOffice Calc and Writer for aarch64 Vinix..."
 mkdir -p "$BUILD_DIR"
-python3 "$SCRIPT_DIR/desktop/tools/build_voffice.py" \
+"$SCRIPT_DIR/desktop/tools/build_voffice" \
     --repo "$SCRIPT_DIR" --office-source "$OFFICE_SOURCE" --ui2-source "$UI2_SOURCE" \
     --output "$BUILD_DIR/bin" --work "$BUILD_DIR/work" \
     --v "$V" --arch arm64 --clang "$LLVM_BIN/clang" --strip "$LLVM_BIN/llvm-strip" \

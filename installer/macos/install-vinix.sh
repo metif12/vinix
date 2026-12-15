@@ -14,7 +14,7 @@ STUB_BYTES=2499805184
 
 usage() {
     cat <<'EOF'
-usage: install-vinix.sh --confirmed --disk diskN --space-gb N [--payload PATH] [--cleanup-payload]
+usage: install-vinix.sh --confirmed --disk diskN --space-gb N [--mode initramfs|ssd] [--payload PATH] [--cleanup-payload]
 
 This support command is normally launched by Vinix Installer.app. It downloads
 and verifies the Vinix image and upstream Asahi/m1n1 components, prepares the
@@ -52,12 +52,12 @@ resolve_payload() {
 }
 
 if [ "${1:-}" = "--run-prepared" ]; then
-    [ "$#" -eq 4 ] || fail "invalid prepared invocation"
+    [ "$#" -eq 5 ] || fail "invalid prepared invocation"
     WORK=$2
     TARGET_DISK=$3
     SPACE_BYTES=$4
     [ "$(id -u)" -eq 0 ] || fail "prepared installer must run as root"
-    [ -f "$WORK/vinix_auto.py" ] && [ -f "$WORK/installer_data.json" ] \
+    [ -x "$WORK/vinix-auto" ] && [ -f "$WORK/installer_data.json" ] \
         || fail "prepared installer is incomplete"
     cd "$WORK"
     export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
@@ -68,15 +68,17 @@ if [ "${1:-}" = "--run-prepared" ]; then
     export REPO_BASE="$WORK"
     export EXPERT=1
     export DISTRO=Vinix
-    export DISTRO_DOCS=https://github.com/vlang/vinix/tree/master/installer/macos
+    export DISTRO_DOCS=https://github.com/vinixorg/vinix/tree/master/installer/macos
     export VINIX_TARGET_DISK="$TARGET_DISK"
     export VINIX_SPACE_BYTES="$SPACE_BYTES"
-    exec "$WORK/Frameworks/Python.framework/Versions/3.13/bin/python3.13" "$WORK/vinix_auto.py"
+    export VINIX_INSTALL_MODE="$5"
+    exec "$WORK/vinix-auto"
 fi
 
 CONFIRMED=0
 TARGET_DISK=
 SPACE_GB=
+MODE=initramfs
 PAYLOAD=
 CLEANUP_PAYLOAD=0
 while [ "$#" -gt 0 ]; do
@@ -84,6 +86,7 @@ while [ "$#" -gt 0 ]; do
         --confirmed) CONFIRMED=1; shift ;;
         --disk) [ "$#" -ge 2 ] || fail "--disk needs a value"; TARGET_DISK=$2; shift 2 ;;
         --space-gb) [ "$#" -ge 2 ] || fail "--space-gb needs a value"; SPACE_GB=$2; shift 2 ;;
+        --mode) [ "$#" -ge 2 ] || fail "--mode needs a value"; MODE=$2; shift 2 ;;
         --payload) [ "$#" -ge 2 ] || fail "--payload needs a value"; PAYLOAD=$2; shift 2 ;;
         --cleanup-payload) CLEANUP_PAYLOAD=1; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -97,6 +100,7 @@ DISK_NUMBER=${TARGET_DISK#disk}
 case "$DISK_NUMBER" in ''|*[!0-9]*) fail "invalid whole-disk identifier: $TARGET_DISK" ;; esac
 case "$SPACE_GB" in ''|*[!0-9]*) fail "space must be a whole number of GB" ;; esac
 [ "$SPACE_GB" -ge "$MINIMUM_GB" ] || fail "Vinix needs at least ${MINIMUM_GB} GB"
+case "$MODE" in initramfs|ssd) ;; *) fail "invalid installation mode: $MODE" ;; esac
 [ "$(uname -s)" = Darwin ] || fail "this installer runs only on macOS"
 [ "$(uname -m)" = arm64 ] || fail "run natively on Apple Silicon, not under Rosetta"
 BRAND=$(/usr/sbin/sysctl -n machdep.cpu.brand_string)
@@ -111,10 +115,25 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/vinix-install.XXXXXX")
 INSTALLER_ARCHIVE="$WORK/installer.tar.gz"
 UEFI_ARCHIVE="$WORK/uefi.zip"
 
+# Distributed apps carry the native policy. Source-checkout use builds the same
+# V entry point before downloading or preparing any installer components.
+if [ -x "$SCRIPT_DIR/vinix-auto" ]; then
+    /bin/cp "$SCRIPT_DIR/vinix-auto" "$WORK/vinix-auto"
+else
+    ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+    [ -f "$SCRIPT_DIR/native-auto/main.v" ] || fail "native installer policy is missing"
+    V=${V:-}
+    . "$ROOT/build-support/find-v.sh"
+    V_C_ERROR_BUG_REPORT_DISABLED=1 V_MACOS_V3_NO_FALLBACK=1 \
+        "$V" -nocache -cc /usr/bin/clang -prod -gc none \
+        -o "$WORK/vinix-auto" "$SCRIPT_DIR/native-auto"
+fi
+
 echo
 echo "Vinix Installer"
 echo "  target:     $TARGET_DISK"
 echo "  allocation: ${SPACE_GB} GB"
+echo "  mode:       $MODE"
 echo
 
 if [ -z "$PAYLOAD" ]; then
@@ -127,11 +146,16 @@ fi
 resolve_payload
 SPACE_BYTES=$((SPACE_GB * 1000000000))
 EFI_BYTES=$((SPACE_BYTES - STUB_BYTES))
+if [ "$MODE" = ssd ]; then
+    EFI_BYTES=4000000000
+fi
 PAYLOAD_BYTES=$(( $(stat -f %z "$LOADER") + $(stat -f %z "$CONFIG") + $(stat -f %z "$KERNEL") + $(stat -f %z "$INITRAMFS") ))
 [ "$(stat -f %z "$INITRAMFS")" -lt 4294967295 ] \
     || fail "initramfs.tar exceeds FAT32's 4 GB per-file limit"
 [ "$PAYLOAD_BYTES" -lt $((EFI_BYTES - 500000000)) ] \
-    || fail "the ${SPACE_GB} GB allocation is too small for this Vinix image"
+    || fail "the EFI partition is too small for this Vinix image"
+/bin/mkdir -p "$WORK/package"
+"$WORK/vinix-auto" --prepare-boot "$WORK" "$KERNEL" "$MODE"
 
 echo "Downloading verified m1n1/Asahi installer components..."
 /usr/bin/curl --no-progress-meter --fail --location --retry 3 \
@@ -145,10 +169,14 @@ echo "Downloading verified m1n1/Asahi installer components..."
 
 echo "Preparing Vinix boot package..."
 /usr/bin/tar -xzf "$INSTALLER_ARCHIVE" -C "$WORK"
-/bin/cp "$SCRIPT_DIR/vinix_auto.py" "$WORK/vinix_auto.py"
 /bin/mkdir -p "$WORK/os" "$WORK/package/esp/EFI/BOOT" \
     "$WORK/package/esp/boot" "$WORK/package/esp/m1n1"
 /usr/bin/unzip -p "$UEFI_ARCHIVE" esp/m1n1/boot.bin > "$WORK/package/esp/m1n1/boot.bin"
+"$WORK/vinix-auto" --prepare-branding "$WORK/boot/m1n1.bin" \
+    "$WORK/package/esp/m1n1/boot.bin" "$WORK/branding"
+/bin/mv "$WORK/branding/logo.icns" "$WORK/logo.icns"
+/bin/mv "$WORK/branding/m1n1-stage1.bin" "$WORK/boot/m1n1.bin"
+/bin/mv "$WORK/branding/m1n1-stage2.bin" "$WORK/package/esp/m1n1/boot.bin"
 /bin/cp "$LOADER" "$WORK/package/esp/EFI/BOOT/BOOTAA64.EFI"
 /bin/cp "$KERNEL" "$WORK/package/esp/boot/vinix"
 /bin/cp "$INITRAMFS" "$WORK/package/esp/boot/initramfs.tar"
@@ -175,40 +203,12 @@ if [ "$CLEANUP_PAYLOAD" -eq 1 ]; then
 fi
 (cd "$WORK/package" && /usr/bin/zip -0 -q -r "$WORK/os/vinix.zip" .)
 
-cat > "$WORK/installer_data.json" <<'EOF'
-{
-  "os_list": [
-    {
-      "name": "Vinix",
-      "default_os_name": "Vinix",
-      "boot_object": "m1n1.bin",
-      "next_object": "m1n1/boot.bin",
-      "package": "vinix.zip",
-      "external_boot": true,
-      "supported_fw": ["13.5", "14.8.3"],
-      "partitions": [
-        {
-          "name": "EFI",
-          "type": "EFI",
-          "size": "4GB",
-          "expand": true,
-          "format": "fat",
-          "copy_firmware": true,
-          "copy_installer_data": true,
-          "source": "esp"
-        }
-      ]
-    }
-  ]
-}
-EOF
-
 echo "The disk changes are performed by the upstream Asahi installer."
 echo "Administrator authentication is required next."
 echo
 set +e
 /usr/bin/caffeinate -dis /usr/bin/sudo -E "$SCRIPT_DIR/install-vinix.sh" \
-    --run-prepared "$WORK" "$TARGET_DISK" "$SPACE_BYTES"
+    --run-prepared "$WORK" "$TARGET_DISK" "$SPACE_BYTES" "$MODE"
 RESULT=$?
 set -e
 if [ "$RESULT" -eq 0 ]; then

@@ -6,7 +6,7 @@ error and leaves close, unmap, IPC removal and exit able to finish. This extends
 the existing physical-memory reserve and OOM recovery to resources that can grow
 without a large user RSS.
 
-The global reservation limit is one eighth of RAM, clamped to 2–512 MiB. Each
+The global reservation limit is one eighth of RAM, clamped to 2 MiB–2 GiB. Each
 creator account can hold half that limit. Fixed account slots carry generations;
 objects retain the account independently of the Process lifetime. A shared map,
 queued SCM_RIGHTS description, removed-but-attached shared segment or accepted
@@ -15,19 +15,37 @@ charges the child's private metadata and descriptors; it retains shared backing
 without copying its reservation. This is creator accounting, not a cgroup charge
 migration policy.
 
-`/proc/kernel-resources` reports the limits, total reservations, live accounts,
+The fraction continues above 4 GiB: an 8 GiB system allows 1 GiB globally and
+512 MiB per creator, and a 16 GiB system reaches the 2 GiB global maximum.
+Smaller systems retain their previous limits. This supports large native
+compiler/assembler workloads whose page-table metadata exceeded the former
+fixed 256 MiB creator ceiling. Object bounds, cgroup `memory.max`, physical
+admission and cleanup reserves remain enforced; limits are chosen once before
+the first user process and cannot be raised by reconfiguring a live account.
+
+`/proc/kernel-resources` reports the limits, total reservations, accounts,
 admission denials and object/byte totals for files, descriptors, sockets, IPC,
 mappings, processes, threads and syscall scratch. These are conservative capacity
-reservations, including allocator rounding and replacement-buffer peaks, rather
-than measured slab RSS. There are 4096 account slots. Additional global limits
-bound live reservation records: 65536 each for file, descriptor and mapping
-classes; 4096 for socket, IPC and process classes; 256 for user threads; and 512
-for scratch. Existing syscall and RLIMIT limits also apply.
+reservations, including allocator rounding and replacement-buffer peaks.
+`Accounts` includes both open accounts and closed creators whose objects still
+carry charges. At most 4,096 accounts may be open. Closed creators retain their
+charges and accounting identities until their last object is released. The
+reservation record limits bound the space for those closed accounts. The file,
+descriptor and mapping classes allow 65,536 records each. The socket, IPC,
+process and thread classes allow 4,096 each, and scratch allows 512. Existing
+syscall and RLIMIT limits also apply.
 
 The charged paths cover:
 
 - File descriptions, descriptor tables and copies, created VFS nodes, tmpfs
   resources, sparse page-slot metadata, directory listings and tmpfs attributes.
+  A tmpfs resource reserves twice the combined size of the inode resource and
+  its interface box to cover slab rounding. Nodes, names and sparse page-slot
+  metadata are charged separately.
+  A node created on a disk filesystem is charged only while it is created:
+  the disk bounds those, and a cached node could otherwise keep its creator's
+  account alive after the creator exited. Memory-backed nodes (tmpfs, devtmpfs,
+  cgroups, device wrappers) keep their charge until they are removed.
 - UNIX endpoints, accepted connections, receive buffers, backlogs, packet
   records and passed descriptors; native Internet socket pool reservations;
   netlink buffers and reply scratch. UNIX packet metadata and backlogs each
@@ -73,6 +91,33 @@ not implement resource-group ownership or eliminate every historical retention
 site; those remain separate roadmap items.
 
 See [acceptance tests](../tests/kernel-resources/README.md).
+
+## Fork failures after many short-lived file creators
+
+Older kernels counted open accounts and retained creators against the same
+4,096-slot limit. The Minecraft installer started one `curl` process per
+asset. Each completed download left a file behind, and each file still held
+its creator's charge. Enough retained files made `fork` return `EAGAIN`, so an
+SSH listener could still accept a connection while failing to start its shell.
+On those kernels, `Accounts: 4096` and a rising `Denied.accounts` counter in
+`/proc/kernel-resources` identify the limit.
+
+The [regression](../tests/kernel-resources/README.md#files-that-outlive-their-creators)
+reproduced the failure at 4,095 files with one account already open. With
+`fa9fd46e0`, both AArch64 and x86-64 reached 4,608 files without an account
+denial. The fix takes effect when the machine boots a kernel containing that
+commit. Restarting the SSH listener leaves the kernel's accounting in place.
+
+The 13 October 2026 development-machine ceiling change passed the host
+accounting/rollback suite and both isolated architecture builds. The native V
+budget fixture exhausted an ordinary user's mapping allowance, checked the
+exact owner-denial evidence and recovered on AArch64 and x86_64, with receipts
+in `build/development17-20261013/budget-arm-native` and `budget-x86-native`.
+An 8 GiB AArch64 guest then compiled and executed V itself without the former
+256 MiB metadata denial. The larger C resource fixture still reports
+`mapping bound reached` on both unchanged and updated kernels; its fixed-array
+bound does not establish quota exhaustion for these lazy mappings. That
+separate fixture gate remains failing and was not waived.
 
 Validation includes both architecture builds and native exhaustion fixtures,
 concurrent host accounting tests, paging and mapped-writeback pressure regressions,

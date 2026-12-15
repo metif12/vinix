@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // One fixed-size print canvas, converted in place and streamed by Preview's
 // bounded PNG writer. No image or font allocation survives this operation.
 module main
@@ -34,12 +35,8 @@ fn (app &GrapherApp) write_graph_png(fd int) bool {
 	face := load_face(face_ui_1x)
 	title := load_face(face_large_bold_1x)
 	defer {
-		unsafe {
-			face.glyphs.free()
-			face.pixels.free()
-			title.glyphs.free()
-			title.pixels.free()
-		}
+		free_font_face(face)
+		free_font_face(title)
 	}
 	canvas.clear(grapher_png_background)
 	canvas.draw_text(unsafe { &title }, 28, 20, tr('app.grapher'), grapher_png_text)
@@ -107,7 +104,7 @@ fn (app &GrapherApp) write_graph_png(fd int) bool {
 	// This descriptor borrows the canvas only for the synchronous stream. It
 	// never initializes Preview state and must not call its ownership cleanup.
 	image := PreviewApp{ pixels: pixels, width: grapher_png_width, height: grapher_png_height }
-	return unsafe { (&image).write_png(fd) }
+	return (unsafe { &image }).write_png(fd)
 }
 
 fn (mut app GrapherApp) export_png() {
@@ -136,13 +133,13 @@ fn (mut app GrapherApp) export_png() {
 		return
 	}
 	mut identity := C.stat{}
-	identified := unsafe { C.fstat(fd, &identity) } == 0
+	identified := desktop_fill_fstat(fd, unsafe { &identity })
 	written := identified && app.write_graph_png(fd) && desktop_preferences_fsync(fd)
 		&& archive_sync_parent(parent, fd)
 	closed := desktop_close(fd) == 0
 	if !written || !closed {
 		mut current := C.stat{}
-		if identified && unsafe { C.fstatat(parent, &char(leaf.str), &current, C.AT_SYMLINK_NOFOLLOW) } == 0
+		if identified && desktop_fill_fstatat(parent, leaf, unsafe { &current }, C.AT_SYMLINK_NOFOLLOW)
 			&& current.st_dev == identity.st_dev && current.st_ino == identity.st_ino {
 			C.unlinkat(parent, &char(leaf.str), 0)
 		}

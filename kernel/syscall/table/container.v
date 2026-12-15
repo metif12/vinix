@@ -9,7 +9,9 @@
 module table
 
 import errno
+import memory
 import proc
+import parentfixture
 import usercopy
 
 // capget/capset data layout. Version 3 splits each 64-bit set into two 32-bit
@@ -31,6 +33,27 @@ mut:
 	inheritable u32
 }
 
+// Validate only the version word. Null-data capget probes do not read pid;
+// an unsupported version writes back the preferred word before any pid/data
+// access, and a failed write must return EFAULT instead of EINVAL.
+fn cap_words(header_ptr u64) (int, u64) {
+	mut version := u32(0)
+	if !usercopy.copy_from_user(voidptr(unsafe { &version }), header_ptr, sizeof(u32)) {
+		return 0, errno.efault
+	}
+	match version {
+		linux_capability_version_1 { return 1, 0 }
+		linux_capability_version_2, linux_capability_version_3 { return 2, 0 }
+		else {
+			version = linux_capability_version_3
+			if !usercopy.copy_to_user(header_ptr, voidptr(unsafe { &version }), sizeof(u32)) {
+				return 0, errno.efault
+			}
+			return 0, errno.einval
+		}
+	}
+}
+
 fn cap_target(local_pid int) &proc.Process {
 	if local_pid == 0 {
 		return proc.current_thread().process
@@ -42,9 +65,8 @@ fn cap_target(local_pid int) &proc.Process {
 	if target != unsafe { nil } {
 		return target
 	}
-	// capget/capset name a thread, not a thread group: their "pid" is really a
-	// tid. A runtime applying its own caps passes gettid(), which is not the
-	// group leader's, so resolve it through the thread as well.
+	// capget names a thread, not only a thread group. Resolve a nonleader's
+	// tid to its process for the currently process-wide capability sets.
 	thr := proc.get_thread(pid)
 	if thr != unsafe { nil } {
 		owner := thr.process
@@ -55,25 +77,18 @@ fn cap_target(local_pid int) &proc.Process {
 }
 
 fn syscall_linux_capget(_ voidptr, header_ptr u64, data_ptr u64) (u64, u64) {
-	mut header := CapUserHeader{}
-	if !usercopy.copy_from_user(voidptr(&header), header_ptr, sizeof(CapUserHeader)) {
+	entries, format_error := cap_words(header_ptr)
+	if data_ptr == 0 {
+		if format_error == 0 || format_error == errno.einval { return 0, 0 }
+		return errno.err, format_error
+	}
+	if format_error != 0 { return errno.err, format_error }
+	mut pid := i32(0)
+	if !usercopy.copy_from_user(voidptr(unsafe { &pid }), header_ptr + sizeof(u32), sizeof(i32)) {
 		return errno.err, errno.efault
 	}
-	entries := if header.version == linux_capability_version_1 { 1 } else { 2 }
-	// A probe with a zero pid and null data asks which version we speak.
-	if header.version != linux_capability_version_1 && header.version != linux_capability_version_2
-		&& header.version != linux_capability_version_3 {
-		header.version = linux_capability_version_3
-		usercopy.copy_to_user(header_ptr, voidptr(&header), sizeof(CapUserHeader))
-		return errno.err, errno.einval
-	}
-	if header.pid < 0 {
-		return errno.err, errno.einval
-	}
-	if data_ptr == 0 {
-		return 0, 0
-	}
-	target := cap_target(int(header.pid))
+	if pid < 0 { return errno.err, errno.einval }
+	target := cap_target(int(pid))
 	if target == unsafe { nil } {
 		return errno.err, errno.esrch
 	}
@@ -96,27 +111,18 @@ fn syscall_linux_capget(_ voidptr, header_ptr u64, data_ptr u64) (u64, u64) {
 }
 
 fn syscall_linux_capset(_ voidptr, header_ptr u64, data_ptr u64) (u64, u64) {
-	mut header := CapUserHeader{}
-	if !usercopy.copy_from_user(voidptr(&header), header_ptr, sizeof(CapUserHeader)) {
+	entries, format_error := cap_words(header_ptr)
+	if format_error != 0 { return errno.err, format_error }
+	mut pid := i32(0)
+	if !usercopy.copy_from_user(voidptr(unsafe { &pid }), header_ptr + sizeof(u32), sizeof(i32)) {
 		return errno.err, errno.efault
 	}
-	entries := if header.version == linux_capability_version_1 { 1 } else { 2 }
-	if header.version != linux_capability_version_1 && header.version != linux_capability_version_2
-		&& header.version != linux_capability_version_3 {
-		return errno.err, errno.einval
-	}
-	// capset(2) only ever changes the caller. Its "pid" is a tid, though, and a
-	// runtime applying its own caps passes gettid() rather than 0, so accept any
-	// thread of this process and refuse only a genuinely different one.
-	mut process := proc.current_thread().process
-	if header.pid != 0 {
-		target := cap_target(int(header.pid))
-		if target == unsafe { nil } {
-			return errno.err, errno.esrch
-		}
-		if voidptr(target) != voidptr(process) {
-			return errno.err, errno.eperm
-		}
+	// capset only names the caller: zero or its namespace-visible tid.
+	// Reject every other pid before reading data, without a target lookup.
+	caller := proc.current_thread()
+	mut process := caller.process
+	if pid != 0 && int(pid) != proc.own_tid(caller) {
+		return errno.err, errno.eperm
 	}
 	mut data := [2]CapUserData{}
 	if !usercopy.copy_from_user(voidptr(&data[0]), data_ptr, u64(entries) * sizeof(CapUserData)) {
@@ -130,18 +136,26 @@ fn syscall_linux_capset(_ voidptr, header_ptr u64, data_ptr u64) (u64, u64) {
 		permitted |= u64(data[1].permitted) << 32
 		inheritable |= u64(data[1].inheritable) << 32
 	}
+	// Linux ignores reserved capability bits outside its advertised set.
+	effective &= proc.cap_all
+	permitted &= proc.cap_all
+	inheritable &= proc.cap_all
 	mut caps := process.caps
-	// The rules Linux enforces: no capability may be added to permitted that
-	// was not already there, effective must stay within permitted, and
-	// inheritable may not exceed permitted plus the bounding set. Root already
-	// holds every capability, so a runtime dropping some always satisfies them.
+	// New inheritable bits must be bounded unless already inherited. Without
+	// effective CAP_SETPCAP they must also come from the old permitted set.
+	// Authorization uses the caller's old effective set, not the proposed one.
+	if inheritable & ~(caps.inheritable | caps.bounding) != 0 {
+		return errno.err, errno.eperm
+	}
+	if !proc.has_own_capability(process, proc.cap_setpcap)
+		&& inheritable & ~(caps.inheritable | caps.permitted) != 0 {
+		return errno.err, errno.eperm
+	}
+	// Permitted cannot grow and effective must remain within new permitted.
 	if permitted & ~caps.permitted != 0 {
 		return errno.err, errno.eperm
 	}
 	if effective & ~permitted != 0 {
-		return errno.err, errno.eperm
-	}
-	if inheritable & ~(caps.inheritable | caps.permitted) != 0 {
 		return errno.err, errno.eperm
 	}
 	caps.effective = effective
@@ -162,8 +176,7 @@ const seccomp_filter_flag_log = u32(2)
 const seccomp_filter_flag_spec_allow = u32(4)
 const seccomp_filter_flag_tsync_esrch = u32(16)
 
-// seccomp(operation, flags, args); see proc/seccomp.v. Programs are the
-// process's, so TSYNC holds already. There are no listeners to hand user
+// seccomp(operation, flags, args); see proc/seccomp.v. There are no listeners to hand user
 // notifications to, so SECCOMP_FILTER_FLAG_NEW_LISTENER, like every flag
 // Linux does not know, is refused: libseccomp probes each flag this way and
 // leaves out what the kernel refuses.
@@ -180,9 +193,12 @@ fn syscall_linux_seccomp(_ voidptr, operation u32, flags u32, args u64) (u64, u6
 			if flags & ~known != 0 {
 				return errno.err, errno.einval
 			}
-			return seccomp_install(args)
+			return seccomp_install(args, flags)
 		}
 		seccomp_get_action_avail {
+			if flags != 0 {
+				return errno.err, errno.einval
+			}
 			mut action := u32(0)
 			if !usercopy.copy_from_user(voidptr(&action), args, sizeof(u32)) {
 				return errno.err, errno.efault
@@ -205,24 +221,12 @@ fn syscall_linux_seccomp(_ voidptr, operation u32, flags u32, args u64) (u64, u6
 }
 
 fn seccomp_set_strict() (u64, u64) {
-	mut process := proc.current_thread().process
-	if process.seccomp_mode != proc.seccomp_mode_disabled {
-		return errno.err, errno.einval
-	}
-	process.seccomp_mode = proc.seccomp_mode_strict
-	return 0, 0
+	return proc.seccomp_set_strict()
 }
 
-// Install the program struct sock_fprog at `prog` describes. Only a process
+// Install the program struct sock_fprog at `prog` describes. Only a task
 // that cannot gain privileges by exec, or one that holds CAP_SYS_ADMIN, may.
-fn seccomp_install(prog u64) (u64, u64) {
-	mut process := proc.current_thread().process
-	if process.seccomp_mode == proc.seccomp_mode_strict {
-		return errno.err, errno.einval
-	}
-	if !process.no_new_privs && !proc.current_has_capability(proc.cap_sys_admin) {
-		return errno.err, errno.eacces
-	}
+fn seccomp_install(prog u64, flags u32) (u64, u64) {
 	// struct sock_fprog: an unsigned short length, then the pointer.
 	mut header := [2]u64{}
 	if !usercopy.copy_from_user(voidptr(&header[0]), prog, 16) {
@@ -232,7 +236,24 @@ fn seccomp_install(prog u64) (u64, u64) {
 	if length == 0 || length > proc.bpf_max_instructions {
 		return errno.err, errno.einval
 	}
-	mut instructions := []proc.SockFilter{len: length}
+	// Linux reads the header and validates its length before authorization;
+	// only authorized tasks may reach instruction copying and verification.
+	if proc.no_new_privs_state(proc.current_thread()) == 0
+		&& !proc.has_own_capability(proc.current_thread().process, proc.cap_sys_admin) {
+		return errno.err, errno.eacces
+	}
+	// A user-requested buffer must not use V's panic-on-OOM constructor.
+	// Empty construction allocates nothing; the raw allocation has no V
+	// managed-array metadata, so replace its flags before publishing/freeing.
+	buffer := seccomp_instruction_allocation(u64(length) * sizeof(proc.SockFilter)) @[freed]
+	if buffer == unsafe { nil } { return errno.err, errno.enomem }
+	mut instructions := []proc.SockFilter{} @[freed]
+	unsafe {
+		instructions.data = buffer
+		instructions.len = length
+		instructions.cap = length
+		instructions.flags = .nogrow
+	}
 	if !usercopy.copy_from_user(unsafe { voidptr(&instructions[0]) }, header[1], u64(length) * sizeof(proc.SockFilter)) {
 		unsafe { instructions.free() }
 		return errno.err, errno.efault
@@ -241,11 +262,21 @@ fn seccomp_install(prog u64) (u64, u64) {
 		unsafe { instructions.free() }
 		return errno.err, errno.einval
 	}
-	if !proc.seccomp_attach(mut process, instructions) {
+	ret, err := proc.seccomp_attach(instructions, flags & seccomp_filter_flag_tsync != 0,
+		flags & seccomp_filter_flag_tsync_esrch != 0)
+	if ret != 0 || err != 0 {
 		unsafe { instructions.free() }
-		return errno.err, errno.enomem
 	}
-	return 0, 0
+	return ret, err
+}
+
+fn seccomp_instruction_allocation(bytes u64) voidptr {
+	$if seccomp_alloc_selftest ? {
+		// Fault injection exists only in explicitly built test kernels. It
+		// exercises the caller's actual nil path before copying instructions.
+		if bytes == u64(4095) * sizeof(proc.SockFilter) { return unsafe { nil } }
+	}
+	return memory.malloc_packed_fallible(bytes)
 }
 
 // The extra prctl operations a container runtime uses. Anything else falls
@@ -262,11 +293,16 @@ const pr_get_child_subreaper = 37
 const pr_get_seccomp = 21
 const pr_set_seccomp = 22
 
-fn syscall_container_prctl(gpr_state voidptr, option int, arg2 u64, arg3 u64, arg4 u64, arg5 u64) (u64, u64) {
+fn syscall_container_prctl(gpr_state voidptr, _option int, arg2 u64, arg3 u64, arg4 u64, arg5 u64) (u64, u64) {
+	$if parent_publication_fixture ? {
+		if _option == 0x56585041 { return parentfixture.control(arg2, arg3, arg4, arg5) }
+	}
 	mut process := proc.current_thread().process
+	// Linux's option is a C int; reserved NNP arguments remain unsigned long.
+	option := int(i32(_option))
 	match option {
 		pr_get_seccomp {
-			return u64(process.seccomp_mode), 0
+			return u64(proc.seccomp_mode(proc.current_thread())), 0
 		}
 		pr_set_seccomp {
 			match int(arg2) {
@@ -274,7 +310,7 @@ fn syscall_container_prctl(gpr_state voidptr, option int, arg2 u64, arg3 u64, ar
 					return seccomp_set_strict()
 				}
 				proc.seccomp_mode_filter {
-					return seccomp_install(arg3)
+					return seccomp_install(arg3, 0)
 				}
 				else {
 					return errno.err, errno.einval
@@ -288,24 +324,28 @@ fn syscall_container_prctl(gpr_state voidptr, option int, arg2 u64, arg3 u64, ar
 			return if process.caps.bounding & (u64(1) << arg2) != 0 { u64(1) } else { u64(0) }, 0
 		}
 		pr_capbset_drop {
+			if !proc.has_own_capability(process, proc.cap_setpcap) {
+				return errno.err, errno.eperm
+			}
 			if arg2 > u64(proc.cap_last_cap) {
 				return errno.err, errno.einval
-			}
-			if !proc.has_capability(process, proc.cap_setpcap) {
-				return errno.err, errno.eperm
 			}
 			process.caps.bounding &= ~(u64(1) << arg2)
 			return 0, 0
 		}
 		pr_set_keepcaps {
-			process.caps.keep = arg2 != 0
+			if arg2 > 1 { return errno.err, errno.einval }
+			if !proc.set_keepcaps(arg2 != 0) { return errno.err, errno.eperm }
 			return 0, 0
 		}
 		pr_get_keepcaps {
-			return if process.caps.keep { u64(1) } else { u64(0) }, 0
+			return if proc.securebits_state(proc.current_thread()) & proc.secbit_keep_caps != 0 { u64(1) } else { u64(0) }, 0
 		}
 		pr_cap_ambient {
 			// Linux ABI: 1 is_set, 2 raise, 3 lower, 4 clear_all.
+			if arg4 != 0 || arg5 != 0 || (arg2 == 4 && arg3 != 0) {
+				return errno.err, errno.einval
+			}
 			match arg2 {
 				4 {
 					process.caps.ambient = 0
@@ -317,7 +357,8 @@ fn syscall_container_prctl(gpr_state voidptr, option int, arg2 u64, arg3 u64, ar
 					}
 					bit := u64(1) << arg3
 					if arg2 == 2 {
-						if process.caps.permitted & bit == 0 || process.caps.inheritable & bit == 0 {
+						if process.caps.permitted & bit == 0 || process.caps.inheritable & bit == 0
+							|| proc.securebits_state(proc.current_thread()) & proc.secbit_no_cap_ambient_raise != 0 {
 							return errno.err, errno.eperm
 						}
 						process.caps.ambient |= bit
@@ -342,10 +383,11 @@ fn syscall_container_prctl(gpr_state voidptr, option int, arg2 u64, arg3 u64, ar
 			}
 		}
 		pr_set_securebits {
+			if !proc.set_securebits(arg2) { return errno.err, errno.eperm }
 			return 0, 0
 		}
 		pr_get_securebits {
-			return 0, 0
+			return u64(proc.securebits_state(proc.current_thread())), 0
 		}
 		pr_set_child_subreaper {
 			process.child_subreaper = arg2 != 0

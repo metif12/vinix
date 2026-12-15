@@ -24,6 +24,7 @@ __global (
 	framebuffer_index       = u64(0)
 	framebuffer_selected    = false
 	framebuffer_external    = false
+	standby_context         voidptr
 	// Graphics mode: a userland program owns the framebuffer, so the kernel
 	// terminal must not draw. Without it every console line (a program's
 	// stderr, a kernel message) scrolls flanterm, which repaints every text
@@ -38,6 +39,12 @@ fn C.flanterm_full_refresh(context voidptr)
 
 pub fn graphics_mode() bool {
 	return terminal_graphics_mode
+}
+
+pub fn console_geometry() (u16, u16, u16, u16) {
+	terminal_print_lock.acquire()
+	defer { terminal_print_lock.release() }
+	return u16(terminal_rows), u16(terminal_cols), u16(framebuffer_width), u16(framebuffer_height)
 }
 
 // Pick the framebuffer used by the console and /dev/fb0. In external-display
@@ -101,7 +108,7 @@ fn selected_framebuffer() &limine.LimineFramebuffer {
 // Emit this after the terminal exists. It makes a hardware boot unambiguous:
 // the log says which GOP surface Vinix owns and whether external preference
 // was requested, instead of requiring a guess from the visible panel.
-pub fn report_framebuffer_selection() {
+pub fn report_framebuffer_selection(automatic bool) {
 	fb := selected_framebuffer()
 	if fb == unsafe { nil } {
 		println('framebuffer: no usable GOP output')
@@ -112,7 +119,13 @@ pub fn report_framebuffer_selection() {
 	} else {
 		fb_req.response.framebuffer_count
 	}
-	mode := if framebuffer_external { c'external handoff' } else { c'firmware default' }
+	mode := if automatic {
+		c'automatic display'
+	} else if framebuffer_external {
+		c'external handoff'
+	} else {
+		c'firmware default'
+	}
 	C.kprintf(c'framebuffer: selected GOP %llu/%llu, %llux%llux%llu (%s)\n', u64(framebuffer_index + 1),
 		u64(count), u64(fb.width), u64(fb.height), u64(fb.bpp), mode)
 }
@@ -143,6 +156,7 @@ pub fn enter_graphics_mode(owner_pid int) {
 pub fn leave_graphics_mode() {
 	terminal_print_lock.acquire()
 	if terminal_graphics_mode {
+		console_key_events = false
 		terminal_graphics_mode = false
 		terminal_graphics_owner = 0
 		if flanterm_ctx != unsafe { nil } {
@@ -371,40 +385,40 @@ pub fn initialise() {
 	framebuffer_width = framebuffer_tag.width
 	framebuffer_height = framebuffer_tag.height
 
-	flanterm_ctx = unsafe {
-		C.flanterm_fb_init(voidptr(memory.malloc), voidptr(memory.free), framebuffer_tag.address,
-			framebuffer_width, framebuffer_height, framebuffer_tag.pitch, framebuffer_tag.red_mask_size,
-			framebuffer_tag.red_mask_shift, framebuffer_tag.green_mask_size, framebuffer_tag.green_mask_shift,
-			framebuffer_tag.blue_mask_size, framebuffer_tag.blue_mask_shift, nil, nil,
-			nil, nil, nil, nil, nil, nil, 0, 0, 1, 0, 0, 0)
-	}
+	flanterm_ctx = new_framebuffer_context(framebuffer_tag)
 
 	C.flanterm_get_dimensions(flanterm_ctx, &terminal_cols, &terminal_rows)
 }
 
-pub fn framebuffer_init() {
-	if framebuffer_tag == unsafe { nil } {
-		return
+fn new_framebuffer_context(fb &limine.LimineFramebuffer) voidptr {
+	unsafe {
+		return C.flanterm_fb_init(voidptr(memory.malloc), voidptr(memory.free), fb.address,
+			fb.width, fb.height, fb.pitch, fb.red_mask_size, fb.red_mask_shift, fb.green_mask_size,
+			fb.green_mask_shift, fb.blue_mask_size, fb.blue_mask_shift, nil, nil,
+			nil, nil, nil, nil, nil, nil, 0, 0, 1, 0, 0, 0)
 	}
-	sfb_config := simple.SimpleFBConfig{
-		physical_address: u64(framebuffer_tag.address)
-		width:            u32(framebuffer_width)
-		height:           u32(framebuffer_height)
-		stride:           u32(framebuffer_tag.pitch)
-		bits_per_pixel:   u32(framebuffer_tag.bpp)
+}
+
+fn framebuffer_config(fb &limine.LimineFramebuffer) simple.SimpleFBConfig {
+	return simple.SimpleFBConfig{
+		physical_address: u64(fb.address)
+		width:            u32(fb.width)
+		height:           u32(fb.height)
+		stride:           u32(fb.pitch)
+		bits_per_pixel:   u32(fb.bpp)
 		red:              api.FBBitfield{
-			offset:    framebuffer_tag.red_mask_shift
-			length:    framebuffer_tag.red_mask_size
+			offset:    fb.red_mask_shift
+			length:    fb.red_mask_size
 			msb_right: 0
 		}
 		green:            api.FBBitfield{
-			offset:    framebuffer_tag.green_mask_shift
-			length:    framebuffer_tag.green_mask_size
+			offset:    fb.green_mask_shift
+			length:    fb.green_mask_size
 			msb_right: 0
 		}
 		blue:             api.FBBitfield{
-			offset:    framebuffer_tag.blue_mask_shift
-			length:    framebuffer_tag.blue_mask_size
+			offset:    fb.blue_mask_shift
+			length:    fb.blue_mask_size
 			msb_right: 0
 		}
 		transp:           api.FBBitfield{
@@ -413,8 +427,12 @@ pub fn framebuffer_init() {
 			msb_right: 0
 		}
 	}
+}
 
-	simple.register_simple_framebuffer(sfb_config)
+pub fn framebuffer_init() {
+	if framebuffer_tag != unsafe { nil } {
+		simple.register_simple_framebuffer(framebuffer_config(framebuffer_tag))
+	}
 }
 
 pub fn print(s voidptr, len u64) {
@@ -424,9 +442,14 @@ pub fn print(s voidptr, len u64) {
 	terminal_print_lock.acquire()
 	// In graphics mode the bytes are dropped rather than queued: the UART
 	// still carries them (see kprint.kwrite), and replaying a backlog over a
-	// desktop that just exited would be worse than losing it.
-	if !terminal_graphics_mode {
+	// desktop that just exited would be worse than losing it. The same goes
+	// for a screen made dark for a sleep (sleep.v): text drawn on it would
+	// light it, and be painted over when the picture comes back.
+	if !terminal_graphics_mode && !screen_dark {
 		C.flanterm_write(flanterm_ctx, s, len)
+		if standby_context != unsafe { nil } {
+			C.flanterm_write(standby_context, s, len)
+		}
 	}
 	terminal_print_lock.release()
 }

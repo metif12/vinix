@@ -8,42 +8,8 @@ mkdir -p "$work/modules/mmap" "$work/modules/memory" "$work/modules/resource" "$
 cp "$root/kernel/kbudget/budget.v" "$work/modules/kbudget/"
 cp "$root/kernel/cgcontrol/control.v" "$work/modules/cgcontrol/"
 cp "$root/kernel/memory/mmap/page_source.v" "$work/modules/mmap/"
-python3 - "$root/tests/private-pages/source_test.v" "$work/modules/mmap" <<'PY'
-from pathlib import Path
-import sys
-source = Path(sys.argv[1]).read_text()
-begin = source.index('fn test_')
-header = source[:source.index('const page_size')]
-Path(sys.argv[2], 'fixture.v').write_text(source[:begin])
-Path(sys.argv[2], 'source_test.v').write_text(header + source[begin:])
-PY
-python3 - "$root/kernel/memory/mmap/mmap.v" "$work/modules/mmap/install.v" <<'PY'
-from pathlib import Path
-import sys
-source = Path(sys.argv[1]).read_text()
-functions = ['page_table_flags', 'range_page_has_file_data', 'install_range_page', 'resolve_cow_fault', 'unshare_private_page_unlocked']
-result = 'module mmap\nimport memory\nimport numa\nimport lib\nimport proc\nimport pager\nimport errno\nimport resource\n'
-if __import__('os').environ.get('VINIX_FILE_PAGES_HOST') != '1':
-    result += 'fn resolve_shared_file_write(_pm &memory.Pagemap, _address u64) bool { return false }\nfn pageout_file_span(_pm &memory.Pagemap, _begin u64, _end u64) u64 { return 0 }\n'
-page_source = Path(sys.argv[1]).with_name('paging.v').read_text()
-result += page_source[page_source.index('struct PagedPage'):page_source.index('fn reclaim_uncovered_paged_locked')]
-if __import__('os').environ.get('VINIX_PAGING_HOST') == '1':
-    result = result[:result.index('struct PagedPage')] + page_source[page_source.index('struct PagedPage'):page_source.index('__global (')]
-    result = result.replace('import errno\n', 'import errno\nimport sched\nimport kbudget\n')
-    result += '__global (pageout_process_cursor = int(1))\n'
-    for name in ['reclaim_anonymous', 'max_u64']:
-        begin = page_source.index('fn ' + name + '(')
-        if page_source[begin-4:begin] == 'pub ': begin -= 4
-        end = page_source.index('\n', begin) + 1 if name == 'max_u64' else page_source.index('\n}\n', begin) + 3
-        result += page_source[begin:end] + '\n'
-    functions += ['range_priority']
-for name in functions:
-    begin = source.index('fn ' + name + '(')
-    if source[begin-4:begin] == 'pub ': begin -= 4
-    end = source.index('\n}\n', begin) + 3
-    result += source[begin:end] + '\n'
-Path(sys.argv[2]).write_text(result)
-PY
+"$root/build-support/source-tools/run" private-fixture "$root/tests/private-pages/source_test.v" "$work/modules/mmap"
+"$root/build-support/source-tools/run" private-install "$root/kernel/memory/mmap/mmap.v" "$work/modules/mmap/install.v"
 cat > "$work/v.mod" <<'VEOF'
 Module { name: 'private_page_host_tests' }
 VEOF
@@ -94,7 +60,8 @@ import memory
 import klock
 pub const max_pid = 4
 pub struct Process { pub mut: exiting bool pagemap &memory.Pagemap = unsafe { nil } }
-__global (pub fixture_process &Process = unsafe { nil } table_lock klock.Lock)
+__global (fixture_process &Process = unsafe { nil } table_lock klock.Lock)
+pub fn set_fixture_process(process &Process) { fixture_process = process }
 pub fn lock_table() { table_lock.acquire() }
 pub fn unlock_table() { table_lock.release() }
 pub fn process_at(pid int) &Process { return if pid == 1 { fixture_process } else { unsafe { nil } } }
@@ -112,7 +79,9 @@ pub const pte_noexec = u64(8)
 pub const pte_file_tracked = u64(512)
 pub const pte_execute_only = u64(32)
 pub fn execute_only_supported() bool { return false }
-__global (pub live_pages int pub fail_alloc bool page_refs map[u64]u32)
+__global (live_pages int fail_alloc bool page_refs map[u64]u32)
+pub fn live_page_count() int { return live_pages }
+pub fn set_allocation_failure(fail bool) { fail_alloc = fail }
 pub fn pmm_alloc_fallible(pages u64) voidptr {
     if fail_alloc { return unsafe { nil } }
     live_pages++
@@ -165,10 +134,11 @@ pub fn (pm &Pagemap) next_present(begin u64, end u64) u64 {
     for address, _ in pm.pages { if address >= begin && address < first { first = address } }
     return first
 }
-__global (heap_allocations map[u64]bool pub heap_objects int pub fixture_total = u64(64 * 1024 * 1024))
+__global (heap_allocations map[u64]bool heap_objects int)
+pub fn heap_object_count() int { return heap_objects }
 pub fn get_hhdm_offset() u64 { return 0 }
 pub const page_size = u64(4096)
-pub fn total_bytes() u64 { return fixture_total }
+pub fn total_bytes() u64 { return 64 * 1024 * 1024 }
 pub fn malloc(bytes u64) voidptr { heap_objects++; address := unsafe { calloc(usize(bytes), 1) }; heap_allocations[u64(address)] = true; return address }
 pub fn malloc_packed_fallible(bytes u64) voidptr { if fail_alloc { return unsafe { nil } }; return malloc(bytes) }
 pub fn note_exhaustion() {}
@@ -178,6 +148,7 @@ VEOF
 cat > "$work/modules/resource/resource.v" <<'VEOF'
 module resource
 import memory
+import errno
 pub struct Resource {
 pub mut:
     refcount int = 1
@@ -190,6 +161,7 @@ pub mut:
     check_unlocked fn () = unsafe { nil }
     swap_data []u8
     fail_read bool
+    fail_read_errno int
     fail_write bool
     short_io bool
     io_hook fn () = unsafe { nil }
@@ -201,7 +173,8 @@ pub fn (identity BlockIdentity) valid() bool { return identity.disk_id != 0 && i
 pub fn backend_is_read_only(mut _res Resource) bool { return false }
 pub fn (mut res Resource) read(_handle voidptr, output voidptr, offset u64, length u64) ?i64 {
     if res.io_hook != unsafe { nil } { res.io_hook() }
-    if res.fail_read || offset + length > u64(res.swap_data.len) { return none }
+    if res.fail_read { errno.set(res.fail_read_errno); return none }
+    if offset + length > u64(res.swap_data.len) { return none }
     unsafe { C.memcpy(output, &res.swap_data[offset], usize(length)) }
     return if res.short_io { i64(length - 1) } else { i64(length) }
 }
@@ -335,14 +308,14 @@ pub fn pageout_mapping(mut _res Resource, _page u64) u64 { return 0 }
 VEOF
 fi
 if [ "${VINIX_HOST_SANITIZE:-0}" = 1 ]; then
-    VMODULES="$work/modules" "$v" -cc clang -cflags '-fsanitize=address,undefined' -ldflags '-fsanitize=address,undefined' -enable-globals -gc none test "$work/modules/mmap"
+    VMODULES="$work/modules" "$root/build-support/source-tools/run" test-directory "$v" "$work/modules/mmap" -cc clang -cflags '-fsanitize=address,undefined' -ldflags '-fsanitize=address,undefined' -enable-globals -gc none
 else
-    VMODULES="$work/modules" "$v" -enable-globals -gc none test "$work/modules/mmap"
+    VMODULES="$work/modules" "$root/build-support/source-tools/run" test-directory "$v" "$work/modules/mmap" -enable-globals -gc none
 fi
 if [ "${VINIX_PAGING_HOST:-0}" = 1 ]; then
     if [ "${VINIX_HOST_SANITIZE:-0}" = 1 ]; then
-        VMODULES="$work/modules" "$v" -cc clang -cflags '-fsanitize=address,undefined' -ldflags '-fsanitize=address,undefined' -enable-globals -gc none test "$work/modules/pager"
+        VMODULES="$work/modules" "$root/build-support/source-tools/run" test-directory "$v" "$work/modules/pager" -cc clang -cflags '-fsanitize=address,undefined' -ldflags '-fsanitize=address,undefined' -enable-globals -gc none
     else
-        VMODULES="$work/modules" "$v" -enable-globals -gc none test "$work/modules/pager"
+        VMODULES="$work/modules" "$root/build-support/source-tools/run" test-directory "$v" "$work/modules/pager" -enable-globals -gc none
     fi
 fi

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Build the native Vinix Nintendo 64 frontend and pinned paraLLEl-N64 core.
 set -euo pipefail
 WITH_HOMEBREW=1
@@ -30,10 +30,10 @@ for input in "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/crt1.o" "$GCCLIB/libgcc
         exit 1
     fi
 done
-python3 "$SCRIPT_DIR/build-support/n64/build.py" --output "$OUTPUT" --sysroot "$SYSROOT" --llvm-bin "$LLVM_BIN"
+"$SCRIPT_DIR/build-support/n64/build" --output "$OUTPUT" --sysroot "$SYSROOT" --llvm-bin "$LLVM_BIN"
 mkdir -p "$OUTPUT/staging/usr/bin" "$OUTPUT/staging/usr/share/games/n64"
 if [ "$WITH_HOMEBREW" = 1 ]; then
-    python3 "$SCRIPT_DIR/build-support/n64-homebrew/build.py" --output "$OUTPUT/homebrew" --llvm-bin "$LLVM_BIN"
+    "$SCRIPT_DIR/build-support/n64-homebrew/build" --output "$OUTPUT/homebrew" --llvm-bin "$LLVM_BIN"
     cp "$OUTPUT/homebrew/paddle.z64" "$OUTPUT/staging/usr/share/games/n64/paddle.z64"
     cp "$SCRIPT_DIR/build-support/n64-homebrew/LICENSE" "$OUTPUT/staging/usr/share/games/n64/PADDLE-LICENSE"
 else

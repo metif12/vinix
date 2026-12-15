@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir "$work/src"
 cp "$root/desktop/app_sandbox.c.v" "$work/src/"
 cp "$root/tests/application-sandbox/native_guest.v" "$work/src/main.v"
-"${V:-v}" -new-compiler -os linux -arch "$v_arch" -gc none -manualfree \
+"${V:-v}" -os linux -arch "$v_arch" -gc none -manualfree \
     -o "$work/native.c" "$work/src"
 # The production V backend emits runtime C with warnings unrelated to this
 # test. Match the desktop's -w C compilation; handwritten launcher tests keep
@@ -25,7 +25,7 @@ exec "$VINIX_NATIVE_TEST_CC" "$@" -w
 EOF
 chmod +x "$work/cc"
 VINIX_NATIVE_TEST_CC="$native_cc" CC="$work/cc" CC_AMD64="$work/cc" \
-python3 "$root/tests/kernel-gaps/run.py" --source "$work/native.c" \
+"$root/tests/kernel-gaps/run-native" --source "$work/native.c" \
     --arch "$arch" --kernel-dir "$kernel" \
     --expect 'APPLICATION NATIVE SANDBOX GUEST PASS' \
     --fail 'APPLICATION NATIVE SANDBOX FAIL'

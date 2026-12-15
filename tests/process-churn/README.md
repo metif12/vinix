@@ -12,7 +12,7 @@ the ARM medium classes. The 32-class capacity is checked rather than silently
 discarding classes.
 
 `PROCESS CHURN: DONE failures=0` means the workload and measurements completed.
-It does not mean the kernel has no leaks. `check-results.py` requires all
+It does not mean the kernel has no leaks. `check-results` requires all
 cohorts, real grace periods, and untruncated live-allocation summaries. Its
 optional slabinfo check rejects the measured 48-byte descriptor slope and
 requires the final slab/big-page deltas to settle; it does not assert that
@@ -26,53 +26,53 @@ must identify the exact measured tracked build.
 
 ```sh
 # Tiny standalone regression guest, both architectures.
-python3 tests/process-churn/run.py --mode slabinfo \
+tests/process-churn/run --mode slabinfo \
   --runner-root /path/to/main-checkout --kernel /path/to/arm-kernel \
   > /tmp/slabinfo-arm.log 2>&1
-python3 tests/process-churn/run.py --mode slabinfo --arch amd64 \
+tests/process-churn/run --mode slabinfo --arch amd64 \
   --runner-root /path/to/main-checkout --kernel /path/to/amd64-kernel/bin/vinix \
   > /tmp/slabinfo-amd64.log 2>&1
-python3 tests/process-churn/check-results.py /tmp/slabinfo-arm.log \
+tests/process-churn/check-results /tmp/slabinfo-arm.log \
   --mode slabinfo --expect-flat-slabinfo
-python3 tests/process-churn/check-results.py /tmp/slabinfo-amd64.log \
+tests/process-churn/check-results /tmp/slabinfo-amd64.log \
   --mode slabinfo --expect-flat-slabinfo
 
 # ARM exec cohorts need the populated desktop image and its matching module ISO.
-python3 tests/process-churn/run.py --runner-root /path/to/main-checkout \
+tests/process-churn/run --runner-root /path/to/main-checkout \
   --kernel /path/to/arm-kernel --image /path/to/initramfs-desktop.tar \
   --module-iso /path/to/initramfs-desktop.iso > /tmp/exec-cohorts.log 2>&1
-python3 tests/process-churn/check-results.py /tmp/exec-cohorts.log
-python3 tests/kernel-allocs/sites.py /path/to/arm-kernel/bin/vinix \
+tests/process-churn/check-results /tmp/exec-cohorts.log
+tests/kernel-allocs/sites /path/to/arm-kernel/bin/vinix \
   < /tmp/exec-cohorts.log
 
 # Generated-C check on each actual tracked build.
-python3 tests/process-churn/check-generated.py /path/to/blob.c
+tests/process-churn/check-generated /path/to/blob.c
 
 # Standalone controls and operations. Also run these with --arch amd64.
 # Allow the complete 900-fork x86 TCG workload to finish under host load.
 for mode in waits pipes sampling; do
-  python3 tests/process-churn/run.py --mode "$mode" \
+  tests/process-churn/run --mode "$mode" \
     --runner-root /path/to/main-checkout --kernel /path/to/arm-kernel \
     --timeout 1800 \
     > "/tmp/churn-$mode.log" 2>&1
-  python3 tests/process-churn/check-results.py "/tmp/churn-$mode.log" --mode "$mode"
+  tests/process-churn/check-results "/tmp/churn-$mode.log" --mode "$mode"
 done
 
 # Directory cohorts require the ARM runner's actual persistent ext2 volume.
-python3 tests/process-churn/run.py --mode directories \
+tests/process-churn/run --mode directories \
   --runner-root /path/to/main-checkout --kernel /path/to/arm-kernel \
   > /tmp/churn-directories.log 2>&1
-python3 tests/process-churn/check-results.py /tmp/churn-directories.log --mode directories
+tests/process-churn/check-results /tmp/churn-directories.log --mode directories
 
 # Measured select/fork regression fixes. Repeat the guests with --arch amd64.
-python3 tests/process-churn/run.py --mode select \
+tests/process-churn/run --mode select \
   --runner-root /path/to/main-checkout --kernel /path/to/arm-kernel \
   > /tmp/select-fixed.log 2>&1
-python3 tests/process-churn/check-results.py /tmp/select-fixed.log \
+tests/process-churn/check-results /tmp/select-fixed.log \
   --mode select --expect-flat-small
-python3 tests/process-churn/check-results.py /tmp/churn-waits.log \
+tests/process-churn/check-results /tmp/churn-waits.log \
   --mode waits --expect-flat-small
-python3 tests/process-churn/check-generated.py /path/to/blob.c --operations
+tests/process-churn/check-generated /path/to/blob.c --operations
 ```
 
 The slabinfo control uses three cohorts of 300 complete reads without execing
@@ -108,6 +108,10 @@ cohorts**, and no live call-chain group reaches 50 objects. Final slab and
 big-page deltas are zero. ARM live counts remain 17; x86 counts are 13, 14,
 15, including one residual size-16 object per timed cohort. That separate
 small residual is not treated as proof of a per-read leak.
+
+Since 0c9f9fb25 (2026-11-15) `fs__slabinfo_read` writes the report straight
+into the reader's buffer, and the check requires its two caller-stack slots
+(the class array and the writer) and no heap allocation, Text or string.
 
 The result checker accepts both fixed logs and rejects the baseline's first
 602-object increase. Corrupted logs with a short grace, missing DONE, or
@@ -253,7 +257,7 @@ physical-memory fluctuations as leaked operation objects.
 the lifetime/ABI semantic marker. It allows the idle control's two startup
 objects in the first cohort and requires zero positive growth afterwards; it
 does not assert that every physical-memory total or unrelated allocation is
-flat. `check-generated.py --operations` requires one stack slot and no memdup
+flat. `check-generated --operations` requires one stack slot and no memdup
 in the actual `do_select` C, preserves poll/index frees, and checks exactly one
 inherited executable-path clone with no clone-caller overwrite on either
 architecture.
@@ -281,3 +285,6 @@ The validation logs are `/tmp/vinix-process-churn-{arm,amd64}-build.log`,
 `/tmp/vinix-process-churn-alloc-audit.log`, and
 `/tmp/vinix-process-churn-desktop.{log,json}`. The matching fixed ELFs and
 generated C are saved under `/tmp/vinix-process-churn-artifacts/`.
+
+The native command migration and current qualification limits are recorded in
+[serial-tools.md](../native-guest-tools/serial-tools.md).

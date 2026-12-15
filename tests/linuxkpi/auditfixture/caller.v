@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module auditfixture
+
+pub fn native_caller_source() string { return caller }
 
 const caller = '#include <linux/spinlock.h>
 #include <linux/atomic.h>

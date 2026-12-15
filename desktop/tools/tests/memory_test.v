@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 module main
 
-import ui2
+import ui
 
 #include "@VMODROOT/heap_tracker.h"
 
@@ -80,6 +80,35 @@ fn print_heap_sizes(label string) {
 	eprintln('${label}: ${sizes}')
 }
 
+fn test_loading_and_replacing_display_scale_fonts_releases_all_storage() {
+	C.vinix_heap_begin()
+	for scale in [1, 2, 1, 2]! {
+		mut fonts := load_fonts_for_scale(scale)
+		assert fonts.len == font_blobs.len / 2
+		for face in fonts {
+			assert face.raster_scale == scale
+			assert face.raster.pixels.len == 0
+			assert face.text_width('English Русский 中文 日本語') > 0
+			assert face.raster.pixels.len == 0
+			pixels := face.coverage()
+			assert pixels.data == face.coverage().data
+			// Walk every glyph, including Chinese and Japanese coverage, to
+			// check that the fixed output buffer contains the complete atlas.
+			mut end := face.glyphs.len * glyph_header_size
+			for glyph in face.glyphs {
+				assert glyph.offset == end
+				end += glyph.width * glyph.height
+			}
+			assert end == pixels.len
+		}
+		free_fonts(mut fonts)
+		assert fonts.len == 0
+	}
+	live := C.vinix_heap_end()
+	if live != 0 { print_heap_sizes('font atlas allocations by size') }
+	assert live == 0, 'replacing display fonts retained ${live} bytes'
+}
+
 fn test_an_idle_redraw_releases_all_temporary_allocations() {
 	mut desktop := memory_fixture_desktop()
 	// Allocate the wallpaper and hit-target capacity before measurement; both
@@ -134,6 +163,218 @@ fn test_window_chrome_borrows_strings_when_toolbars_move_between_themes() {
 	assert live == 0, 'window chrome theme redraws retained ${live} bytes'
 }
 
+// Whole frames and partial ones, the glass colour changing and a window
+// moving.
+fn glass_memory_frames(mut desktop Desktop) {
+	for iteration in 0 .. 24 {
+		desktop.settings.glass_color = iteration % glass_colors.len
+		desktop.windows[0].x = 150 + iteration % 3
+		render_and_release(mut desktop)
+		tree := desktop.build_tree()
+		desktop.render_clipped(tree, desktop.damage_clip(DamageRect{
+			x:     120
+			y:     96
+			w:     480
+			h:     304
+			valid: true
+		}), false)
+		free_tree(tree)
+	}
+}
+
+fn test_glass_redraws_keep_only_their_backdrops() {
+	mut desktop := memory_fixture_desktop()
+	desktop.settings.theme = .windows7
+	// The first pass allocates what glass keeps: each surface's backdrop at
+	// the largest size it reaches, the blur's work space, and the frame
+	// pool's capacity for these layouts. None of it is a reason to allocate
+	// again.
+	glass_memory_frames(mut desktop)
+	assert desktop.glass.allocated
+	C.vinix_heap_begin()
+	glass_memory_frames(mut desktop)
+	live := C.vinix_heap_end()
+	if live != 0 { print_heap_sizes('glass allocations by size') }
+	assert live == 0, 'glass redraws retained ${live} bytes'
+	// A surface that goes away gives its backdrop back: the Start menu's
+	// once the menu has been shut for a whole frame, a window's once it is
+	// minimized.
+	backdrops := glass_memory_backdrops(&desktop)
+	assert backdrops == desktop.windows.len + 1
+	desktop.start_menu_open = true
+	render_and_release(mut desktop)
+	assert glass_memory_backdrops(&desktop) == backdrops + 1
+	desktop.start_menu_open = false
+	desktop.windows[1].minimized = true
+	render_and_release(mut desktop)
+	render_and_release(mut desktop)
+	assert glass_memory_backdrops(&desktop) == backdrops - 1
+	// And another theme has no use for any of them.
+	desktop.settings.theme = .default_
+	render_and_release(mut desktop)
+	assert !desktop.glass.allocated
+	assert glass_memory_backdrops(&desktop) == 0
+}
+
+fn test_luna_redraws_release_all_temporary_allocations() {
+	mut desktop := memory_fixture_desktop()
+	desktop.settings.theme = .windows_xp
+	// Warm the frame pool for this layout, with the Start menu open and shut.
+	for open in [false, true, false] {
+		desktop.start_menu_open = open
+		render_and_release(mut desktop)
+	}
+	C.vinix_heap_begin()
+	for iteration in 0 .. 24 {
+		// Whole frames and partial ones, a window moving, another taking the
+		// focus and the Start menu opening: Luna keeps nothing between frames.
+		desktop.windows[0].x = 150 + iteration % 3
+		desktop.focus = desktop.windows[iteration % desktop.windows.len].id
+		desktop.start_menu_open = iteration % 4 == 3
+		render_and_release(mut desktop)
+		tree := desktop.build_tree()
+		desktop.render_clipped(tree, desktop.damage_clip(DamageRect{
+			x:     120
+			y:     96
+			w:     480
+			h:     304
+			valid: true
+		}), false)
+		free_tree(tree)
+	}
+	live := C.vinix_heap_end()
+	if live != 0 { print_heap_sizes('Luna allocations by size') }
+	assert live == 0, 'Luna redraws retained ${live} bytes'
+	assert !desktop.glass.allocated
+}
+
+// A frame with the pointer over one of the menu's rows.
+fn luna_memory_hover(mut desktop Desktop, action string) {
+	desktop.set_hover(action)
+	render_and_release(mut desktop)
+}
+
+fn test_luna_start_menu_redraws_release_all_temporary_allocations() {
+	mut desktop := memory_fixture_desktop()
+	desktop.settings.theme = .windows_xp
+	desktop.start_pins = [2]
+	desktop.idle.sleep_available = true
+	// Warm the frame pool for each of the menu's layouts before measuring.
+	desktop.toggle_start_menu()
+	render_and_release(mut desktop)
+	desktop.start_menu_key_input('term')
+	render_and_release(mut desktop)
+	desktop.start_menu_key_input('\x7f\x7f\x7f\x7f')
+	desktop.handle_start_action(action_start_all)
+	render_and_release(mut desktop)
+	desktop.handle_start_action(action_start_back)
+	desktop.handle_start_action(action_start_power)
+	render_and_release(mut desktop)
+	desktop.handle_start_action(action_start_panel)
+	desktop.start_menu_open = false
+	render_and_release(mut desktop)
+
+	C.vinix_heap_begin()
+	for _ in 0 .. 4 {
+		// Windows XP's menu builds three elements a row, measures its labels
+		// and trims All Programs' arrow: none of it may outlive the frame.
+		// The menu is shown by its flag: opening it for real reads the list of
+		// packaged programs again, which is not what is measured here.
+		desktop.start_menu_open = true
+		render_and_release(mut desktop)
+		luna_memory_hover(mut desktop, app_start_actions[2])
+		luna_memory_hover(mut desktop, action_start_documents)
+		luna_memory_hover(mut desktop, action_start_all)
+		luna_memory_hover(mut desktop, action_start_shutdown)
+		luna_memory_hover(mut desktop, action_start_toggle)
+		desktop.handle_start_action(action_start_power)
+		render_and_release(mut desktop)
+		luna_memory_hover(mut desktop, action_start_restart)
+		desktop.handle_start_action(action_start_panel)
+		desktop.set_hover('')
+		desktop.handle_start_action(action_start_search)
+		render_and_release(mut desktop)
+		desktop.start_menu_key_input('term')
+		render_and_release(mut desktop)
+		desktop.start_menu_key_input('\x7f\x7f\x7f\x7f')
+		desktop.handle_start_action(action_start_all)
+		render_and_release(mut desktop)
+		desktop.handle_start_action(action_start_back)
+		tree := desktop.build_tree()
+		desktop.render_clipped(tree, desktop.damage_clip(DamageRect{
+			x:     0
+			y:     300
+			w:     480
+			h:     468
+			valid: true
+		}), false)
+		free_tree(tree)
+		desktop.handle_start_action(action_start_panel)
+		desktop.start_menu_open = false
+		render_and_release(mut desktop)
+	}
+	desktop.start_menu_open = true
+	desktop.close_start_menu()
+	live := C.vinix_heap_end()
+	if live != 0 { print_heap_sizes('Windows XP Start menu allocations by size') }
+	assert live == 0, 'the Windows XP Start menu retained ${live} bytes'
+}
+
+fn test_luna_taskbar_redraws_release_all_temporary_allocations() {
+	mut desktop := memory_fixture_desktop()
+	desktop.settings.theme = .windows_xp
+	desktop.settings.keyboard_layouts = 3
+	desktop.pinned_apps = [0, 3]
+	task := desktop.windows[0].id_task
+	// Warm the frame pool for the bar's layouts before measuring.
+	render_and_release(mut desktop)
+	luna_memory_hover(mut desktop, task)
+	luna_memory_hover(mut desktop, taskbar_pin_actions[0])
+	desktop.set_hover('')
+	render_and_release(mut desktop)
+
+	C.vinix_heap_begin()
+	for iteration in 0 .. 12 {
+		// Windows XP's bar measures its clock, gives what is pinned a slot
+		// and an icon of its own and draws its buttons a row at a time: none
+		// of it may outlive the frame, nor may finding a slot for a drag.
+		luna_memory_hover(mut desktop, task)
+		luna_memory_hover(mut desktop, taskbar_pin_actions[0])
+		luna_memory_hover(mut desktop, action_tray_overflow)
+		luna_memory_hover(mut desktop, action_window_overview)
+		desktop.set_hover('')
+		desktop.focus = desktop.windows[iteration % desktop.windows.len].id
+		layout := desktop.taskbar_layout(desktop.windows.len + 2)
+		assert layout.item_width > 0 && desktop.taskbar_quick_count() == 2
+		under := desktop.taskbar_entry_under(layout.entries_left + iteration * 40) or {
+			panic('no entry under the pointer')
+		}
+		assert under.id.len > 0
+		tree := desktop.build_tree()
+		desktop.render_clipped(tree, desktop.damage_clip(DamageRect{
+			x:     0
+			y:     768 - taskbar_height - 4
+			w:     1024
+			h:     taskbar_height + 4
+			valid: true
+		}), false)
+		free_tree(tree)
+	}
+	live := C.vinix_heap_end()
+	if live != 0 { print_heap_sizes('Windows XP taskbar allocations by size') }
+	assert live == 0, 'the Windows XP taskbar retained ${live} bytes'
+}
+
+fn glass_memory_backdrops(desktop &Desktop) int {
+	mut count := 0
+	for slot in desktop.glass.slots {
+		if slot.raw != unsafe { nil } {
+			count++
+		}
+	}
+	return count
+}
+
 fn test_files_child_paths_preserve_root_and_trailing_separator_semantics() {
 	for index, directory in ['/', '/home/user', '/home/user/']! {
 		path := files_child_path(directory, 'café 日本語.txt')
@@ -148,6 +389,9 @@ fn test_start_menu_search_and_redraw_release_temporary_allocations() {
 	desktop.toggle_start_menu()
 	render_and_release(mut desktop)
 	desktop.start_menu_key_input('term')
+	render_and_release(mut desktop)
+	// 'ter' also finds Color Meter, whose icon is drawn once and kept.
+	desktop.start_menu_key_input('\x7f')
 	render_and_release(mut desktop)
 	desktop.close_start_menu()
 
@@ -203,7 +447,7 @@ fn test_activity_samples_release_replaced_rows() {
 		record.name[index] = name[index]
 	}
 	monitor.apply_snapshot(&header, &record, 1)
-	assert monitor.rows[0].mem_text == '1 MB'
+	assert monitor.rows[0].mem_text == '1.0 MB'
 
 	C.vinix_heap_begin()
 	for _ in 0 .. 100 {
@@ -225,11 +469,11 @@ fn test_activity_device_layout_stays_fixed_across_compilers() {
 }
 
 fn test_remote_application_trees_release_copied_strings_and_arrays() {
-	root := ui2.screen(0x102030, [
-		ui2.clickable_view('panel', ui2.rect(0, 0, 320, 200), ui2.BoxStyle{
+	root := ui.screen(0x102030, [
+		ui.clickable_view('panel', ui.rect(0, 0, 320, 200), ui.BoxStyle{
 			bg: 0xffffff
 		}, [
-			ui2.label('title', 'Separate process', ui2.rect(8, 8, 200, 20), ui2.TextStyle{
+			ui.label('title', 'Separate process', ui.rect(8, 8, 200, 20), ui.TextStyle{
 				color: 0x111111
 				font_family: 'mono'
 			}),
@@ -265,12 +509,12 @@ fn test_remote_application_trees_release_copied_strings_and_arrays() {
 fn test_compiled_calculator_vml_releases_every_frame_allocation() {
 	mut calculator := new_calculator_app()
 	defer { calculator.close_app() }
-	warm := calculator.build(ui2.rect(0, 0, window_width, window_height))!
+	warm := calculator.build(ui.rect(0, 0, window_width, window_height))!
 	free_tree(warm)
 
 	C.vinix_heap_begin()
 	for _ in 0 .. 100 {
-		frame := calculator.build(ui2.rect(0, 0, window_width, window_height))!
+		frame := calculator.build(ui.rect(0, 0, window_width, window_height))!
 		free_tree(frame)
 	}
 	live := C.vinix_heap_end()
@@ -280,7 +524,7 @@ fn test_compiled_calculator_vml_releases_every_frame_allocation() {
 	assert live == 0, 'compiled Calculator VML retained ${live} bytes'
 }
 
-fn element_exists(root ui2.Element, id string) bool {
+fn element_exists(root ui.Element, id string) bool {
 	if root.id == id {
 		return true
 	}
@@ -290,4 +534,64 @@ fn element_exists(root ui2.Element, id string) bool {
 		}
 	}
 	return false
+}
+
+fn test_desktop_redraw_releases_default_stylesheets() {
+	mut desktop := Desktop{canvas: new_canvas(1024, 768)}
+	desktop.spawn('System', .system, 580, 60, 372, 232)
+	for _ in 0 .. 3 { free_tree(desktop.build_tree()) }
+	C.vinix_heap_begin()
+	for frame in 0 .. 40 {
+		desktop.hover = app_shortcut_actions[frame % available_apps.len]
+		free_tree(desktop.build_tree())
+	}
+	live := C.vinix_heap_end()
+	assert live == 0, 'desktop redraws retained ${live} bytes in ${C.vinix_heap_count()} allocations'
+}
+
+fn test_calculator_frames_borrow_cached_stylesheets() {
+	mut app := new_calculator_app()
+	free_tree(app.build(ui.rect(0, 0, 320, 420))!)
+	C.vinix_heap_begin()
+	for _ in 0 .. 40 {
+		free_tree(app.build(ui.rect(0, 0, 320, 420))!)
+		assert app.layout.children.len > 0
+	}
+	live := C.vinix_heap_end()
+	app.close_app()
+	assert live == 0, 'Calculator frames retained ${live} bytes'
+}
+
+fn test_unused_calculator_releases_placeholder_stylesheet() {
+	C.vinix_heap_begin()
+	mut app := new_calculator_app()
+	app.close_app()
+	unsafe { free(app) }
+	assert C.vinix_heap_end() == 0
+}
+
+fn test_catalina_push_buttons_draw_without_allocating() {
+	mut desktop := Desktop{
+		canvas: new_canvas(160, 60)
+	}
+	desktop.settings.theme = .macos
+	button := ui.Element{
+		...ui.button('memory.push', '', ui.rect(10, 10, 80, 24), ui.BoxStyle{
+			bg:     0xffffff
+			radius: 5
+		}, ui.TextStyle{})
+		native_style: true
+	}
+	disabled := ui.Element{
+		...button
+		enabled: false
+	}
+	C.vinix_heap_begin()
+	for _ in 0 .. 8 {
+		desktop.draw_catalina_button(&button, 10, 10, 80, 24)
+		desktop.draw_catalina_button(&disabled, 10, 10, 80, 24)
+	}
+	live := C.vinix_heap_end()
+	if live != 0 { print_heap_sizes('Catalina push button allocations by size') }
+	assert live == 0, 'Catalina push buttons retained ${live} bytes'
 }

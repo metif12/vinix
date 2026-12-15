@@ -179,13 +179,13 @@ reaches Roblox's native welcome screen. Base metadata comes from the base
 manifest; combined resources and native-library extraction read both unchanged
 archives. A normal fixture APK verifies metadata, copied split paths, a split
 asset and a real ARM64 JNI library on Vinix. Login and gameplay remain unverified.
-Host launcher and shared-runtime validation checks are in `tests/roblox/launcher-test.py` and
-`tests/roblox/build-test.py`.
+Host launcher and shared-runtime validation checks are in `tests/roblox/launcher-test` and
+`tests/roblox/build-test`.
 
 ## The Windows client and Wine
 
 The Windows Player does not run on Vinix through [Wine](wine.md), and the
-APK above is the client to use. `tests/roblox-windows/run.py` fetches the
+APK above is the client to use. `tests/roblox-windows/run` fetches the
 current Windows deployment, starts it under Wine and shows where it stops.
 
 `RobloxPlayerBeta.exe` imports a single library, `RobloxPlayerBeta.dll`:

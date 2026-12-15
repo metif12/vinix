@@ -1,39 +1,71 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
 
 import plist
 
 fn plist_object(value plist.Value) u64 {
+	return objc_autorelease(plist_owned_object(value))
+}
+
+// Return one owned immutable tree. Children transfer to their collection;
+// none of the intermediate objects depend on an autorelease pool.
+fn plist_owned_object(value plist.Value) u64 {
+	return plist_owned_object_mode(value, .immutable)
+}
+
+enum PlistObjectMode {
+	immutable
+	xml_file
+	binary_file
+	mutable_containers
+}
+
+fn plist_owned_object_mode(value plist.Value, mode PlistObjectMode) u64 {
 	match value.kind {
-		.string { return make_string(unsafe { &char(value.text.str) }) }
+		.string { return owned_string(value.text) }
 		.integer, .boolean, .real {
 			object := objc_allocate(ios_runtime.names['NSNumber'])
 			mut header := obj_header(object)
 			header.number = if value.kind == .boolean { i64(value.boolean) } else { value.integer }
 			header.real_number = value.real
 			header.is_real = value.kind == .real
-			return objc_autorelease(object)
+			header.cf_boolean = value.kind == .boolean
+			return object
 		}
 		.data {
 			object := objc_allocate(ios_runtime.names['NSData'])
 			mut header := obj_header(object)
 			header.data = value.data.clone()
-			return objc_autorelease(object)
+			return object
 		}
 		.array {
-			object := objc_allocate(ios_runtime.names['NSArray'])
+			mutable := mode != .immutable
+			object := objc_allocate(ios_runtime.names[if mutable { 'NSMutableArray' } else { 'NSArray' }])
 			mut header := obj_header(object)
-			for item in value.values { array_append(mut header, plist_object(item)) }
-			return objc_autorelease(object)
+			header.json_immutable = !mutable
+			for item in value.values {
+				child := plist_owned_object_mode(item, mode)
+				array_append(mut header, child)
+				objc_release(child)
+			}
+			return object
 		}
 		.dictionary {
-			object := objc_allocate(ios_runtime.names['NSDictionary'])
+			mutable := mode == .mutable_containers || (mode == .xml_file && value.fields.len != 0)
+			object := objc_allocate(ios_runtime.names[if mutable { 'NSMutableDictionary' } else { 'NSDictionary' }])
 			mut header := obj_header(object)
+			header.json_immutable = !mutable
 			for key, item in value.fields {
-				header.keys << objc_retain(make_string(unsafe { &char(key.str) }))
-				array_append(mut header, plist_object(item))
+				header.keys << owned_string(key)
+				// V clones an escaping map iteration key. The NSString has
+				// copied its bytes, so release that iteration copy now.
+				unsafe { key.free() }
+				child := plist_owned_object_mode(item, mode)
+				array_append(mut header, child)
+				objc_release(child)
 			}
-			return objc_autorelease(object)
+			return object
 		}
 	}
 }

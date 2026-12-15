@@ -20,7 +20,7 @@
 //     given a drop shadow.
 module main
 
-import ui2
+import ui
 
 // Selector names are interpreted only inside the world that produced them.
 // Application ids are opaque to the compositor, even when they use a prefix
@@ -28,6 +28,21 @@ import ui2
 enum ActionWorld {
 	desktop
 	application
+}
+
+// ChromeWalk is where the tree walk is, under a theme whose chrome a renderer
+// paints (Theme.chrome): on the taskbar, in the Start menu's shell, in a
+// window's title bar. The controls painted there are drawn for that surface
+// rather than as the flat boxes their elements declare.
+struct ChromeWalk {
+mut:
+	kind     Chrome
+	on_bar   bool
+	on_menu  bool
+	on_title bool
+	// What is under the title's icon, which a builtin glyph fills its holes
+	// with. See Desktop.surface_under.
+	title_under u32
 }
 
 // HitTarget is one clickable or draggable region, recorded in painting order.
@@ -84,6 +99,9 @@ const office2013_tab_color = u32(0x303030)
 // literals or model-owned caches.
 const frame_owned_text_id = '__vinix.frame.owned_text'
 
+// Calculator's adapted frames borrow the cached declaration's stylesheet.
+const frame_borrowed_stylesheet_key = '__vinix.frame.borrowed_stylesheet'
+
 // The largest builders today are bounded by the battery-history capacity.
 // Keep enough power-of-two buckets for those arrays (up to 1024 elements), so
 // an unusually tall window cannot outgrow the last slot and allocate while it
@@ -92,7 +110,7 @@ const frame_element_pool_buckets = 11
 
 struct FrameElementSlot {
 mut:
-	elements []ui2.Element
+	elements []ui.Element
 }
 
 struct FrameElementPool {
@@ -116,7 +134,7 @@ fn begin_frame_elements() {
 // instead of asking libc to mmap and munmap the same large Element arrays once
 // per second forever. Capacities are bucketed by powers of two so a window
 // being hidden does not make later call sites inherit an undersized slot.
-fn frame_elements(capacity int) []ui2.Element {
+fn frame_elements(capacity int) []ui.Element {
 	mut bucket := 0
 	mut bucket_capacity := 1
 	for bucket + 1 < frame_element_pool_buckets && bucket_capacity < capacity {
@@ -134,7 +152,7 @@ fn frame_elements(capacity int) []ui2.Element {
 			unsafe { frame_element_pool.slots[bucket].flags |= .noslices }
 		}
 		frame_element_pool.slots[bucket] << FrameElementSlot{
-			elements: []ui2.Element{cap: bucket_capacity}
+			elements: []ui.Element{cap: bucket_capacity}
 		}
 	}
 	// The final bucket is also the escape hatch for a builder larger than its
@@ -143,9 +161,9 @@ fn frame_elements(capacity int) []ui2.Element {
 	// storage.
 	if frame_element_pool.slots[bucket][index].elements.cap < capacity {
 		unsafe { frame_element_pool.slots[bucket][index].elements.free() }
-		frame_element_pool.slots[bucket][index].elements = []ui2.Element{cap: capacity}
+		frame_element_pool.slots[bucket][index].elements = []ui.Element{cap: capacity}
 	}
-	mut elements := []ui2.Element{}
+	mut elements := []ui.Element{}
 	unsafe {
 		elements = frame_element_pool.slots[bucket][index].elements
 		elements.len = 0
@@ -158,11 +176,11 @@ fn frame_elements(capacity int) []ui2.Element {
 
 // frame_child covers the common nested-control case without constructing a
 // fresh one-element array literal every time the parent is rebuilt.
-fn frame_child(element ui2.Element) []ui2.Element {
+fn frame_child(element ui.Element) []ui.Element {
 	mut children := frame_elements(1)
 	// Transfer the declaration's fields, as window chrome does. V3 deep-clones
 	// a named Element on append, stranding borrowed text and owned frame labels.
-	children << ui2.Element{ ...element }
+	children << ui.Element{ ...element }
 	return children
 }
 
@@ -170,12 +188,12 @@ fn frame_child(element ui2.Element) []ui2.Element {
 // weight first, then the nearest size. Nothing is scaled — a bitmap atlas
 // stretched looks far worse than one a couple of pixels off — so a style
 // asking for a size nothing was baked at gets the neighbour instead.
-fn (d &Desktop) face_for(style ui2.TextStyle) &FontFace {
+fn (d &Desktop) face_for(style ui.TextStyle) &FontFace {
 	wanted := int(style.size)
 	// ui2's font_family, honoured for the one family the atlas has a second
 	// set of glyphs for. A terminal that does not line its columns up is not a
 	// terminal, so the match on it outranks both weight and size.
-	want_mono := style.font_family == 'mono'
+	want_mono := style.font_family == 'mono' || style.font_family == terminal_font_family
 	mut best := 0
 	mut best_score := 1 << 30
 	for i, face in d.fonts {
@@ -198,15 +216,23 @@ fn (d &Desktop) face_for(style ui2.TextStyle) &FontFace {
 	return &d.fonts[best]
 }
 
-// free_tree releases the arrays a frame's element tree was built out of.
+// free_tree releases a frame's child arrays and default stylesheet metadata.
 // There is no garbage collector on this target, so a tree rebuilt whenever the
 // screen changes would otherwise grow the process without bound. Only the
 // strings copied from a remote application are frame-owned; local strings are
 // literals or model-owned caches and outlive the tree on purpose.
-fn free_tree(el ui2.Element) {
+fn free_tree(el ui.Element) {
 	for child in el.children {
 		free_tree(child)
 	}
+	free_frame_element_metadata(el)
+	if el.children.cap > 0 {
+		unsafe { el.children.free() }
+	}
+}
+
+// Release fields owned by this node when its child array is kept separately.
+fn free_frame_element_metadata(el &ui.Element) {
 	if el.key == remote_owned_element_key {
 		unsafe {
 			if el.id.len > 0 { el.id.free() }
@@ -229,13 +255,42 @@ fn free_tree(el ui2.Element) {
 		}
 	} else if el.id == frame_owned_text_id {
 		unsafe { el.text.free() }
+	} else if el.key in [workflow_owned_id_key, workflow_owned_id_text_key, workflow_owned_text_key, workflow_owned_image_key]! {
+		unsafe {
+			if el.key in [workflow_owned_id_key, workflow_owned_id_text_key]! { el.id.free() }
+			if el.key in [workflow_owned_text_key, workflow_owned_id_text_key]! { el.text.free() }
+			if el.key == workflow_owned_image_key { el.image_path.free() }
+		}
 	}
-	if el.children.cap > 0 {
-		unsafe { el.children.free() }
+	free_frame_stylesheet(el)
+}
+
+// UI2 added an empty stylesheet to every Element. Its six maps allocate
+// metadata even without any rules, and must follow the declaration's lifetime.
+// Nonempty sheets belong to their model; this renderer does not apply VSS.
+// Reflection keeps the renderer compatible with UI2 versions before VSS.
+fn free_frame_stylesheet(el &ui.Element) {
+	if el.key == frame_borrowed_stylesheet_key { return }
+	$for field in ui.Element.fields {
+		$if field.name == 'stylesheet' {
+			sheet := &el.$(field.name)
+			if sheet.rules.len != 0 || sheet.variables.len != 0 || sheet.light_vars.len != 0
+				|| sheet.dark_vars.len != 0 || sheet.imports.len != 0
+				|| sheet.rule_index.by_kind.len != 0 || sheet.rule_index.by_id.len != 0
+				|| sheet.rule_index.by_class.len != 0 { return }
+			unsafe {
+				sheet.variables.free()
+				sheet.light_vars.free()
+				sheet.dark_vars.free()
+				sheet.rule_index.by_kind.free()
+				sheet.rule_index.by_id.free()
+				sheet.rule_index.by_class.free()
+			}
+		}
 	}
 }
 
-fn (mut d Desktop) render(root ui2.Element) {
+fn (mut d Desktop) render(root ui.Element) {
 	d.render_clipped(root, Clip{
 		x: 0
 		y: 0
@@ -247,16 +302,128 @@ fn (mut d Desktop) render(root ui2.Element) {
 // render_desktop_frame composes the ordinary desktop into `damage`: the tree,
 // then the icons and menus painted over it, then the pointer. A partial
 // damage leaves every other pixel as the previous frame left it.
-fn (mut d Desktop) render_desktop_frame(root ui2.Element, damage DamageRect) {
+fn (mut d Desktop) render_desktop_frame(root ui.Element, damage DamageRect) {
+	// A cursor move or a partial redraw can leave pixels from a closed picker.
+	// Rebuild glass backdrops from the first complete picker-free scene.
+	clears_private_frame := d.screen_share_private_frame && d.hub.dialog.pid <= 0
+		&& damage == d.canvas_damage()
+	if clears_private_frame && d.glass.allocated { d.glass_release() }
 	d.render_clipped(root, d.damage_clip(damage), true)
+	if clears_private_frame { d.screen_share_private_frame = false }
 }
 
-fn (mut d Desktop) render_clipped(root ui2.Element, clip Clip, desktop_overlays bool) {
+fn (mut d Desktop) render_clipped(root ui.Element, clip Clip, desktop_overlays bool) {
+	d.render_scene_clipped(root, clip, desktop_overlays)
+	d.canvas.clip = clip
+	d.save_cursor_backing(clip)
+	d.draw_cursor()
+	d.canvas.clip = d.damage_clip(d.canvas_damage())
+}
+
+// Compose independent changes with the pointer removed. Cursor movement only
+// needs its two footprints copied to the display; it must not enlarge the area
+// in which wallpaper, windows, text and glass are rendered again.
+fn (mut d Desktop) render_partial_frame(root ui.Element, mut damage FrameDamage, desktop_overlays bool) {
+	old_cursor, new_cursor := d.compose_partial_frame(root, mut damage, desktop_overlays)
+	// These are presentation damage only. Adding them after composition also
+	// keeps cursor pixels out of glass backdrop sampling and cached thumbnails.
+	damage.add(old_cursor)
+	damage.add(new_cursor)
+}
+
+fn (mut d Desktop) compose_partial_frame(root ui.Element, mut damage FrameDamage, desktop_overlays bool) (DamageRect, DamageRect) {
+	if !d.cursor_backing.box.valid {
+		damage = FrameDamage{}
+		damage.add(d.canvas_damage())
+		d.render_clipped(root, d.damage_clip(d.canvas_damage()), desktop_overlays)
+		return DamageRect{}, DamageRect{}
+	}
+	old_cursor := d.remove_cursor()
+	if d.staged_scanout.front.borrowed_scanout {
+		d.staged_scanout.old_cursor = old_cursor
+	}
+	for i in 0 .. damage.count {
+		d.render_scene_clipped(root, d.damage_clip(damage.rects[i]), desktop_overlays)
+	}
+	new_cursor := d.paint_cursor()
+	return old_cursor, new_cursor
+}
+
+struct StagedScanout {
+mut:
+	front Canvas
+	painted FrameDamage
+	old_cursor DamageRect
+}
+
+fn (stage &StagedScanout) covers(x int, y int) bool {
+	point := DamageRect{x: x, y: y, w: 1, h: 1, valid: true}
+	if damage_contains(stage.old_cursor, point) {
+		return true
+	}
+	for i in 0 .. stage.painted.count {
+		if damage_contains(stage.painted.rects[i], point) {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep the displayed frame intact while its replacement is being built. The
+// temporary canvas keeps screen coordinates, but only the repainted pixels
+// and cursor footprints are touched during a partial frame.
+fn (mut d Desktop) stage_scanout_frame(full_frame bool) bool {
+	front := d.canvas
+	buffer := new_scaled_canvas(front.width, front.height, front.physical_width,
+		front.physical_height, front.scale)
+	if buffer.pixels == unsafe { nil } {
+		return false
+	}
+	d.staged_scanout.front = front
+	d.canvas = buffer
+	if !full_frame && d.cursor_backing.box.valid {
+		// The new cursor can reach outside the repainted area. Remove the old
+		// cursor after seeding this footprint so their overlap has clean pixels.
+		box := d.cursor_box(d.pointer_x, d.pointer_y)
+		right := int_min((box.x + box.w) * front.scale, front.physical_width)
+		bottom := int_min((box.y + box.h) * front.scale, front.physical_height)
+		for y in box.y * front.scale .. bottom {
+			for x in box.x * front.scale .. right {
+				unsafe { d.canvas.pixels[y * buffer.stride + x] = front.pixel_at(y * front.stride + x) }
+			}
+		}
+	}
+	return true
+}
+
+fn (mut d Desktop) finish_scanout_frame() {
+	d.canvas.release()
+	d.canvas = d.staged_scanout.front
+	d.staged_scanout = StagedScanout{}
+}
+
+fn (mut d Desktop) render_scene_clipped(root ui.Element, clip Clip, desktop_overlays bool) {
 	// Keep the target array's buffer, but release action ids retained from the
 	// preceding remote tree before collecting this frame's targets.
 	d.clear_hit_targets()
 	d.canvas.clip = clip
-	d.paint_wallpaper()
+	if d.staged_scanout.front.borrowed_scanout {
+		// Keep the original rectangles. Merging them can include gaps that
+		// were never drawn in the staging canvas.
+		d.staged_scanout.painted.rects[d.staged_scanout.painted.count] = damage_of_clip(clip)
+		d.staged_scanout.painted.count++
+	}
+	d.glass_begin_pass(clip)
+	d.walk = ChromeWalk{
+		kind: d.theme().chrome
+	}
+	d.canvas.begin_scene()
+	if root.id == greeter_backdrop_id {
+		d.canvas.vertical_gradient_inclusive(0, 0, d.canvas.width, d.canvas.height,
+			greeter_backdrop_top, greeter_backdrop_bottom)
+	} else {
+		d.paint_wallpaper()
+	}
 	d.render_element(&root, 0, 0, 0)
 	// Only a complete frame shows every window as it is now.
 	if clip.x == 0 && clip.y == 0 && clip.w == d.canvas.width && clip.h == d.canvas.height {
@@ -267,8 +434,7 @@ fn (mut d Desktop) render_clipped(root ui2.Element, clip Clip, desktop_overlays 
 	if desktop_overlays && !d.window_overlay_active() {
 		d.render_create_context_overlays()
 	}
-	d.save_cursor_backing(clip)
-	d.draw_cursor()
+	d.canvas.end_scene()
 	// A partial frame must not leak its clip into the next full one.
 	d.canvas.clip = Clip{
 		x: 0
@@ -278,7 +444,7 @@ fn (mut d Desktop) render_clipped(root ui2.Element, clip Clip, desktop_overlays 
 	}
 }
 
-fn (mut d Desktop) render_element(el &ui2.Element, off_x int, off_y int, depth int) {
+fn (mut d Desktop) render_element(el &ui.Element, off_x int, off_y int, depth int) {
 	if el.hidden {
 		return
 	}
@@ -290,10 +456,12 @@ fn (mut d Desktop) render_element(el &ui2.Element, off_x int, off_y int, depth i
 
 	// A view clips its children to itself, so one that is wholly outside the
 	// clip draws nothing, shadow included. A partial frame skips it and only
-	// collects the hit targets inside it.
+	// collects the hit targets inside it. Glass reaches further than a shadow:
+	// what the clip repaints near a glass surface shows in its blur.
+	paint_margin := if depth == 1 && d.glass.active { glass_reach } else { view_paint_margin }
 	if (el.kind == .view || el.kind == .scroll)
-		&& !d.canvas.clip_touches(x - view_paint_margin, y - view_paint_margin, w +
-		2 * view_paint_margin, h + 2 * view_paint_margin + 2) {
+		&& !d.canvas.clip_touches(x - paint_margin, y - paint_margin, w + 2 * paint_margin, h +
+		2 * paint_margin + 2) {
 		d.record_subtree_targets(el, x, y, w, h)
 		return
 	}
@@ -313,20 +481,26 @@ fn (mut d Desktop) render_element(el &ui2.Element, off_x int, off_y int, depth i
 			d.draw_button(el, x, y, w, h)
 		}
 		.image {
+			// The tag and its suffix share the element's storage. Rendering
+			// consumes the suffix synchronously, and the preview cache copies it.
 			if el.image_path.starts_with(window_thumbnail_image_prefix) {
-				d.draw_window_thumbnail(el.image_path[window_thumbnail_image_prefix.len..].int(),
-					x, y, w, h)
+				id := el.image_path.substr_unsafe(window_thumbnail_image_prefix.len, el.image_path.len).int()
+				d.draw_window_thumbnail(id, x, y, w, h)
 			} else if el.image_path.starts_with(vinix_preview_image_prefix) {
-				d.preview_cache.draw(mut d.canvas, el.image_path[vinix_preview_image_prefix.len..], x, y, w, h)
+				path := el.image_path.substr_unsafe(vinix_preview_image_prefix.len, el.image_path.len)
+				d.preview_cache.draw(mut d.canvas, path, x, y, w, h)
 			} else if el.image_path.starts_with(vinix_surface_image_prefix) {
-				d.canvas.draw_vinix_surface(el.image_path[vinix_surface_image_prefix.len..], x, y, w, h)
+				path := el.image_path.substr_unsafe(vinix_surface_image_prefix.len, el.image_path.len)
+				d.canvas.draw_vinix_surface(path, x, y, w, h)
 			} else if el.image_path.starts_with(office_xwd_image_prefix) {
-				drawn, has_ribbon := d.canvas.draw_office_xwd_surface(el.image_path[office_xwd_image_prefix.len..], x, y, w, h)
+				path := el.image_path.substr_unsafe(office_xwd_image_prefix.len, el.image_path.len)
+				drawn, has_ribbon := d.canvas.draw_office_xwd_surface(path, x, y, w, h)
 				if drawn && has_ribbon {
 					d.draw_office2013_tab_labels(x, y, w, h)
 				}
 			} else if el.image_path.starts_with(xwd_image_prefix) {
-				d.canvas.draw_xwd_surface(el.image_path[xwd_image_prefix.len..], x, y, w, h)
+				path := el.image_path.substr_unsafe(xwd_image_prefix.len, el.image_path.len)
+				d.canvas.draw_xwd_surface(path, x, y, w, h)
 			} else if !d.draw_app_icon(el.image_path, x, y, w, h) {
 				d.draw_builtin_glyph(el.image_path, x, y, w, h, el.text_style.color)
 			}
@@ -359,6 +533,24 @@ fn (mut d Desktop) render_element(el &ui2.Element, off_x int, off_y int, depth i
 	if depth == 1 && el.kind == .view && el.id.starts_with('win.') {
 		d.inactive_window = !el.focused
 	}
+	// Taskbar controls keep their surface context under every theme.
+	painted := d.walk.kind != .flat
+	was_on_bar := d.walk.on_bar
+	if depth == 1 && el.id == taskbar_id {
+		d.walk.on_bar = true
+	}
+	// A painted title bar's icon is told what is under it rather than reading
+	// the canvas. See surface_under.
+	was_on_title := d.walk.on_title
+	d.walk.on_title = painted && depth == 2 && el.id.ends_with('.titlebar')
+	// So do the Start menu's own controls, but not those of the opaque
+	// program pane inside it.
+	was_on_menu := d.walk.on_menu
+	if depth == 1 && el.id == action_start_panel {
+		d.walk.on_menu = painted
+	} else if depth > 1 {
+		d.walk.on_menu = false
+	}
 
 	// By reference: an Element is several hundred bytes, and copying each one
 	// into every call on every pass was a large part of a frame.
@@ -367,6 +559,9 @@ fn (mut d Desktop) render_element(el &ui2.Element, off_x int, off_y int, depth i
 	}
 
 	d.inactive_window = was_inactive
+	d.walk.on_bar = was_on_bar
+	d.walk.on_menu = was_on_menu
+	d.walk.on_title = was_on_title
 	if pushed {
 		d.canvas.restore_clip(saved)
 	}
@@ -377,7 +572,7 @@ fn (mut d Desktop) draw_office2013_tab_labels(x int, y int, width int, height in
 		return
 	}
 	requested_size := (office2013_tab_font_size * height + wine_word2013_surface_height / 2) / wine_word2013_surface_height
-	face := d.face_for(ui2.TextStyle{
+	face := d.face_for(ui.TextStyle{
 		size: f64(requested_size)
 	})
 	top := y + office2013_tab_top * height / wine_word2013_surface_height
@@ -392,7 +587,7 @@ fn (mut d Desktop) draw_office2013_tab_labels(x int, y int, width int, height in
 // children_cover reports whether a view's children paint every pixel of its
 // w x h frame opaquely: full-width, square, opaque views whose rows together
 // span it, as a window's title bar and body do.
-fn children_cover(el &ui2.Element, w int, h int) bool {
+fn children_cover(el &ui.Element, w int, h int) bool {
 	mut covered := 0
 	for covered < h {
 		mut reached := covered
@@ -426,7 +621,7 @@ const view_paint_margin = 8
 
 // record_subtree_targets is render_element's hit-target collection alone, for
 // a subtree that has nothing to draw in this frame's clip.
-fn (mut d Desktop) record_subtree_targets(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) record_subtree_targets(el &ui.Element, x int, y int, w int, h int) {
 	d.record_target(el, x, y, w, h)
 	for i in 0 .. el.children.len {
 		child := unsafe { &el.children[i] }
@@ -438,7 +633,7 @@ fn (mut d Desktop) record_subtree_targets(el &ui2.Element, x int, y int, w int, 
 	}
 }
 
-fn (mut d Desktop) record_target(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) record_target(el &ui.Element, x int, y int, w int, h int) {
 	interactive := el.kind == .button || el.kind == .checkbox || el.kind == .dropdown
 		|| el.kind == .text_field || el.kind == .text_area || el.kind == .slider
 		|| el.kind == .switch_control || el.kind == .toggle_button || el.draggable
@@ -450,11 +645,14 @@ fn (mut d Desktop) record_target(el &ui2.Element, x int, y int, w int, h int) {
 	if action.len == 0 {
 		return
 	}
-	owns_action := el.key == remote_owned_element_key
+	remote := el.key == remote_owned_element_key
+	// Registration can be replaced between rendering and the next pointer
+	// packet. Retain package selectors independently of that registry's rows.
+	owns_action := remote || action.starts_with('start.package.') || action.starts_with('session.open.package.')
 	d.targets << HitTarget{
 		action_id:   if owns_action { action.clone() } else { action }
 		owns_action: owns_action
-		world:       if owns_action { .application } else { .desktop }
+		world:       if remote { .application } else { .desktop }
 		x:           x
 		y:           y
 		width:       w
@@ -478,9 +676,52 @@ fn (mut d Desktop) clear_hit_targets() {
 // draw_surface paints a view's background. A rounded view at the top level of
 // the tree is treated as floating and gets a shadow and a hairline edge, which
 // is what makes a window read as a window rather than as a flat panel.
-fn (mut d Desktop) draw_surface(el &ui2.Element, x int, y int, w int, h int, depth int) {
+fn (mut d Desktop) draw_surface(el &ui.Element, x int, y int, w int, h int, depth int) {
 	if el.box.transparent {
 		return
+	}
+	// Aero glass: a window's frame and the taskbar are painted from what is
+	// behind them. See glass.v.
+	if d.glass.active {
+		if depth == 1 && el.id.starts_with('win.') {
+			d.draw_glass_window(el, x, y, w, h)
+			return
+		}
+		if depth == 1 && el.id == taskbar_id {
+			d.draw_glass_taskbar(el, x, y, w, h)
+			return
+		}
+		if depth == 1 && el.id == action_start_panel {
+			d.draw_glass_menu(el, x, y, w, h)
+			return
+		}
+		if el.id == taskbar_edge_id {
+			// The glass bar draws its own top lines.
+			return
+		}
+	}
+	// Luna: Windows XP's blue frame and bar are gradients no box style says.
+	// See luna.v.
+	if d.walk.kind == .luna {
+		if depth == 1 && el.id.starts_with('win.') {
+			d.draw_luna_window(el, x, y, w, h)
+			return
+		}
+		if depth == 1 && el.id == taskbar_id {
+			d.draw_luna_taskbar(x, y, w, h)
+			return
+		}
+		if depth == 1 && el.id == action_start_panel {
+			d.draw_luna_menu(x, y, w, h)
+			return
+		}
+		if el.id == taskbar_tray_id {
+			d.draw_luna_tray(x, y, w, h)
+			return
+		}
+		if el.id == taskbar_edge_id {
+			return
+		}
 	}
 	radius := int(el.box.radius)
 	if el.id == window_placement_preview_id {
@@ -503,6 +744,8 @@ fn (mut d Desktop) draw_surface(el &ui2.Element, x int, y int, w int, h int, dep
 		|| el.id == action_start_panel || el.id == taskbar_preview_panel
 		|| el.id == action_tray_flyout || el.id == taskbar_tooltip_id
 		|| el.id == window_layout_panel_id || el.id == window_overview_panel)) || el.id == window_snap_assist_panel || el.id == window_actions_panel
+		// Files' Quick Look panel floats over the browser in its window.
+		|| el.id == files_quicklook_panel_id
 	// The switcher is drawn through: it covers the middle of the screen for as
 	// long as a key is held, and what it covers should stay legible behind it.
 	// Alpha is not something a ui2 box style can declare, so like the shadow
@@ -582,8 +825,13 @@ fn (mut d Desktop) draw_surface(el &ui2.Element, x int, y int, w int, h int, dep
 fn (mut d Desktop) paint_wallpaper() {
 	width := d.canvas.width
 	height := d.canvas.height
-	if !d.wallpaper_valid || d.wallpaper_width != width || d.wallpaper_height != height {
+	if !d.wallpaper_valid || d.wallpaper_width != width || d.wallpaper_height != height
+		|| (d.wallpaper_texture != unsafe { nil } && d.wallpaper_generation != desktop_gfx_generation) {
 		d.build_wallpaper(width, height)
+	}
+	if d.wallpaper_texture != unsafe { nil } {
+		d.canvas.copy_logical_image(d.wallpaper_texture, 0, 0)
+		return
 	}
 	if d.wallpaper.len > 0 {
 		d.canvas.copy_logical_pixels(d.wallpaper)
@@ -614,6 +862,7 @@ fn (mut d Desktop) build_wallpaper(width int, height int) {
 		}
 		free_wallpaper_list(images)
 		if d.wallpaper.len > 0 {
+			d.keep_wallpaper_on_gpu(width, height)
 			return
 		}
 	}
@@ -626,7 +875,10 @@ fn (mut d Desktop) build_wallpaper(width int, height int) {
 	color := wallpaper_colors[index]
 	d.wallpaper_rows = []u32{len: height}
 	for y in 0 .. height {
-		d.wallpaper_rows[y] = mix(color.top, color.bottom, u32(y * 255 / height))
+		d.wallpaper_rows[y] = wallpaper_row(color, y, height)
+	}
+	if d.mobile_layout() {
+		return
 	}
 	// White on all of them: no colour offered here is light enough to need a
 	// second answer.
@@ -657,9 +909,41 @@ fn (mut d Desktop) free_wallpaper() {
 	d.wallpaper_rows = []u32{}
 	d.wallpaper_logo_pixels = []u32{}
 	d.wallpaper_logo = LogoBox{}
+	if d.wallpaper_texture != unsafe { nil } {
+		// One of a device that has since been closed went with it.
+		if d.wallpaper_generation == desktop_gfx_generation {
+			mut texture := d.wallpaper_texture
+			desktop_gfx_device.free_texture(mut texture)
+		}
+		d.wallpaper_texture = unsafe { nil }
+	}
 }
 
-fn (mut d Desktop) draw_label(el &ui2.Element, x int, y int, w int, h int) {
+// keep_wallpaper_on_gpu moves a scaled photograph to the GPU's memory, so that
+// a frame reads it there instead of copying it there first.
+fn (mut d Desktop) keep_wallpaper_on_gpu(width int, height int) {
+	if d.canvas.gpu_address == 0 {
+		return
+	}
+	texture := desktop_gfx_device.new_texture(width, height, .xrgb8888) or {
+		unsafe { err.free() }
+		return
+	}
+	for y in 0 .. height {
+		unsafe { vmemcpy(texture.row(y), &d.wallpaper[y * width], width * 4) }
+	}
+	unsafe { d.wallpaper.free() }
+	d.wallpaper = []u32{}
+	d.wallpaper_texture = texture
+	d.wallpaper_generation = desktop_gfx_generation
+}
+
+fn (mut d Desktop) draw_label(el &ui.Element, x int, y int, w int, h int) {
+	if el.text_style.font_family == terminal_font_family {
+		face := d.face_for(el.text_style)
+		d.canvas.draw_terminal_label(face, el, x, y, w, h)
+		return
+	}
 	if el.text.len == 0 {
 		return
 	}
@@ -683,7 +967,18 @@ fn (mut d Desktop) draw_label(el &ui2.Element, x int, y int, w int, h int) {
 		// Padded, so the run is not touched by whatever it is sitting on.
 		d.canvas.fill_rect(text_x - 6, y + 2, text_width + 12, h - 4, el.text_style.background_color)
 	}
-	if el.text_style.shadow {
+	if d.walk.on_title && el.id.ends_with('.title') {
+		if d.walk.kind == .aero {
+			d.draw_aero_title_glow(text_x, y, text_width, h)
+		} else if !d.inactive_window {
+			// Windows XP sets a focused window's white title on its own dark
+			// blue shadow.
+			d.canvas.draw_text(face, text_x + 1, baseline_y + 1, text, luna_title_shadow)
+		}
+	}
+	// Text on the glass taskbar is backed like a shortcut's label, for the
+	// same reason: what shows through behind it could be anything.
+	if el.text_style.shadow || (d.glass.active && (d.walk.on_bar || d.walk.on_menu)) {
 		// A shortcut's label sits on a wallpaper that could be any photograph,
 		// so it cannot rely on contrast with what is behind it. The shadow's
 		// colour comes from the text's own: dark text is backed with light and
@@ -708,7 +1003,7 @@ fn shadow_for(color u32) u32 {
 // in docs/catalina-reference/push-buttons-*.png. The element's frame remains the
 // hit target; a taller frame centres the native 21-pixel bezel vertically, and
 // the bezel's shadow and focus ring may reach a few pixels past the frame.
-fn (mut d Desktop) draw_catalina_button(el &ui2.Element, x int, y int, w int, h int) u32 {
+fn (mut d Desktop) draw_catalina_button(el &ui.Element, x int, y int, w int, h int) u32 {
 	if w <= 0 || h <= 0 {
 		return catalina_button_text
 	}
@@ -728,8 +1023,8 @@ fn (mut d Desktop) draw_catalina_button(el &ui2.Element, x int, y int, w int, h 
 	// state rather than a default, and keeps its blue so it still shows.
 	is_state := el.kind == .toggle_button || el.accessibility_role == 'radio'
 		|| el.accessibility_role == 'checkbox'
-	default_suppressed := el.checked && ((d.buttons & button_left != 0 && d.hover.len > 0
-		&& d.hover != action) || (d.inactive_window && !is_state))
+	default_suppressed := !is_state && (d.inactive_window
+		|| (d.buttons & button_left != 0 && d.hover.len > 0 && !hovered))
 
 	default_face := el.enabled && !pressed && el.checked && !default_suppressed
 	// The blue default bezel has tighter corners than the white one.
@@ -756,7 +1051,7 @@ fn (mut d Desktop) draw_catalina_button(el &ui2.Element, x int, y int, w int, h 
 	// the darker blue face even when the button was white before the click.
 	if !el.enabled {
 		d.canvas.fill_native_vertical_palette_round_rect(x, bezel_y, w, bezel_height,
-			radius, [catalina_button_disabled_edge, catalina_button_disabled_edge])
+			radius, catalina_button_disabled_edge_palette)
 	} else if pressed {
 		d.canvas.fill_native_vertical_palette_round_rect(x, bezel_y, w, bezel_height,
 			radius, catalina_button_pressed_outer)
@@ -771,8 +1066,7 @@ fn (mut d Desktop) draw_catalina_button(el &ui2.Element, x int, y int, w int, h 
 		inner_radius := if face_radius > 0 { face_radius - 1 } else { 0 }
 		if !el.enabled {
 			d.canvas.fill_native_vertical_palette_round_rect(x + 1, bezel_y + 1, w - 2,
-				bezel_height - 2, inner_radius, [catalina_button_disabled_face,
-					catalina_button_disabled_face])
+				bezel_height - 2, inner_radius, catalina_button_disabled_face_palette)
 		} else if pressed {
 			d.canvas.fill_native_vertical_palette_round_rect(x + 1, bezel_y + 1, w - 2,
 				bezel_height - 2, inner_radius, catalina_button_pressed_inner)
@@ -781,7 +1075,7 @@ fn (mut d Desktop) draw_catalina_button(el &ui2.Element, x int, y int, w int, h 
 				bezel_height - 2, inner_radius, catalina_button_default_inner)
 		} else {
 			d.canvas.fill_native_vertical_palette_round_rect(x + 1, bezel_y + 1, w - 2,
-				bezel_height - 2, inner_radius, [catalina_button_face, catalina_button_face])
+				bezel_height - 2, inner_radius, catalina_button_face_palette)
 		}
 	}
 	// The ring covers the bezel's one-pixel edge and the three pixels around
@@ -795,7 +1089,7 @@ fn (mut d Desktop) draw_catalina_button(el &ui2.Element, x int, y int, w int, h 
 	return text_color
 }
 
-fn (mut d Desktop) draw_catalina_control_text(el &ui2.Element, text string, x int, y int,
+fn (mut d Desktop) draw_catalina_control_text(el &ui.Element, text string, x int, y int,
 	w int, h int, inset int, color u32) {
 	if text.len == 0 || w <= inset {
 		return
@@ -808,7 +1102,7 @@ fn (mut d Desktop) draw_catalina_control_text(el &ui2.Element, text string, x in
 	}
 }
 
-fn (mut d Desktop) draw_catalina_checkbox(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) draw_catalina_checkbox(el &ui.Element, x int, y int, w int, h int) {
 	size := if h < catalina_checkbox_size { h } else { catalina_checkbox_size }
 	control_y := y + (h - size) / 2
 	action := if el.action_id.len > 0 { el.action_id } else { el.id }
@@ -849,7 +1143,7 @@ fn (mut d Desktop) draw_catalina_checkbox(el &ui2.Element, x int, y int, w int, 
 	d.draw_catalina_control_text(el, el.text, x + size, y, w - size, h, 6, text_color)
 }
 
-fn (mut d Desktop) draw_catalina_dropdown(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) draw_catalina_dropdown(el &ui.Element, x int, y int, w int, h int) {
 	bezel_height := if h < catalina_popup_height { h } else { catalina_popup_height }
 	bezel_y := y + (h - bezel_height) / 2
 	radius := if bezel_height < 8 { bezel_height / 2 } else { 4 }
@@ -882,7 +1176,7 @@ fn (mut d Desktop) draw_catalina_dropdown(el &ui2.Element, x int, y int, w int, 
 		if el.enabled { catalina_control_text } else { catalina_control_disabled_text })
 }
 
-fn (mut d Desktop) draw_catalina_text_input(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) draw_catalina_text_input(el &ui.Element, x int, y int, w int, h int) {
 	// A text field with a leading image is a search field, as Finder's toolbar
 	// has: its declared height, rounder, and the magnifier before its text.
 	search := el.kind == .text_field && el.image_path.len > 0
@@ -1010,7 +1304,7 @@ fn (mut d Desktop) draw_catalina_text_input(el &ui2.Element, x int, y int, w int
 	unsafe { runes.free() }
 }
 
-fn (mut d Desktop) draw_catalina_slider(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) draw_catalina_slider(el &ui.Element, x int, y int, w int, h int) {
 	if w <= 0 || h <= 0 {
 		return
 	}
@@ -1063,7 +1357,7 @@ fn (mut d Desktop) draw_catalina_slider(el &ui2.Element, x int, y int, w int, h 
 	}
 }
 
-fn (mut d Desktop) draw_catalina_switch(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) draw_catalina_switch(el &ui.Element, x int, y int, w int, h int) {
 	if w <= 0 || h <= 0 {
 		return
 	}
@@ -1092,7 +1386,7 @@ fn (mut d Desktop) draw_catalina_switch(el &ui2.Element, x int, y int, w int, h 
 		if el.enabled { catalina_control_face } else { u32(0xf3f3f3) })
 }
 
-fn (mut d Desktop) draw_button(el &ui2.Element, x int, y int, w int, h int) {
+fn (mut d Desktop) draw_button(el &ui.Element, x int, y int, w int, h int) {
 	if d.settings.theme == .macos {
 		match el.kind {
 			.checkbox {
@@ -1124,15 +1418,42 @@ fn (mut d Desktop) draw_button(el &ui2.Element, x int, y int, w int, h int) {
 	// backing-store resolution instead.
 	is_title_button := el.id.ends_with('.close') || el.id.ends_with('.minimize')
 		|| el.id.ends_with('.maximize')
+	if el.id == action_start_toggle && d.walk.on_bar && d.walk.kind == .luna {
+		// Windows XP's Start button is all its own: luna.v.
+		d.draw_luna_start(el, x, y, w, h)
+		return
+	}
+	if is_title_button && el.id.starts_with('win.') {
+		if d.theme().button_look == .aero {
+			d.draw_aero_caption_button(el, x, y, w, h)
+			return
+		}
+		if d.theme().button_look == .luna {
+			d.draw_luna_caption_button(el, x, y, w, h)
+			return
+		}
+	}
 	is_traffic_light := d.theme().button_look == .traffic && is_title_button
 	mut text_color := if el.kind == .toggle_button && el.checked {
 		el.toggle_down_text_style.color
 	} else {
 		el.text_style.color
 	}
-	if (el.kind == .button || el.kind == .toggle_button) && el.native_style
+	// A borderless native button is a toolbar button, below, in every theme.
+	if (el.kind == .button || el.kind == .toggle_button) && el.native_style && !el.box.transparent
 		&& d.settings.theme == .macos {
 		text_color = d.draw_catalina_button(el, x, y, w, h)
+	} else if !el.box.transparent && d.walk.kind != .flat && (d.walk.on_bar || d.walk.on_menu) {
+		control_box := if el.kind == .toggle_button && el.checked {
+			el.toggle_down_box
+		} else {
+			el.box
+		}
+		if d.walk.kind == .aero {
+			d.draw_glass_bar_box(x, y, w, h, control_box.bg, int(control_box.radius))
+		} else {
+			d.draw_luna_bar_box(el, x, y, w, h, control_box.bg)
+		}
 	} else if !el.box.transparent {
 		control_box := if el.kind == .toggle_button && el.checked {
 			el.toggle_down_box
@@ -1153,26 +1474,53 @@ fn (mut d Desktop) draw_button(el &ui2.Element, x int, y int, w int, h int) {
 		// Catalina's traffic lights have a one-pixel role-coloured ring. BoxStyle
 		// carries it on the local title buttons; keep this renderer deliberately
 		// to the uniform border ui2 can express as one rounded outline.
-		if !(is_traffic_light && d.canvas.scale > 1) && is_title_button && el.box.border_left == 1 && el.box.border_top == 1 && el.box.border_right == 1
+		// Native-styled push buttons (controls.v) carry the same hairline edge.
+		if !(is_traffic_light && d.canvas.scale > 1) && (is_title_button || el.native_style) && el.box.border_left == 1 && el.box.border_top == 1 && el.box.border_right == 1
 			&& el.box.border_bottom == 1 {
-			d.canvas.stroke_round_rect(x, y, w, h, radius, control_box.border_color, 255)
+			if el.native_style && !is_title_button && d.canvas.scale > 1 {
+				d.canvas.blend_hairline_round_ring(x, y, w, h, radius, control_box.border_color)
+			} else {
+				d.canvas.stroke_round_rect(x, y, w, h, radius, control_box.border_color, 255)
+			}
+		}
+	}
+	// A button that asks for native styling gets the platform's interaction
+	// states: a soft tint under the pointer that darkens while it is held. A
+	// borderless one is a toolbar button with no face of its own. Catalina
+	// draws its own push buttons and, like AppKit, shows only the press.
+	if el.native_style && el.enabled && (el.kind == .button || el.kind == .toggle_button)
+		&& !d.walk.on_bar && !d.walk.on_menu
+		&& (el.box.transparent || d.settings.theme != .macos) {
+		action := if el.action_id.len > 0 { el.action_id } else { el.id }
+		pressed := d.buttons & button_left != 0
+		if action.len > 0 && d.hover == action && (pressed || d.settings.theme != .macos) {
+			d.canvas.blend_round_rect(x, y, w, h, if el.box.radius > 0 {
+				int(el.box.radius)
+			} else {
+				5
+			}, toolbar_button_tint, if pressed { u32(40) } else { u32(20) })
 		}
 	}
 
 	// An icon on its own gets the whole control; an icon with a label gets a
 	// square at the leading edge and the label takes what is left. Without the
 	// second case a glyph drawn across a wide button swamps its text.
-	mut text_x := x + text_inset
-	mut text_w := w - 2 * text_inset
+	// A window's button on Windows XP's bar has a larger icon nearer its edge.
+	luna_task := d.walk.on_bar && d.walk.kind == .luna && el.image_path.len > 0 && el.text.len > 0
+	compact_task := d.walk.on_bar && d.compact_taskbar() && el.image_path.len > 0 && el.text.len > 0
+	inset := if compact_task { 6 } else if luna_task { luna_task_inset } else { text_inset }
+	icon_limit := if compact_task { 18 } else if luna_task { luna_task_icon } else { button_icon_size }
+	mut text_x := x + inset
+	mut text_w := w - 2 * inset
 	if el.image_path.len > 0 {
 		if el.text.len == 0 {
 			if !d.draw_app_icon(el.image_path, x, y, w, h) {
 				d.draw_builtin_glyph(el.image_path, x, y, w, h, text_color)
 			}
 		} else {
-			icon := if h - 8 < button_icon_size { h - 8 } else { button_icon_size }
-			if !d.draw_app_icon(el.image_path, x + text_inset, y + (h - icon) / 2, icon, icon) {
-				d.draw_builtin_glyph(el.image_path, x + text_inset, y + (h - icon) / 2, icon, icon,
+			icon := if h - 8 < icon_limit { h - 8 } else { icon_limit }
+			if !d.draw_app_icon(el.image_path, x + inset, y + (h - icon) / 2, icon, icon) {
+				d.draw_builtin_glyph(el.image_path, x + inset, y + (h - icon) / 2, icon, icon,
 					text_color)
 			}
 			text_x += icon + 6
@@ -1245,11 +1593,11 @@ fn (mut d Desktop) draw_calendar_today_icon(x int, y int, w int, h int) {
 	civil := civil_from_epoch(d.taskbar_clock_seconds + d.tz_offset_seconds)
 	weekday := date_weekday_short(civil.weekday)
 	day := civil.day.str()
-	weekday_face := d.face_for(ui2.TextStyle{
+	weekday_face := d.face_for(ui.TextStyle{
 		size: 11
 		bold: true
 	})
-	day_face := d.face_for(ui2.TextStyle{
+	day_face := d.face_for(ui.TextStyle{
 		size: 18
 	})
 	d.canvas.draw_text_centered(weekday_face, left, top + 2, size, weekday, 0xf02f38)
@@ -1278,6 +1626,10 @@ fn (mut d Desktop) draw_builtin_glyph(path string, x int, y int, w int, h int, c
 		return
 	}
 	if name.starts_with('n64_') && d.draw_n64_controller_glyph(name, x, y, w, h, color) {
+		return
+	}
+	// The default theme's line icons: toolbar_glyphs.v.
+	if name.starts_with('toolbar_') && d.canvas.draw_named_toolbar_glyph(name, x, y, w, h, color) {
 		return
 	}
 	cx := x + w / 2
@@ -1410,138 +1762,6 @@ fn (mut d Desktop) draw_builtin_glyph(path string, x int, y int, w int, h int, c
 		// Application and file icons. These are filled shapes rather than
 		// hairlines: they are read at a glance and at whatever size the
 		// element gives them, not aligned to the pixel grid like the chrome's.
-		'notes' {
-			body := w * 3 / 4
-			tall := h * 4 / 5
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0xf2c65a)
-			d.canvas.fill_round_rect(left, top + tall / 4, body, tall * 3 / 4, 3, 0xfff2c7)
-			for row in 0 .. 3 {
-				d.canvas.fill_rect(left + body / 6, top + tall * (2 + row) / 6,
-					body * 2 / 3, if w > 24 { 2 } else { 1 }, 0xb59b5d)
-			}
-		}
-		'reminders' {
-			body := w * 3 / 4
-			tall := h * 4 / 5
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0xe8eff8)
-			for row in 0 .. 3 {
-				y_row := top + tall * (1 + row * 2) / 6
-				d.canvas.fill_circle(left + body / 5, y_row, if w > 24 { 3 } else { 1 },
-					if row == 1 { u32(0xe39143) } else { u32(0x527fc5) })
-				d.canvas.fill_rect(left + body * 2 / 5, y_row, body / 2,
-					if w > 24 { 2 } else { 1 }, 0x788da7)
-			}
-		}
-		'grapher' {
-			body := w * 4 / 5
-			tall := h * 3 / 4
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0x695da8)
-			d.canvas.draw_line(left + body / 5, top + tall / 6, left + body / 5,
-				top + tall * 5 / 6, 0xd4cef5, 1)
-			d.canvas.draw_line(left + body / 5, top + tall * 5 / 6,
-				left + body * 5 / 6, top + tall * 5 / 6, 0xd4cef5, 1)
-			d.canvas.draw_line(left + body / 4, top + tall * 2 / 3, cx,
-				top + tall / 3, 0xffd96a, if w > 24 { 2 } else { 1 })
-			d.canvas.draw_line(cx, top + tall / 3, left + body * 4 / 5,
-				top + tall / 2, 0xffd96a, if w > 24 { 2 } else { 1 })
-		}
-		'color_meter' {
-			body := w * 3 / 4
-			tall := h * 3 / 4
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0xe7edf4)
-			d.canvas.fill_rect(left + body / 6, top + tall / 5, body / 3, tall * 3 / 5, 0xe76568)
-			d.canvas.fill_rect(cx, top + tall / 5, body / 3, tall * 3 / 5, 0x62a6df)
-			d.canvas.draw_line(left + body / 4, top + tall * 4 / 5,
-				left + body * 4 / 5, top + tall / 6, 0x343b4b, if w > 24 { 3 } else { 2 })
-		}
-		'archive' {
-			body := w * 3 / 5
-			tall := h * 3 / 4
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0xc58b39)
-			zip_width := if w > 24 { 3 } else { 2 }
-			for row in 0 .. 5 {
-				d.canvas.fill_rect(cx - zip_width + (row % 2) * zip_width,
-					top + row * tall / 7, zip_width, if h > 24 { 3 } else { 1 }, 0xffe3a8)
-			}
-			d.canvas.stroke_round_rect(cx - zip_width, top + tall * 5 / 7,
-				zip_width * 2, tall / 6, 1, 0xffe3a8, 255)
-		}
-		'disk_utility' {
-			body := w * 4 / 5
-			tall := h * 2 / 3
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0x708395)
-			d.canvas.fill_circle(cx, cy - tall / 8, tall / 3, 0xc8d7e3)
-			d.canvas.fill_circle(cx, cy - tall / 8, if w > 24 { 3 } else { 1 }, 0x52677a)
-			d.canvas.draw_line(cx, cy - tall / 8, left + body * 4 / 5,
-				top + tall * 4 / 5, 0x354c60, if w > 24 { 3 } else { 1 })
-			d.canvas.fill_circle(left + body * 4 / 5, top + tall * 4 / 5,
-				if w > 24 { 2 } else { 1 }, 0x7cf0ab)
-		}
-		'backup' {
-			body := w * 4 / 5
-			tall := h * 2 / 3
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0x3c9b77)
-			radius := tall / 3
-			d.canvas.fill_circle(cx, cy, radius, 0xd7f5e6)
-			d.canvas.fill_circle(cx, cy, radius * 3 / 4, 0x3c9b77)
-			d.canvas.draw_line(cx, cy, cx, cy - radius / 2, 0xd7f5e6, if w > 24 { 2 } else { 1 })
-			d.canvas.draw_line(cx, cy, cx + radius / 2, cy, 0xd7f5e6, if w > 24 { 2 } else { 1 })
-			d.canvas.fill_rect(cx - radius - 1, cy, radius / 2 + 1, radius / 2 + 1, 0xd7f5e6)
-		}
-		'preview' {
-			body := w * 4 / 5
-			tall := h * 2 / 3
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0x387fbd)
-			d.canvas.fill_circle(left + body * 3 / 4, top + tall / 3, if w > 24 { 3 } else { 1 }, 0xffd368)
-			d.canvas.draw_line(left + body / 8, top + tall * 4 / 5,
-				left + body * 2 / 5, top + tall * 2 / 5, 0xe6f3fb, if w > 24 { 3 } else { 1 })
-			d.canvas.draw_line(left + body * 2 / 5, top + tall * 2 / 5,
-				left + body * 4 / 5, top + tall * 4 / 5, 0xe6f3fb, if w > 24 { 3 } else { 1 })
-		}
-		'console' {
-			body := w * 4 / 5
-			tall := h * 2 / 3
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0x23394f)
-			for row in 0 .. 3 {
-				d.canvas.fill_rect(left + body / 6, top + tall / 4 + row * tall / 5,
-					body * (if row == 2 { 1 } else { 2 }) / 3, if h > 24 { 2 } else { 1 }, 0x8be0b1)
-			}
-		}
-		'system_information' {
-			body := w * 3 / 5
-			tall := h * 3 / 5
-			left := cx - body / 2
-			top := cy - tall / 2
-			d.canvas.fill_round_rect(left, top, body, tall, 3, 0x56738f)
-			for pin in 1 .. 4 {
-				px := left + pin * body / 4
-				py := top + pin * tall / 4
-				d.canvas.draw_line(px, top - h / 10, px, top, 0xafc6da, 1)
-				d.canvas.draw_line(px, top + tall, px, top + tall + h / 10, 0xafc6da, 1)
-				d.canvas.draw_line(left - w / 10, py, left, py, 0xafc6da, 1)
-				d.canvas.draw_line(left + body, py, left + body + w / 10, py, 0xafc6da, 1)
-			}
-			d.canvas.fill_circle(cx, cy - tall / 5, if w > 24 { 2 } else { 1 }, 0xffffff)
-			d.canvas.fill_rect(cx - 1, cy, if w > 24 { 3 } else { 2 }, tall / 3, 0xffffff)
-		}
 		'folder' {
 			body := w * 4 / 5
 			tall := h * 5 / 8
@@ -1880,6 +2100,26 @@ fn (mut d Desktop) draw_builtin_glyph(path string, x int, y int, w int, h int, c
 			}
 			d.canvas.draw_line(cx + radius / 2, cy + radius / 2, cx + radius, cy + radius, color, 2)
 		}
+		'luna_arrow', 'luna_power', 'luna_restart', 'luna_sleep', 'luna_logoff' {
+			// The coloured marks of Windows XP's Start menu. See luna.v.
+			d.draw_luna_glyph(name, x, y, w, h)
+		}
+		'luna_submenu' {
+			if h > 1 {
+				for row in 0 .. h {
+					reach := w - abs_int(row - h / 2) * w / (h / 2)
+					if reach > 0 { d.canvas.fill_rect(x, y + row, reach, 1, color) }
+				}
+			}
+		}
+		'luna_documents', 'luna_recent', 'luna_pictures', 'luna_music', 'luna_computer',
+		'luna_network', 'luna_control', 'luna_defaults', 'luna_connect', 'luna_printer',
+		'luna_help', 'luna_search', 'luna_run' {
+			d.draw_luna_menu_icon(name, x, y, w, h)
+		}
+		'luna_chevron' {
+			d.draw_luna_chevron(x, y, w, h)
+		}
 		else {
 			if name.starts_with('battery_') {
 				d.draw_battery_glyph(name, cx, cy, w, h, color)
@@ -1922,10 +2162,19 @@ fn (mut d Desktop) draw_battery_glyph(name string, cx int, cy int, w int, h int,
 }
 
 // surface_under samples the canvas so the restore glyph's front square can
-// mask the back one without knowing which title bar shade is behind it.
+// mask the back one without knowing which title bar shade is behind it. On a
+// glass title bar there is no one shade, and the canvas outside a partial
+// frame's clip is not what is behind anything: the window's own glass is
+// what its backdrop makes it.
 fn (d &Desktop) surface_under(x int, y int) u32 {
+	if d.walk.on_title {
+		return d.walk.title_under
+	}
 	if x < 0 || y < 0 || x >= d.canvas.width || y >= d.canvas.height {
 		return d.theme().title_active_bg
+	}
+	if d.staged_scanout.front.borrowed_scanout && !d.staged_scanout.covers(x, y) {
+		return d.staged_scanout.front.logical_pixel(x, y)
 	}
 	return d.canvas.logical_pixel(x, y)
 }
@@ -1971,8 +2220,10 @@ fn (mut d Desktop) draw_cursor() {
 			|| d.pointer_y < window.y || d.pointer_y >= window.y + window.height {
 			continue
 		}
-		if window.hide_body_cursor && d.pointer_y >= window.y + d.theme().title_height
-			&& !d.window_overlay_active() {
+		border := d.window_border(&window)
+		if window.hide_body_cursor && d.pointer_y >= window.y + d.window_title_height(&window)
+			&& d.pointer_y < window.y + window.height - border && d.pointer_x >= window.x + border
+			&& d.pointer_x < window.x + window.width - border && !d.window_overlay_active() {
 			return
 		}
 		break

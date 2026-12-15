@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Built-in text clients can copy into the bounded guest session clipboard.
 module main
 
@@ -49,6 +50,7 @@ fn native_app_receive_text_copy(mut app NativeApp, payload string) {
 }
 
 fn (mut app RemoteApp) handle_native_operation(data string) bool {
+	if data.len >= 8 && color_meter_read_u32(data, 0) == document_open_magic { return app.handle_document_open(data) }
 	if data.len >= text_copy_header_size && color_meter_read_u32(data, 0) == text_copy_magic {
 		return app.handle_text_copy(data)
 	}
@@ -56,9 +58,11 @@ fn (mut app RemoteApp) handle_native_operation(data string) bool {
 }
 
 fn (mut app RemoteApp) handle_text_copy(data string) bool {
+	if !app.standalone && unsafe { app.desktop!=nil } && !app.desktop.hub.policy.clipboard_apps { return false }
 	if !app.clipboard_copy || app.standalone || app.peer_features & app_feature_text_copy == 0
 		|| unsafe { app.desktop == nil } { return false }
 	sequence := text_copy_into_session(mut app.desktop.clipboard, data) or { return false }
+	app.desktop.record_session_copy(unsafe { tos(&data.str[text_copy_header_size], data.len - text_copy_header_size) }, app.pid, false)
 	bytes := text_copy_reply(sequence, true)
 	defer { unsafe { bytes.free() } }
 	answer := app.transact(.desktop_service_reply, 0, 0, editor_bytes_text(bytes)) or { return false }

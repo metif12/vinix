@@ -17,6 +17,8 @@
 // recomposing anything at all.
 module main
 
+import gfx
+
 // damage_union is the smallest rectangle covering both. An invalid side is
 // ignored.
 fn damage_union(a DamageRect, b DamageRect) DamageRect {
@@ -92,6 +94,14 @@ mut:
 
 fn (f &FrameDamage) valid() bool {
 	return f.count > 0
+}
+
+fn (f &FrameDamage) area() i64 {
+	mut total := i64(0)
+	for i in 0 .. f.count {
+		total += damage_area(f.rects[i])
+	}
+	return total
 }
 
 // add records a rectangle, folding it into one already there when they
@@ -216,7 +226,7 @@ fn (d &Desktop) damage_frame_counters(mut damage FrameDamage) {
 
 // damage_taskbar covers the bar, and the gap under a floating dock.
 fn (mut d Desktop) damage_taskbar() {
-	top := d.canvas.height - taskbar_height - dock_bottom_gap
+	top := d.canvas.height - d.taskbar_height() - dock_bottom_gap
 	d.add_frame_damage(0, top, d.canvas.width, d.canvas.height - top)
 }
 
@@ -271,12 +281,20 @@ fn (mut d Desktop) copy_cursor_backing(box DamageRect, area DamageRect, to_backi
 	if x1 <= x0 {
 		return
 	}
-	bytes := usize((x1 - x0) * 4)
+	bytes := (x1 - x0) * 4
 	for y := area.y * scale; y < y1; y++ {
 		unsafe {
 			canvas_pixel := &d.canvas.pixels[y * d.canvas.stride + x0]
 			backing_pixel := &d.cursor_backing.pixels[(y - box.y * scale) * stride + x0 - box.x * scale]
-			if to_backing {
+			if d.canvas.scanout_10bit {
+				for x in 0 .. x1 - x0 {
+					if to_backing {
+						backing_pixel[x] = gfx.unpack_10bit_scanout(canvas_pixel[x])
+					} else {
+						canvas_pixel[x] = gfx.pack_10bit_scanout(backing_pixel[x])
+					}
+				}
+			} else if to_backing {
 				vmemcpy(backing_pixel, canvas_pixel, bytes)
 			} else {
 				vmemcpy(canvas_pixel, backing_pixel, bytes)
@@ -312,20 +330,23 @@ fn (mut d Desktop) save_cursor_backing(clip Clip) {
 // new position and draws it there. It returns the two areas that changed.
 // Only valid while `cursor_backing.box` is.
 fn (mut d Desktop) move_cursor() (DamageRect, DamageRect) {
-	old := d.cursor_backing.box
-	d.copy_cursor_backing(old, old, false)
-	box := d.cursor_box(d.pointer_x, d.pointer_y)
-	d.cursor_backing.box = DamageRect{}
-	if box.valid {
-		d.copy_cursor_backing(box, box, true)
-		d.cursor_backing.box = box
-	}
-	d.canvas.clip = Clip{
-		x: 0
-		y: 0
-		w: d.canvas.width
-		h: d.canvas.height
-	}
-	d.draw_cursor()
+	old := d.remove_cursor()
+	box := d.paint_cursor()
 	return old, box
+}
+
+fn (mut d Desktop) remove_cursor() DamageRect {
+	old := d.cursor_backing.box
+	if old.valid {
+		d.copy_cursor_backing(old, old, false)
+	}
+	d.cursor_backing.box = DamageRect{}
+	return old
+}
+
+fn (mut d Desktop) paint_cursor() DamageRect {
+	d.canvas.clip = d.damage_clip(d.canvas_damage())
+	d.save_cursor_backing(d.canvas.clip)
+	d.draw_cursor()
+	return d.cursor_backing.box
 }

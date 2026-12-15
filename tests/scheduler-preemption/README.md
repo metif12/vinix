@@ -25,7 +25,7 @@ Compatibility preemption guards and bounded timer fallback remain active.
 Run the production policy selection checks:
 
 ```sh
-VEXE=/path/to/v V=/path/to/v python3 tests/scheduler-preemption/policy.py
+V=/path/to/v tests/scheduler-preemption/policy
 ```
 
 The host test extracts the production target-selection functions and models
@@ -37,11 +37,11 @@ real multicore guests exercise actual atomic publication and interrupt delivery.
 Build each architecture in a separate worktree, then run:
 
 ```sh
-python3 tests/kernel-gaps/run.py \
+tests/kernel-gaps/run-native \
   --source tests/scheduler-preemption/guest.c --arch aarch64 \
   --kernel-dir /path/to/arm/kernel \
   --expect 'SCHED-PREEMPT PASS' --fail 'SCHED-PREEMPT FAIL'
-python3 tests/kernel-gaps/run.py \
+tests/kernel-gaps/run-native \
   --source tests/scheduler-preemption/guest.c --arch x86_64 \
   --kernel-dir /path/to/x86/kernel \
   --expect 'SCHED-PREEMPT PASS' --fail 'SCHED-PREEMPT FAIL'
@@ -70,7 +70,8 @@ CPU-clock correction, including pure-userspace timers and native ARM signal
 guard cases. Generated C for publication, selection and pending consumption
 contains no allocator calls.
 
-This closes the generic APIC/GIC portion of PERF6. CPU-local heap locking,
-per-CPU run queues, coordinated QoS, heterogeneous placement, PI futexes,
-deadline idle timers/coalescing and native Apple targeted IPIs remain separate
-work (PERF1–5/7 and the remaining platform portion of PERF6).
+This closes the generic APIC/GIC portion of PERF6. Per-CPU run queues, slab
+shards, utilization hints, private PI futexes and bounded deadline idle timers
+are described in [scheduler QoS qualification](../scheduler-qos/README.md).
+Native Apple targeted IPIs, recent-CPU feedback, DVFS and full tickless
+operation remain separate work.

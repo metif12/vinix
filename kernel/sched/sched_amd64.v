@@ -2,6 +2,8 @@
 module sched
 
 import kbudget
+import cpuidle
+import cpufreq
 import x86.cpu
 import x86.cpu.local as cpulocal
 import x86.idt
@@ -36,7 +38,7 @@ __global (
 // that twice. Any CPU can run the poll, so one waking often is enough; the rest
 // keep the slow tick rather than all costing their host a thousand wakeups a
 // second.
-const idle_wakeup_us = u64(20000)
+const idle_max_wakeup_us = u64(20000)
 const idle_poll_wakeup_us = u64(1000)
 
 // Have the scheduler call `cb` on every pass it makes, on whichever CPU makes
@@ -61,6 +63,8 @@ fn poll_devices() {
 }
 
 pub fn initialise() {
+	configure_cpu_capacities()
+	time.register_deadline_wakeup(timer_deadline_changed)
 	scheduler_vector = idt.allocate_vector()
 	C.kprintf(c'sched: Scheduler interrupt vector is 0x%llx\n', u64(scheduler_vector))
 
@@ -79,6 +83,7 @@ pub fn initialise() {
 	}
 	memory.kernel_stack_selftest()
 	selftest_thread_stacks()
+	katomic.store(mut &scheduler_ready, true)
 }
 
 // The scheduler's clock: the monotonic clock, which the timer tick advances.
@@ -107,12 +112,8 @@ fn in_userspace(state &cpulocal.GPRState) bool {
 }
 
 fn get_next_thread() &proc.Thread {
-	scheduler_queue_lock.acquire()
-	defer {
-		scheduler_queue_lock.release()
-	}
-	mut cpu_local := cpulocal.current()
-	return pick_next_thread(cpu_local.cpu_number, int(cpu_local.numa_node), &cpu_local.last_run_queue_index)
+ mut cpu_local := cpulocal.current()
+ return pick_next_thread(cpu_local.cpu_number, int(cpu_local.numa_node), &cpu_local.last_run_queue_index)
 }
 
 __global (
@@ -139,6 +140,12 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 	apic.lapic_timer_stop()
 
 	mut cpu_local := cpulocal.current()
+	// If this interrupt ended an idle, that is where the idle's time stops: the
+	// loop that started it is not returned to. See cpuidle/driver_amd64.v.
+	cpuidle.idle_interrupted(cpu_local.cpu_number)
+	// A frequency request for this CPU is written here, on it: its registers
+	// can be written nowhere else. See cpufreq/driver_amd64.v.
+	cpufreq.cpu_tick(cpu_local.cpu_number)
 
 	// Only our own IRQ may surround a switch. A timer interrupt nested in an
 	// IRQ-enabled hardware handler must leave that handler on its CPU.
@@ -164,6 +171,13 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 			return
 		}
 	}
+
+	// The LAPIC is also armed for the earliest timer deadline. Expire that
+	// deadline here before choosing another one-shot: otherwise an overdue
+	// timer keeps rearming it for 1 us. On a fast single-vCPU KVM guest those
+	// scheduler IRQs starve the lower-priority PIT, which was the only path
+	// expiring timers, and neither sleeping tasks nor input handlers run.
+	time.timer_handler()
 
 	// Before the run queue is read, so a thread that the poll wakes -- one
 	// waiting on a socket -- can be picked straight away.
@@ -241,7 +255,7 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 			// set_ldt_entry() may be waiting for this CPU to take up.
 			load_process_ldt(mut cpu_local, current_thread.process)
 			apic.lapic_eoi()
-			apic.lapic_timer_oneshot(mut cpu_local, scheduler_vector, effective_timeslice(current_thread))
+			apic.lapic_timer_oneshot(mut cpu_local, scheduler_vector, time.next_wakeup_us(effective_timeslice(current_thread)))
 			return
 		}
 		current_thread.yield_requested = false
@@ -280,6 +294,12 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 		// This path abandons the thunk instead of returning to its exit.
 		cpulocal.maskable_irq_exit(u32(scheduler_vector))
 		cpu.set_gs_base(u64(&cpu_local.cpu_number))
+		// The saved CR3 belongs to the outgoing thread, but this CPU must stop
+		// translating through it before another CPU can observe the thread as
+		// stopped and retire its map. Tagged contexts remain cached for reuse.
+		if cpu.read_cr3() != u64(kernel_pagemap.top_level) {
+			kernel_pagemap.switch_to()
+		}
 		katomic.store(mut &current_thread.running_on, u64(-1))
 		// Capture the destination before releasing the thread: another CPU can
 		// take it immediately after the unlock. An earlier affinity IPI may have
@@ -310,6 +330,7 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 		cpu.set_gs_base(u64(&cpu_local.cpu_number))
 		cpu.set_kernel_gs_base(u64(&cpu_local.cpu_number))
 		katomic.store(mut &cpu_local.is_idle, true)
+		cpu_local.idle_dispatch_pending = true
 		kernel_pagemap.switch_to()
 		memory.note_active_pagemap(cpu_local.cpu_number, u64(kernel_pagemap.top_level))
 		cpu_local.tss.ist3 = cpu_local.idle_pf_stack
@@ -324,6 +345,10 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 	// Include dispatch from idle: it may retain a previous process's predictor
 	// state. Run before hooks or context restoration consume the new thread.
 	current_thread = next_thread
+	if cpu_local.idle_dispatch_pending {
+		cpu_local.idle_dispatch_pending = false
+		proc.account_idle_dispatch(current_thread.process)
+	}
 	publish_dispatch_priority(cpu_local.cpu_number, current_thread, now_ns)
 	$if linuxkpi ? {
 		if from_idle {
@@ -331,6 +356,7 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 		}
 	}
 	proc.begin_cpu_time(mut current_thread, now_ns)
+	proc.account_task_perf_dispatch(mut current_thread, cpu_local.cpu_number)
 
 	// The first CPU to run a thread claims it for its node, so that the pages
 	// the thread goes on to fault in and the CPU it keeps returning to are on
@@ -370,7 +396,7 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 	// Recorded before it is loaded; see memory.note_active_pagemap().
 	memory.note_active_pagemap(cpu_local.cpu_number, current_thread.cr3)
 	if cpu.read_cr3() != current_thread.cr3 {
-		cpu.write_cr3(current_thread.cr3)
+		memory.switch_cr3(current_thread.cr3)
 	}
 
 	fpu_restore(current_thread.fpu_storage)
@@ -378,7 +404,7 @@ fn scheduler_isr(_ u32, gpr_state &cpulocal.GPRState) {
 	katomic.store(mut &current_thread.running_on, cpu_local.cpu_number)
 
 	apic.lapic_eoi()
-	apic.lapic_timer_oneshot(mut cpu_local, scheduler_vector, effective_timeslice(current_thread))
+	apic.lapic_timer_oneshot(mut cpu_local, scheduler_vector, time.next_wakeup_us(effective_timeslice(current_thread)))
 
 	// The SWAPGS below leaves GS on the thread for the kernel, and the
 	// thread's own base parked in KERNEL_GS_BASE, whichever mode it returns
@@ -421,72 +447,14 @@ fn send_reschedule(number u64) bool {
 	return wake_cpu(u32(number))
 }
 
-pub fn enqueue_thread(_thread &proc.Thread, by_signal bool) bool {
-	mut t := unsafe { _thread }
-
-	if by_signal {
-		katomic.store(mut &t.enqueued_by_signal, true)
-	}
-
-	scheduler_queue_lock.acquire()
-	defer {
-		scheduler_queue_lock.release()
-	}
-
-	// A thread that has died -- by its own exit, or torn down by a sibling's
-	// exit_group() or execve() -- is still reachable through the events it
-	// was listening on and the timers it had armed. It has no context left to
-	// resume, so it must never be picked again. Checked under the queue lock,
-	// which dequeue_and_die() takes after marking the thread.
-	if t.is_dead {
-		return false
-	}
-
-	if t.is_in_queue == true {
-		return true
-	}
-
-	for i := u64(0); i < max_running_threads; i++ {
-		if katomic.cas[&proc.Thread](mut &scheduler_running_queue[i], unsafe { nil }, t) {
-			$if linuxkpi ? {
-				// The slot is guaranteed now. Failed/full enqueue must leave
-				// an I/O reservation intact for its later successful wake.
-				linuxkpi_iowait_end_locked(mut t)
-			}
-			katomic.store(mut &t.is_in_queue, true)
-
-			request_enqueue_preemption(t)
-
-			return true
-		}
-	}
-
-	return false
+pub fn enqueue_thread(t &proc.Thread, by_signal bool) bool {
+ if katomic.load(&t.not_started) { return false }
+ if by_signal { katomic.store(mut unsafe { &t.enqueued_by_signal }, true) }
+ return queue_enqueue(t, true)
 }
 
-pub fn dequeue_thread(_thread &proc.Thread) bool {
-	mut t := unsafe { _thread }
-	scheduler_queue_lock.acquire()
-	defer {
-		scheduler_queue_lock.release()
-	}
-
-	was_enqueued := t.is_in_queue
-	mut removed := false
-	for i := u64(0); i < max_running_threads; i++ {
-		if katomic.cas[&proc.Thread](mut &scheduler_running_queue[i], t, unsafe { nil }) {
-			removed = true
-		}
-	}
-	katomic.store(mut &t.is_in_queue, false)
-	$if linuxkpi ? {
-		if t.is_dead {
-			// Permanent stop/exit can bypass a returning I/O scope.
-			linuxkpi_iowait_end_locked(mut t)
-		}
-	}
-
-	return removed || !was_enqueued
+pub fn dequeue_thread(t &proc.Thread) bool {
+ return queue_dequeue(t)
 }
 
 // Who gives back a dead thread's stacks: the thread itself, from its own CPU
@@ -529,7 +497,6 @@ pub fn stop_thread_for_good(_thread &proc.Thread) {
 			; ; ; memory
 		}
 	}
-	set_itimer_real(t, 0, 0)
 	if katomic.cas(mut &t.reap_claim, u32(0), u32(reap_claim_stopped)) {
 		proc.linuxkpi_mark_task_dead(mut t)
 		bury_thread(t)
@@ -626,8 +593,6 @@ pub fn dequeue_and_die() {
 	// Whichever of the two claims it gives back its stacks.
 	claimed := katomic.cas(mut &t.reap_claim, u32(0), u32(reap_claim_self))
 	dequeue_thread(t)
-	// ITIMER_REAL keeps a pointer to the thread that armed it.
-	set_itimer_real(t, 0, 0)
 	// This thread leaves the CPU here rather than through the switch in
 	// scheduler_isr, so its last turn is charged here or not at all.
 	proc.charge_cpu_time(mut t, time.monotonic_ns())
@@ -731,8 +696,12 @@ pub fn new_user_thread(_process &proc.Process, want_elf bool, pc voidptr, arg vo
 	mut t := unsafe { &proc.Thread(thread_mem) }
 	unsafe { *t = proc.Thread{
 		kernel_charge: charge
+		no_new_privs: proc.no_new_privs_state(proc.current_thread())
+		securebits: proc.securebits_state(proc.current_thread())
 		process:      process
-		cr3:          u64(process.pagemap.top_level)
+		sched_nice_override: initial_user_nice(process)
+		sched_has_nice_override: true
+		cr3:          process.pagemap.tagged_root()
 		gpr_state:    gpr_state
 		timeslice:    5000
 		running_on:   u64(-1)
@@ -846,9 +815,12 @@ pub fn new_cloned_thread(_process &proc.Process, _source &proc.Thread, state &cp
 	mut t := unsafe { &proc.Thread(thread_mem) }
 	unsafe { *t = proc.Thread{
 		kernel_charge: charge
+		no_new_privs: proc.no_new_privs_state(source)
+		securebits: proc.securebits_state(source)
 		process:        process
-		cr3:            u64(process.pagemap.top_level)
+		cr3:            process.pagemap.tagged_root()
 		gpr_state:      *state
+		not_started:    true
 		timeslice:      source.timeslice
 		running_on:     u64(-1)
 		kernel_stack:   u64(kernel_stack_base) + stack_size
@@ -858,7 +830,16 @@ pub fn new_cloned_thread(_process &proc.Process, _source &proc.Thread, state &cp
 		masked_signals: source.masked_signals
 		affinity_mask:  source.affinity_mask
 		sched:          inherited_sched_params(source)
+		sched_nice_override: inherited_nice(source)
+		sched_has_nice_override: true
+		timer_slack_ns: source.timer_slack_ns
+		ioprio_value: proc.inherited_io_priority(source)
+		ioprio_context: proc.inherited_io_context(source)
+		personality: source.personality
+		numa_policy: source.numa_policy
+		numa_interleave: source.numa_interleave
 		comm:           source.comm.clone()
+		comm_named:     source.comm_named
 	} }
 	charge_transferred = true
 
@@ -897,12 +878,52 @@ pub fn await() {
 	}
 	require_task_context()
 	mut cpu_local := cpulocal.current()
+	// Nothing to run and not meant to run anything: this processor is being
+	// taken out of the scheduler for a sleep that powers it down.
+	if parking(cpu_local.cpu_number) {
+		park_here(mut cpu_local)
+	}
 	wakeup := if device_poll_callback != voidptr(0) && cpu_local.cpu_number == 0 {
 		idle_poll_wakeup_us
 	} else {
-		idle_wakeup_us
+		idle_max_wakeup_us
 	}
-	apic.lapic_timer_oneshot(mut cpu_local, scheduler_vector, wakeup)
+	sleep_us := idle_wakeup_us(wakeup)
+	apic.lapic_timer_oneshot(mut cpu_local, scheduler_vector, sleep_us)
+	// With a table of idle states the wait is cpuidle's: it chooses one,
+	// keeps the same `sti; hlt` (or its MWAIT counterpart) and does not come
+	// back. Interrupts stay off from the CLI above until it halts.
+	//
+	// It waits on this CPU's own idle stack, not on the one it was called on.
+	// The loop below keeps nothing on its stack across the HLT, and cpuidle's
+	// does: the CPU's number, when its timer is due. When the caller is the
+	// scheduler's interrupt handler the stack is that vector's IST stack,
+	// which the processor starts again from the top on every scheduler
+	// interrupt -- including one that arrives inside another device's
+	// handler, is turned away, and returns into the wait it interrupted.
+	// The frames it wrote on the way would lie where the wait's are.
+	if cpuidle.active() && cpu_local.cpu_number < max_preemption_cpus {
+		C.vinix_enter_idle(cpu_local.idle_int_stack, voidptr(await_in_idle_states), voidptr(sleep_us))
+	}
+	// Without one, as ever. STI takes effect after the instruction that
+	// follows it, so there is no moment with interrupts on and the CPU not
+	// yet halted: an interrupt that came while they were off ends the HLT.
+	asm volatile amd64 {
+		sti
+		1:
+		hlt
+		jmp b1
+		; ; ; memory
+	}
+}
+
+// await(), continued on the idle stack with interrupts off and the timer
+// armed for `sleep_us`.
+fn await_in_idle_states(sleep_us voidptr) {
+	cpu_number := cpulocal.current().cpu_number
+	cpuidle.idle_loop(cpu_number, u64(sleep_us), &cpu_reschedule_pending[cpu_number])
+	// Only a CPU cpuidle keeps no record for comes back, and await() sends
+	// none here.
 	asm volatile amd64 {
 		sti
 		1:
@@ -988,6 +1009,7 @@ fn free_thread_stacks(mut t proc.Thread) {
 // the tid table, its process and every event it waited on before it died.
 fn free_thread_memory(t &proc.Thread) {
 	mut thr := unsafe { t }
+	proc.seccomp_release(mut thr)
 	$if linuxkpi ? {
 		if thr.linuxkpi_iowait_cpu_plus_one != 0 {
 			lib.kpanic(unsafe { nil }, c'linuxkpi: reclaiming counted I/O task')

@@ -6,7 +6,7 @@
 @[has_globals]
 module main
 
-import ui2
+import ui
 
 // The Wi-Fi, Display and Battery panes in Russian and Spanish, driven by
 // injected device readers the way settings_test.v drives them in English.
@@ -16,6 +16,7 @@ __global (
 	devices_wifi             WifiState
 	devices_wifi_result      WifiResult
 	devices_battery_percent  int
+	devices_battery_supply   BatteryReading
 )
 
 fn devices_read_backlight(mut out BacklightState) BacklightResult {
@@ -52,8 +53,12 @@ fn devices_battery_history() BatteryHistory {
 	return BatteryHistory{}
 }
 
-fn devices_rect() ui2.Rect {
-	return ui2.rect(0, 0, 620, 376)
+fn devices_battery_reading() BatteryReading {
+	return devices_battery_supply
+}
+
+fn devices_rect() ui.Rect {
+	return ui.rect(0, 0, 696, 376)
 }
 
 // devices_networks is a strong secured network and a hidden open one, then
@@ -121,7 +126,7 @@ fn devices_app(category SettingsCategory) &SettingsApp {
 	return app
 }
 
-fn devices_find(root ui2.Element, id string) ui2.Element {
+fn devices_find(root ui.Element, id string) ui.Element {
 	if root.id == id {
 		return root
 	}
@@ -133,7 +138,7 @@ fn devices_find(root ui2.Element, id string) ui2.Element {
 	panic('missing ${id}')
 }
 
-fn devices_find_in(root ui2.Element, id string) ?ui2.Element {
+fn devices_find_in(root ui.Element, id string) ?ui.Element {
 	if root.id == id {
 		return root
 	}
@@ -145,7 +150,7 @@ fn devices_find_in(root ui2.Element, id string) ?ui2.Element {
 	return none
 }
 
-fn devices_texts(el ui2.Element, mut out []string) {
+fn devices_texts(el ui.Element, mut out []string) {
 	if el.text.len > 0 {
 		out << el.text
 	}
@@ -206,8 +211,8 @@ fn test_display_pane_failures_in_russian() {
 	texts := devices_build_texts(mut app)
 	assert app.level_text == 'Недоступно'
 	assert app.requested_text == 'Запрошено: неизвестно'
-	assert 'Драйвер яркости недоступен.' in texts
-	assert 'Ещё требуется интеграция с бэкендом DCP.' in texts
+	assert 'Регулировка яркости недоступна.' in texts
+	assert 'Встроенный экран M1: включите Apple DCP при загрузке.' in texts
 	devices_backlight_result = .ok
 	devices_backlight.requested_nits = -1
 	devices_backlight.actual_nits = -1
@@ -307,7 +312,7 @@ fn test_battery_pane_in_russian_and_spanish() {
 	history.observe(600_000, 79)
 	history.observe(3_900_000, 70)
 	set_desktop_language(.ru)
-	mut root := ui2.screen(app_surface, battery_settings_elements(70, &history, 16, 455))
+	mut root := ui.screen(app_surface, battery_settings_elements(70, &history, 16, 455))
 	assert devices_find(root, 'settings.battery.title').text == 'Аккумулятор'
 	assert devices_find(root, 'settings.battery.estimate').text == 'Около 7 часов'
 	mut texts := []string{}
@@ -317,7 +322,7 @@ fn test_battery_pane_in_russian_and_spanish() {
 		'Процент заряда по данным драйвера аккумулятора.'] {
 		assert want in texts, want
 	}
-	root = ui2.screen(app_surface, battery_settings_elements(battery_unavailable, &history,
+	root = ui.screen(app_surface, battery_settings_elements(battery_unavailable, &history,
 		16, 455))
 	assert devices_find(root, 'settings.battery.percent').text == 'Недоступно'
 	texts.clear()
@@ -325,14 +330,14 @@ fn test_battery_pane_in_russian_and_spanish() {
 	assert 'Драйвер аккумулятора недоступен.' in texts
 	assert 'Проверьте диагностику загрузки apple-smc.' in texts
 	set_desktop_language(.es)
-	root = ui2.screen(app_surface, battery_settings_elements(70, &history, 16, 455))
+	root = ui.screen(app_surface, battery_settings_elements(70, &history, 16, 455))
 	assert devices_find(root, 'settings.battery.title').text == 'Batería'
 	assert devices_find(root, 'settings.battery.estimate').text == 'Cerca de 7 horas'
 }
 
 // devices_assert_fits checks that every label and button in a tree shows its
 // whole text in the frame the pane gives it, rather than an ellipsis.
-fn devices_assert_fits(desktop &Desktop, el ui2.Element, context string) {
+fn devices_assert_fits(desktop &Desktop, el ui.Element, context string) {
 	if el.text.len > 0 && (el.kind == .label || el.kind == .button) {
 		face := desktop.face_for(el.text_style)
 		width := face.text_width(el.text)
@@ -416,13 +421,47 @@ fn test_every_device_pane_text_fits_its_frame() {
 			devices_assert_pane_fits(&desktop, mut battery, 'battery ${percent}')
 		}
 		// Every estimate the pane can show, in the estimate's own frame.
-		estimate_face := desktop.face_for(ui2.TextStyle{
+		estimate_face := desktop.face_for(ui.TextStyle{
 			size: 19
 			bold: true
 		})
-		for estimate in -4 .. battery_estimate_maximum_hours + 2 {
+		for estimate in battery_estimate_not_charging .. battery_estimate_maximum_hours + 2 {
 			text := battery_remaining_text(estimate)
 			assert estimate_face.text_width(text) <= (455 - 16) / 2, '${language} «${text}»'
+		}
+		// What a power supply adds: each state the pane can name, the heading
+		// that counts to full and the footer that names /sys.
+		battery.battery_reading = devices_battery_reading
+		for status in [BatteryStatus.unknown, .charging, .discharging, .not_charging, .full] {
+			for online in [false, true] {
+				devices_battery_percent = 73
+				devices_battery_supply = BatteryReading{
+					percent:      73
+					source:       .supply
+					status:       status
+					to_empty_s:   7200
+					to_full_s:    7200
+					mains:        true
+					mains_online: online
+				}
+				devices_assert_pane_fits(&desktop, mut battery, 'battery supply ${status}')
+			}
+		}
+		// The taskbar flyout's one line, for every count of hours to full.
+		line_face := desktop.face_for(ui.TextStyle{
+			size: 12
+		})
+		for hours in 0 .. battery_estimate_maximum_hours + 1 {
+			line := battery_outlook_line(BatteryOutlook{
+				estimate: hours
+				to_full:  true
+			})
+			assert line_face.text_width(line) <= tray_flyout_width - 28, '${language} «${line}»'
+			unsafe { line.free() }
+		}
+		for power in [BatteryPower.on_battery, .charging, .full, .not_charging, .plugged_in] {
+			text := battery_power_text(power)
+			assert text.len > 0 && line_face.text_width(text) <= tray_flyout_width - 28
 		}
 	}
 }

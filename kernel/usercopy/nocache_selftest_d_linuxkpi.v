@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 @[manualfree]
 module usercopy
 
@@ -33,7 +34,7 @@ fn nocache_test_source_unchanged(alias voidptr, start u64) bool {
 // prefix remains a sentinel, including both destination alignment guards.
 fn nocache_test_case(pagemap &memory.Pagemap, source u64, length u64,
 	alignment u64, prefix u64, pattern_offset u64) bool {
-	buffer := C.vinix_stack_alloc(usize(nocache_test_buffer_size))
+	buffer := C.vinix_stack_alloc(uint(nocache_test_buffer_size))
 	unsafe { C.memset(buffer, 0xcc, nocache_test_buffer_size) }
 	displacement := u64(16) + alignment
 	if length > nocache_test_buffer_size - displacement { return false }
@@ -183,7 +184,7 @@ fn nocache_test_cow() bool {
 			(&u8(first))[offset] = nocache_test_pattern(offset)
 		}
 	}
-	mut child := mmap.fork_pagemap(pagemap) or { return false }
+	mut child := mmap.fork_pagemap(pagemap, pagemap.kernel_owner) or { return false }
 	defer { mmap.delete_pagemap(mut child) or { panic('nocache COW child cleanup failed') } }
 	physical := u64(first) - memory.get_hhdm_offset()
 	for mode in 0 .. 8 {

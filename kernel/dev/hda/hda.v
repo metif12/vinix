@@ -2,6 +2,8 @@
 module hda
 
 import pci
+import devcore
+import dma
 import memory
 import time.sys
 import dev.oss
@@ -19,6 +21,7 @@ const gcap_iss_mask = u8(0b1111)
 const gcap_iss_shift = 8
 const gcap_oss_mask = u8(0b1111)
 const gcap_oss_shift = 12
+const stream_registers_offset = u64(0x80)
 
 const gctl_crst = 1 << 0
 
@@ -443,32 +446,26 @@ fn (c HDACodec) name() string {
 
 // The formats refine_fmt() settles on.
 fn (c HDACodec) formats() u32 {
-	return oss.afmt_u8 | oss.afmt_u16_le
+	return oss.afmt_u8 | oss.afmt_s16_le
 }
 
 fn (c HDACodec) refine_rate(rate u32) u32 {
 	return rate
 }
 
+// What the link carries at sixteen bits is signed: a program told its samples
+// would be played as unsigned shifts every one of them by half the range, and
+// the codec plays the result as the signed samples it takes them for.
 fn (c HDACodec) refine_fmt(fmt u32) u32 {
 	match fmt {
 		oss.afmt_u8 {
 			return oss.afmt_u8
 		}
-		oss.afmt_s16_le {
-			return oss.afmt_u16_le
-		}
 		oss.afmt_s8 {
 			return oss.afmt_u8
 		}
-		oss.afmt_u16_le {
-			return oss.afmt_u16_le
-		}
-		oss.afmt_s32_le {
-			return oss.afmt_u16_le
-		}
 		else {
-			return oss.afmt_u16_le
+			return oss.afmt_s16_le
 		}
 	}
 }
@@ -869,7 +866,6 @@ pub mut:
 	volatile regs             &HDARegisters
 	in_streams       [16]HDAStream
 	out_streams      [16]HDAStream
-	pci_bar          pci.PCIBar
 	corb             &HDAVerbDescriptor
 	rirb             &HDAResponseDescriptor
 	dma_pos          &u32
@@ -925,10 +921,17 @@ fn (mut c HDAController) submit_verb_long(cid u8, nid u8, cmd u8, data u16) u8 {
 }
 
 fn (mut c HDAController) wait_for_verb(index u8) HDAResponseDescriptor {
+	// A controller takes a command in microseconds. One that has not after a
+	// tenth of a second -- it was unplugged, or lost power in a sleep -- is
+	// not going to, and this used to wait for it for ever.
+	limit := devcore.deadline(100 * devcore.millisecond)
 	for {
 		cur_index := (c.regs.corbwp >> corbwp_wp_shift) & corbwp_wp_mask
 		if cur_index == index {
 			break
+		}
+		if limit.expired() {
+			return HDAResponseDescriptor{}
 		}
 	}
 
@@ -962,40 +965,49 @@ fn irq_handler(mut c HDAController) {
 }
 
 pub fn (mut c HDAController) initialise(pci_device &pci.PCIDevice) int {
-	pci_device.enable_bus_mastering()
-
 	if pci_device.is_bar_present(0x0) == false {
 		print('hda: unable to locate BAR0\n')
 		return -1
 	}
 
-	c.pci_bar = pci_device.get_bar(0x0)
-	if !c.pci_bar.is_mmio {
-		print('hda: BAR0 is not MMIO\n')
+	bar := pci_device.get_bar(0x0)
+	if !bar.is_mmio || bar.size < sizeof(HDARegisters) {
+		print('hda: invalid BAR0 register window\n')
 		return -1
 	}
 
-	c.regs = unsafe { &HDARegisters(c.pci_bar.base + higher_half) }
+	stream_stride := sizeof(HDAStreamRegisters)
+	max_window := stream_registers_offset + u64(gcap_iss_mask + gcap_oss_mask) * stream_stride
+	window := if bar.size < max_window { bar.size } else { max_window }
+	register_base := memory.map_mmio(bar.base, window)
+	if register_base == 0 {
+		print('hda: unable to map BAR0\n')
+		return -1
+	}
+	if pci_device.update_command(0, 0x6) != pci.config_ok {
+		print('hda: unable to enable memory decoding and bus mastering\n')
+		return -1
+	}
+	c.regs = unsafe { &HDARegisters(register_base) }
+	streams_base := register_base + stream_registers_offset
+
+	// GCAP is read-only, including across controller reset.
+	gcap := c.regs.gcap
+	c.in_stream_count = u8((gcap >> gcap_iss_shift) & gcap_iss_mask)
+	c.out_stream_count = u8((gcap >> gcap_oss_shift) & gcap_oss_mask)
+	stream_count := c.in_stream_count + c.out_stream_count
+	if stream_registers_offset + u64(stream_count) * stream_stride > window {
+		print('hda: stream registers exceed BAR0\n')
+		return -1
+	}
 
 	mut gctl := c.regs.gctl
 
 	// if the controller is already running stop it
 	if gctl & gctl_crst != 0 {
-		gcap := c.regs.gcap
-		in_stream_count := (gcap >> gcap_iss_shift) & gcap_iss_mask
-		out_stream_count := (gcap >> gcap_oss_shift) & gcap_oss_mask
-		for i := u64(0); i < in_stream_count; i++ {
+		for i := u64(0); i < stream_count; i++ {
 			mut volatile stream_regs := unsafe {
-				&HDAStreamRegisters(c.pci_bar.base + 0x80 + i * 0x20 + higher_half)
-			}
-			mut ctl0 := stream_regs.ctl0
-			ctl0 &= ~sdctl0_run
-			stream_regs.ctl0 = ctl0
-		}
-		for i := u64(0); i < out_stream_count; i++ {
-			mut volatile stream_regs := unsafe {
-				&HDAStreamRegisters(c.pci_bar.base + 0x80 + c.in_stream_count * 0x20 + i * 0x20 +
-					higher_half)
+				&HDAStreamRegisters(streams_base + i * stream_stride)
 			}
 			mut ctl0 := stream_regs.ctl0
 			ctl0 &= ~sdctl0_run
@@ -1012,10 +1024,11 @@ pub fn (mut c HDAController) initialise(pci_device &pci.PCIDevice) int {
 
 	gctl &= ~gctl_crst
 	c.regs.gctl = gctl
-	for {
-		if c.regs.gctl & gctl_crst == 0 {
-			break
-		}
+	// By the clock, here and below: a controller that never goes into reset or
+	// never comes out of it used to hold up the boot for ever.
+	if !devcore.spin_until(controller_in_reset, voidptr(c.regs), reset_timeout_ns) {
+		print('hda: the controller did not go into reset\n')
+		return -1
 	}
 
 	sys.nsleep(1000 * 200)
@@ -1023,13 +1036,11 @@ pub fn (mut c HDAController) initialise(pci_device &pci.PCIDevice) int {
 	gctl = c.regs.gctl
 	gctl |= gctl_crst
 	c.regs.gctl = gctl
-	for {
-		if c.regs.gctl & gctl_crst != 0 {
-			break
-		}
+	if !devcore.spin_until(controller_out_of_reset, voidptr(c.regs), reset_timeout_ns) {
+		print('hda: the controller did not come out of reset\n')
+		return -1
 	}
 
-	gcap := c.regs.gcap
 	if gcap & gcap_ok64 == 0 {
 		print("hda: controller doesn't support 64-bit\n")
 		return -1
@@ -1098,13 +1109,10 @@ pub fn (mut c HDAController) initialise(pci_device &pci.PCIDevice) int {
 	rintcnt |= 0xFF
 	c.regs.rintcnt = rintcnt
 
-	c.in_stream_count = u8((gcap >> gcap_iss_shift) & gcap_iss_mask)
-	c.out_stream_count = u8((gcap >> gcap_oss_shift) & gcap_oss_mask)
-
 	for i := u8(0); i < c.in_stream_count; i++ {
 		c.in_streams[i] = unsafe {
 			HDAStream{
-				regs:       &HDAStreamRegisters(c.pci_bar.base + 0x80 + u64(i) * 0x20 + higher_half)
+				regs:       &HDAStreamRegisters(streams_base + u64(i) * stream_stride)
 				controller: c
 				bdl:        0
 				dma_pos:    0
@@ -1115,8 +1123,7 @@ pub fn (mut c HDAController) initialise(pci_device &pci.PCIDevice) int {
 	for i := u8(0); i < c.out_stream_count; i++ {
 		c.out_streams[i] = unsafe {
 			HDAStream{
-				regs:       &HDAStreamRegisters(c.pci_bar.base + 0x80 + c.in_stream_count * 0x20 +
-					u64(i) * 0x20 + higher_half)
+				regs:       &HDAStreamRegisters(streams_base + u64(c.in_stream_count + i) * stream_stride)
 				controller: c
 				bdl:        0
 				dma_pos:    0
@@ -1173,23 +1180,42 @@ pub fn (mut c HDAController) initialise(pci_device &pci.PCIDevice) int {
 	return 0
 }
 
-pub fn initialize() {
-	for device in scanned_devices {
-		if (device.class == hda_class && device.subclass == hda_subclass)
-			|| (device.vendor_id == tgl_sst_vendor && device.device_id == tgl_sst_device) {
-			mut hda_device := unsafe {
-				&HDAController{
-					regs:    0
-					index:   i32(hda_controller_list.len)
-					corb:    0
-					rirb:    0
-					dma_pos: 0
-				}
-			}
+fn controller_matches(dev &devcore.Device) bool {
+	return dev.bus == .pci && ((dev.class == hda_class && dev.subclass == hda_subclass)
+		|| (dev.vendor == tgl_sst_vendor && dev.device == tgl_sst_device))
+}
 
-			if hda_device.initialise(device) != -1 {
-				hda_controller_list << hda_device
-			}
+fn controller_probe(mut dev devcore.Device) bool {
+	mut hda_device := unsafe {
+		&HDAController{
+			regs:    0
+			index:   i32(hda_controller_list.len)
+			corb:    0
+			rirb:    0
+			dma_pos: 0
 		}
 	}
+	// The controller is told physical addresses of this driver's choosing;
+	// behind an IOMMU it has to be allowed all of memory to follow them.
+	dma.allow_all(mut dev)
+	if hda_device.initialise(dev.pci) == -1 {
+		return false
+	}
+	dev.driver_data = voidptr(hda_device)
+	hda_controller_list << hda_device
+	return true
+}
+
+// Register with the device core, which hands over every HD Audio controller
+// the machine has.
+pub fn initialize() {
+	devcore.register_driver(devcore.Driver{
+		name:     'hda'
+		bus:      .pci
+		matches:  controller_matches
+		probe:    controller_probe
+		suspend:  controller_suspend
+		resume:   controller_resume
+		shutdown: controller_shutdown
+	}) or { return }
 }

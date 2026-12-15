@@ -36,11 +36,41 @@ fn inherited_sched_params(source &proc.Thread) proc.SchedParams {
 	return inherited
 }
 
+fn inherited_nice(source &proc.Thread) int {
+	nice := proc.nice_value(source)
+	return if source.sched.reset_on_fork && nice < 0 { 0 } else { nice }
+}
+
+fn initial_user_nice(process &proc.Process) int {
+	source := proc.current_thread()
+	if source != unsafe { nil } && source.process == process {
+		return inherited_nice(source)
+	}
+	return process.nice
+}
+
 // Publish the identity and first runnable thread together. A signal through
 // the new pidfd may otherwise finish and free t before the creator enqueues it.
 pub fn publish_user_thread(mut process proc.Process, t &proc.Thread) {
 	proc.lock_table()
+	process.constructing = false
+	katomic.store(mut unsafe { &t.not_started }, false)
 	proc.publish_pidfd_identity_locked(mut process)
+	enqueue_thread(t, false)
+	proc.unlock_table()
+}
+
+pub fn publish_cloned_thread(t &proc.Thread) {
+	proc.lock_table()
+	// A creator can be inside clone when another sibling starts exit or exec.
+	// It must finish publication, but can leave through must_exit before libc
+	// links the child into its thread list. Its clear_child_tid then unlocks
+	// that list. Keep the child in kernel unwind too: user code would otherwise
+	// attempt to unlink a TCB that its creator never finished linking.
+	if t.process.exiting || t.process.exec_transition {
+		katomic.store(mut unsafe { &t.must_exit }, true)
+	}
+	katomic.store(mut unsafe { &t.not_started }, false)
 	enqueue_thread(t, false)
 	proc.unlock_table()
 }
@@ -55,6 +85,10 @@ pub fn new_process(old_process &proc.Process, pagemap &memory.Pagemap) ?&proc.Pr
 }
 
 pub fn new_process_in_group(old_process &proc.Process, pagemap &memory.Pagemap, account &proc.CGroupAccount) ?&proc.Process {
+	return new_process_with_vm(old_process, pagemap, account, false)
+}
+
+pub fn new_process_with_vm(old_process &proc.Process, pagemap &memory.Pagemap, account &proc.CGroupAccount, share_vm bool) ?&proc.Process {
 	if unsafe { old_process != nil } && !proc.may_create_process(old_process) {
 		errno.set(errno.eagain)
 		return none
@@ -101,33 +135,30 @@ pub fn new_process_in_group(old_process &proc.Process, pagemap &memory.Pagemap, 
 		new_proc.gid = old_process.gid
 		new_proc.egid = old_process.egid
 		new_proc.sgid = old_process.sgid
+		new_proc.fsuid = old_process.fsuid
+		new_proc.fsgid = old_process.fsgid
 		new_proc.groups = old_process.groups.clone()
 		new_proc.umask = old_process.umask
-		new_proc.nice = old_process.nice
+		new_proc.nice = inherited_nice(proc.current_thread())
 		new_proc.executable_path = old_process.executable_path.clone()
 		new_proc.rlimits = old_process.rlimits
 		proc.set_cpu_limit(mut new_proc, new_proc.rlimits[proc.rlimit_cpu])
 		new_proc.allow_wx = old_process.allow_wx
+		new_proc.layout_fixed = old_process.layout_fixed
 		new_proc.dumpable = proc.dumpability(old_process)
 		new_proc.sigreturn_page = old_process.sigreturn_page
-		// A NUMA memory policy is process state, like nice and the rlimits, so
-		// a fork keeps the placement its parent asked for.
-		new_proc.mempolicy_mode = old_process.mempolicy_mode
-		new_proc.mempolicy_nodemask = old_process.mempolicy_nodemask
-		new_proc.pagemap = mmap.fork_pagemap(old_process.pagemap, owner) or {
-			proc.free_pid(new_proc.pid)
-			return none
+		if share_vm {
+			new_proc.pagemap = mmap.share_pagemap(old_process.pagemap)
+		} else {
+			new_proc.pagemap = mmap.fork_pagemap(old_process.pagemap, owner) or {
+				proc.free_pid(new_proc.pid)
+				return none
+			}
 		}
 		new_proc.thread_stack_top = old_process.thread_stack_top
 		new_proc.stack_end = old_process.stack_end
 		new_proc.saved_auxv = old_process.saved_auxv.clone()
-		// The child has the parent's heap, so it has its break too. Starting
-		// from none, its first brk() tried to reserve the arena the copy of the
-		// address space already held there, failed, and reported a break of 0.
-		new_proc.brk_base = old_process.brk_base
-		new_proc.brk_current = old_process.brk_current
 		new_proc.mmap_anon_non_fixed_base = old_process.mmap_anon_non_fixed_base
-		new_proc.current_directory = proc.current_directory_of(old_process)
   proc.inherit_command_line(mut new_proc, old_process) or {
    proc.lock_table()
    mut doomed := new_proc.pagemap
@@ -153,13 +184,15 @@ pub fn new_process_in_group(old_process &proc.Process, pagemap &memory.Pagemap, 
    }
    new_proc.pagemap.l.release()
   }
-		new_proc.thread_stack_top = elf.initial_stack_top()
-		new_proc.mmap_anon_non_fixed_base = elf.initial_mmap_base()
+		new_proc.thread_stack_top = elf.initial_stack_top(true)
+		new_proc.mmap_anon_non_fixed_base = elf.initial_mmap_base(true)
 		new_proc.current_directory = voidptr(vfs_root)
 		new_proc.rlimits = proc.default_rlimits()
 		proc.inherit_container_state(mut new_proc, unsafe { nil })
 	}
 
 	new_proc.cgroup_account = unsafe { account }
+	// No failing preparation remains. Failed publication uses abandon_new_process.
+	proc.inherit_workload(mut new_proc, old_process)
 	return new_proc
 }

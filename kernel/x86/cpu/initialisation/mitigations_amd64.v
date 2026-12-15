@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 @[has_globals]
 module initialisation
 
@@ -28,7 +29,7 @@ mut:
 __global mitigation_policies &C.vinix_x86_mitigation_policy
 __global mitigation_cpu_count u64
 
-fn C.calloc(count usize, size usize) voidptr
+fn C.calloc(count uint, size uint) voidptr
 fn C.kprintf(fmt charptr, ...voidptr) i32
 
 fn mitigation_capabilities() MitigationCaps {
@@ -116,12 +117,12 @@ fn mitigation_select(caps MitigationCaps) C.vinix_x86_mitigation_policy {
 
 @[export: 'vinix_x86_mitigations_setup']
 fn mitigation_setup(count u64) bool {
-	if count == 0 || count > u64(~usize(0)) / u64(sizeof(C.vinix_x86_mitigation_policy))
-		|| usize(mitigation_policies) != 0 { return false }
+	if count == 0 || count > u64(~uint(0)) / u64(sizeof(C.vinix_x86_mitigation_policy))
+		|| uint(mitigation_policies) != 0 { return false }
 	unsafe {
-		mitigation_policies = &C.vinix_x86_mitigation_policy(C.calloc(usize(count), sizeof(C.vinix_x86_mitigation_policy)))
+		mitigation_policies = &C.vinix_x86_mitigation_policy(C.calloc(uint(count), sizeof(C.vinix_x86_mitigation_policy)))
 	}
-	if usize(mitigation_policies) == 0 { return false }
+	if uint(mitigation_policies) == 0 { return false }
 	mitigation_cpu_count = count
 	return true
 }
@@ -143,5 +144,19 @@ fn mitigation_initialise(number u64) bool {
 	C.kprintf(c'security: x86 mitigation CPU %llu flags=0x%llx control=0x%llx cpuid7=0x%x cpuid7.2=0x%x amd=0x%x arch=0x%llx\n',
 		number, policy.flags & ~u64(C.VINIX_SPEC_PENDING), requested,
 		caps.leaf7_edx, caps.leaf7_2_edx, caps.amd_ebx, caps.arch_caps)
+	return true
+}
+
+// Write this CPU's speculation control register again, from the policy it
+// was given at boot: a CPU that was powered down in a sleep comes back with
+// the register cleared, and the policy -- which the entry and return paths
+// go on reading -- says it is set. False if the register will not take it.
+fn mitigation_restore(number u64) bool {
+	if number >= mitigation_cpu_count { return false }
+	control := unsafe { mitigation_policies[number].kernel_control }
+	if control != 0 {
+		mitigation_wrmsr(0x48, control)
+		if mitigation_rdmsr(0x48) & control != control { return false }
+	}
 	return true
 }

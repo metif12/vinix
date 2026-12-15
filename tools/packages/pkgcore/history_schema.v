@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+module pkgcore
+
+fn history_floor_field(key string) bool {
+	return key in ['id', 'public_key', 'sequence', 'index_sha256']!
+}
+
+fn trust_history_field(parent string, key string) bool {
+	return if parent == '' { key in ['format', 'repositories']! }
+		else { parent == 'repositories' && history_floor_field(key) }
+}
+
+fn release_history_field(parent string, key string) bool {
+	return if parent == '' { key in ['format', 'indexes']! }
+		else { parent == 'indexes' && history_floor_field(key) }
+}
+
+fn history_floor_required(keys []string) ! {
+	for key in ['id', 'public_key', 'sequence', 'index_sha256']! {
+		if key !in keys { return error('missing required history floor field: ' + key) }
+	}
+}
+
+fn trust_history_required(parent string, keys []string) ! {
+	if parent == '' {
+		for key in ['format', 'repositories']! {
+			if key !in keys { return error('missing required trust history field: ' + key) }
+		}
+	} else { history_floor_required(keys)! }
+}
+
+fn release_history_required(parent string, keys []string) ! {
+	if parent == '' {
+		for key in ['format', 'indexes']! {
+			if key !in keys { return error('missing required publisher history field: ' + key) }
+		}
+	} else { history_floor_required(keys)! }
+}
+
+fn history_value_type(parent string, key string, token u8) bool {
+	if parent == '' && key in ['repositories', 'indexes']! { return token == `[` }
+	if key in ['format', 'sequence']! { return token >= `0` && token <= `9` }
+	return token == `"`
+}
+
+// A present history file is a complete durable record, never a template.
+// Missing/null collections must not reset consumer or publisher sequence floors.
+fn decode_history(text string, publisher bool) !TrustHistory {
+	return read_stored_history(text, publisher)
+}
+
+// Decoded histories and remember_index/history_with_snapshots results own their
+// fields. Synthetic histories can borrow fields and must not use this cleanup.
+fn close_decoded_history(history TrustHistory) {
+	unsafe {
+		for floor in history.repositories { close_decoded_floor(floor) }
+		(&array(&history.repositories)).free()
+	}
+}
+
+fn close_decoded_floor(floor RepositoryFloor) {
+	unsafe { floor.id.free(); floor.public_key.free(); floor.index_sha256.free() }
+}

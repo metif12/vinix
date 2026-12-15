@@ -26,7 +26,8 @@ import apple.spi_keyboard
 // `buttons` is the level: bit 0 left, bit 1 right, bit 2 middle. `pressed` and
 // `released` are the edges seen since the previous read, so a click that both
 // starts and ends between two reads is still reported. `scroll` is the wheel
-// delta accumulated over the same interval.
+// delta accumulated over the same interval. The optional trailing `scroll_x`
+// reports horizontal wheel motion (positive to the right).
 pub struct PointerPacket {
 pub mut:
 	// /dev/pointer is a userspace ABI. Fixed-width fields keep it stable across
@@ -39,6 +40,7 @@ pub mut:
 	pressed  u32
 	released u32
 	scroll   i32
+	scroll_x i32
 }
 
 struct Pointer {
@@ -60,14 +62,15 @@ fn (mut this Pointer) mmap(_handle voidptr, _page u64, _flags int) voidptr {
 }
 
 fn (mut this Pointer) read(_handle voidptr, buf voidptr, _loc u64, count u64) ?i64 {
-	if count < sizeof(PointerPacket) {
+	// Retain the original 32-byte read for existing compositors.
+	if count < 32 {
 		errno.set(errno.einval)
 		return none
 	}
 
 	this.l.acquire()
 
-	mut apple := [8]i32{}
+	mut apple := [9]i32{}
 	mut packet := PointerPacket{}
 	if spi_keyboard.read_pointer(&apple[0]) {
 		packet = PointerPacket{
@@ -79,6 +82,7 @@ fn (mut this Pointer) read(_handle voidptr, buf voidptr, _loc u64, count u64) ?i
 			pressed: u32(apple[5])
 			released: u32(apple[6])
 			scroll: i32(apple[7])
+			scroll_x: i32(apple[8])
 		}
 	} else {
 		// No verified Apple report: preserve the existing QEMU/VirtIO source.
@@ -91,20 +95,23 @@ fn (mut this Pointer) read(_handle voidptr, buf voidptr, _loc u64, count u64) ?i
 			pressed: vi_ptr_pressed
 			released: vi_ptr_released
 			scroll: i32(vi_ptr_scroll)
+			scroll_x: i32(vi_ptr_scroll_x)
 		}
 		vi_ptr_pressed = 0
 		vi_ptr_released = 0
 		vi_ptr_scroll = 0
+		vi_ptr_scroll_x = 0
 	}
 	this.status &= ~file.pollin
 
 	this.l.release()
 
+	length := if count >= sizeof(PointerPacket) { sizeof(PointerPacket) } else { u32(32) }
 	unsafe {
-		C.memcpy(buf, &packet, sizeof(PointerPacket))
+		C.memcpy(buf, &packet, length)
 	}
 
-	return i64(sizeof(PointerPacket))
+	return i64(length)
 }
 
 fn pointer_changed() {
@@ -127,8 +134,41 @@ fn (mut this Pointer) write(_handle voidptr, _buf voidptr, _loc u64, count u64) 
 	return i64(count)
 }
 
+// Pointer speed: how far relative motion (a trackpad, a mouse) moves the
+// position, as a percentage of what the drivers do by default. The argument
+// is the percentage itself, not a pointer to it, as for KDSETMODE. Absolute
+// devices, such as the tablet a virtual machine gives, are not changed: their
+// position is the host's. The speed is the machine's, not the opener's,
+// and outlives the descriptor.
+pub const pointer_set_speed = u64(0x56500001)
+pub const pointer_get_speed = u64(0x56500002)
+pub const pointer_speed_min = 25
+pub const pointer_speed_max = 400
+
+__global pointer_speed = int(0)
+
 fn (mut this Pointer) ioctl(handle voidptr, request u64, argp voidptr) ?int {
-	return resource.default_ioctl(handle, request, argp)
+	match request {
+		pointer_set_speed {
+			percent := u64(argp)
+			if percent < u64(pointer_speed_min) || percent > u64(pointer_speed_max) {
+				errno.set(errno.einval)
+				return none
+			}
+			this.l.acquire()
+			pointer_speed = int(percent)
+			virtio_input.set_relative_speed(pointer_speed)
+			spi_keyboard.set_speed(pointer_speed)
+			this.l.release()
+			return 0
+		}
+		pointer_get_speed {
+			return if pointer_speed == 0 { 100 } else { pointer_speed }
+		}
+		else {
+			return resource.default_ioctl(handle, request, argp)
+		}
+	}
 }
 
 fn (mut this Pointer) unref(_handle voidptr) ? {

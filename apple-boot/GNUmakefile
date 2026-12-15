@@ -3,7 +3,7 @@
 # that can be found in the LICENSE file.
 #
 # Builds the Apple-silicon loader and its host tests. `make` produces
-# build/vinix-apple-loader.bin; ../build-apple-boot.sh appends the kernel,
+# build/vinix-apple-loader.bin; ./build-image appends the kernel,
 # initramfs and command line to it.
 
 LLVM ?= /opt/homebrew/opt/llvm/bin
@@ -27,16 +27,17 @@ V_CFLAGS := -nostdinc -isystem ../kernel/freestnd-c-hdrs -Isrc -DAPPLE_BOOT_FREE
 LDFLAGS := -T apple-boot.ld -pie --no-dynamic-linker -z norelro --pack-dyn-relocs=none \
 	--gc-sections --no-undefined
 
-.PHONY: all test clean
+.PHONY: all fdt test clean
 all: $(BUILD)/vinix-apple-loader.bin
+fdt: $(BUILD)/vinix-fdt-loader.bin $(BUILD)/vinix-fdt-init
 
 $(BUILD)/obj/%.o: src/%.c src/*.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/obj/vcore.c: $(VFILES) compile-v.py
+$(BUILD)/obj/vcore.c: $(VFILES) compile-v compile-v.v hostcompiler/core.v
 	@mkdir -p $(dir $@)
-	python3 compile-v.py $@
+	./compile-v $@
 
 $(BUILD)/obj/vcore.o: $(BUILD)/obj/vcore.c src/v_abi.h
 	$(CC) $(CFLAGS) $(V_CFLAGS) -c $< -o $@
@@ -51,9 +52,30 @@ $(BUILD)/vinix-apple-loader.elf: $(OBJECTS) apple-boot.ld
 $(BUILD)/vinix-apple-loader.bin: $(BUILD)/vinix-apple-loader.elf
 	$(OBJCOPY) -O binary --strip-debug $< $@
 
-$(BUILD)/obj/vcore-host.c: $(VFILES) compile-v.py
+$(BUILD)/obj/start-fdt.o: src/start-fdt.S
 	@mkdir -p $(dir $@)
-	python3 compile-v.py --host $@
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/vinix-fdt-loader.elf: $(BUILD)/obj/start-fdt.o $(BUILD)/obj/vcore.o apple-boot.ld
+	$(LD) $(LDFLAGS) -o $@ $(filter %.o,$^)
+
+$(BUILD)/vinix-fdt-loader.bin: $(BUILD)/vinix-fdt-loader.elf
+	$(OBJCOPY) -O binary --strip-debug $< $@
+
+$(BUILD)/obj/init-entry.o: src/init-fdt.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/obj/init-syscall.o: ../build-support/init-aarch64/syscall_abi.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/vinix-fdt-init: $(BUILD)/obj/init-entry.o $(BUILD)/obj/init-syscall.o $(BUILD)/obj/vcore.o
+	$(LD) --static --gc-sections --strip-all -z max-page-size=0x4000 -o $@ $^
+
+$(BUILD)/obj/vcore-host.c: $(VFILES) compile-v compile-v.v hostcompiler/core.v
+	@mkdir -p $(dir $@)
+	./compile-v --host $@
 
 $(BUILD)/obj/vcore-host.o: $(BUILD)/obj/vcore-host.c src/v_abi.h
 	$(HOSTCC) -std=gnu11 -O2 -g -Wall -Wextra -Werror -Wno-unused-function \
@@ -63,9 +85,9 @@ $(BUILD)/obj/vcore-host.o: $(BUILD)/obj/vcore-host.c src/v_abi.h
 comma := ,
 HOST_GC := $(if $(filter Darwin,$(shell uname -s)),-Wl$(comma)-dead_strip,-Wl$(comma)--gc-sections)
 
-$(BUILD)/obj/converter-fixture.c: tests/convertercore/core.v tests/converter-v-abi.h tests/compile-fixture.py ../build-support/compile-v-module.py
+$(BUILD)/obj/converter-fixture.c: tests/convertercore/core.v tests/converter-v-abi.h tests/compile-fixture tests/compile-fixture.v ../tests/linuxkpi/hosttest/module.v
 	@mkdir -p $(dir $@)
-	python3 tests/compile-fixture.py converter $@
+	tests/compile-fixture converter $@
 
 $(BUILD)/obj/converter-fixture.o: $(BUILD)/obj/converter-fixture.c tests/converter-v-abi.h src/*.h
 	$(HOSTCC) -std=gnu11 -O2 -g -Wall -Wextra -Werror -Wno-unused-function \
@@ -79,9 +101,9 @@ $(BUILD)/adt2fdt: $(BUILD)/obj/converter-fixture.o $(BUILD)/obj/vcore-host.o
 # The converter check reads this Mac's IORegistry; the QEMU test boots
 # $(VINIX_KERNEL_DIR)/bin/vinix (default ../kernel) through a fake iBoot.
 test: $(BUILD)/adt2fdt $(BUILD)/vinix-apple-loader.bin
-	python3 tests/check_converter.py
-	python3 tests/qemu_iboot.py
-	python3 tests/qemu_iboot.py --real-adt
+	tests/check_converter
+	tests/qemu_iboot
+	tests/qemu_iboot --real-adt
 
 clean:
 	rm -rf $(BUILD)

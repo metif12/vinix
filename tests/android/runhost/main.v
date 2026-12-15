@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+
 module runhost
 
 import androidhost as ah
@@ -19,16 +22,6 @@ fn main_policy(mut args map[string]ah.Value) !ah.Value {
 		}
 		if ah.field(args, 'screenshot') !is json2.Null {
 			parser_error('--interactive disables automatic screenshots; capture explicitly through QMP')!
-		}
-	}
-	if !truth(ah.field(args, 'prepare_only')) && !interactive {
-		callback('import', {
-			'name': ah.Value('PIL')
-		}) or {
-			if err is BindingError && text(err.value, 'kind') in ['ImportError', 'ModuleNotFoundError'] {
-				return failure('Python Pillow is required to save the APK screenshot')
-			}
-			return err
 		}
 	}
 	args_set(mut args, 'repo', ah.Value(resolve(text(args, 'repo'))!), 'path')!

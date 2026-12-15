@@ -18,7 +18,7 @@
 // and the bell into this file, so ordinary command-line tools can drive it.
 module main
 
-import ui2
+import ui
 
 const taskbar_status_directory = '/run/vinix-taskbar'
 const taskbar_status_env = 'VINIX_TASKBAR_STATUS'
@@ -292,6 +292,15 @@ fn (mut d Desktop) refresh_window_status(index int) {
 		}
 	}
 	// The compositor records the Capture window's own recording, as it owns
+	if d.windows[index].app_index>=0 && d.windows[index].app_index<d.apps.len {
+		app:=d.apps[d.windows[index].app_index]
+		if app is RemoteApp { for i:=d.hub.notifications.count-1; i>=0; i-- {
+			n:=d.hub.notifications.items[i]; owner:=n.owner.str()
+			if n.dismissed || !owner.starts_with('pid.') || owner['pid.'.len..].int()!=app.pid { continue }
+			if n.progress>=0 { next.progress=n.progress; next.progress_state=if n.progress==100 { TaskProgress.none_ } else { TaskProgress.normal } }
+			break
+		} }
+	}
 	// the video stream rather than the Capture process.
 	if d.windows[index].title == capture_app_title && d.capture.report.phase == .recording {
 		if next.badge.len > 0 {
@@ -365,7 +374,7 @@ fn task_progress_color(state TaskProgress) u32 {
 
 // taskbar_status_elements tints the part of the button that is done, draws a
 // solid bar along its bottom edge and puts the badge in its top-right corner.
-fn (d &Desktop) taskbar_status_elements(mut children []ui2.Element, status TaskStatus, x int, y int,
+fn (d &Desktop) taskbar_status_elements(mut children []ui.Element, status TaskStatus, x int, y int,
 	width int, height int, radius int) {
 	if status.progress_state != .none_ {
 		color := task_progress_color(status.progress_state)
@@ -385,8 +394,8 @@ fn (d &Desktop) taskbar_status_elements(mut children []ui2.Element, status TaskS
 			}
 		}
 		if fill_width > 0 {
-			children << ui2.view(taskbar_progress_overlay_id, ui2.rect(f64(fill_x), f64(y),
-				f64(fill_width), f64(height)), ui2.BoxStyle{
+			children << ui.view(taskbar_progress_overlay_id, ui.rect(f64(fill_x), f64(y),
+				f64(fill_width), f64(height)), ui.BoxStyle{
 				bg:     color
 				radius: radius
 			}, [])
@@ -397,8 +406,8 @@ fn (d &Desktop) taskbar_status_elements(mut children []ui2.Element, status TaskS
 				fill_x + fill_width
 			}
 			if bar_right > bar_left {
-				children << ui2.view('', ui2.rect(f64(bar_left), f64(y + height - 3),
-					f64(bar_right - bar_left), 2), ui2.BoxStyle{
+				children << ui.view('', ui.rect(f64(bar_left), f64(y + height - 3),
+					f64(bar_right - bar_left), 2), ui.BoxStyle{
 					bg:     color
 					radius: 1
 				}, [])
@@ -407,12 +416,12 @@ fn (d &Desktop) taskbar_status_elements(mut children []ui2.Element, status TaskS
 	}
 	if status.badge.len > 0 {
 		badge_width := if status.badge.len == 1 { 15 } else { 9 + 6 * status.badge.len }
-		children << ui2.view('', ui2.rect(f64(x + width - badge_width - 1), f64(y + 1),
-			f64(badge_width), 15), ui2.BoxStyle{
+		children << ui.view('', ui.rect(f64(x + width - badge_width - 1), f64(y + 1),
+			f64(badge_width), 15), ui.BoxStyle{
 			bg:     taskbar_badge_bg
 			radius: 7
-		}, frame_child(ui2.label('', status.badge, ui2.rect(0, 0, f64(badge_width), 15),
-			ui2.TextStyle{
+		}, frame_child(ui.label('', status.badge, ui.rect(0, 0, f64(badge_width), 15),
+			ui.TextStyle{
 			color: 0xffffff
 			size:  9
 			bold:  true

@@ -9,11 +9,16 @@
 // (kept by fs), and the pid namespace remembers its init so that its members
 // can be killed together when that init dies, as Linux does.
 // System V message queues have separate IPC registries; existing semaphores
-// and shared-memory segments still use global registries. Network, cgroup
-// and time namespace identities do not alone separate their subsystems.
+// and shared-memory segments still use global registries. A network
+// namespace other than the initial one has only loopback IP sockets;
+// abstract Unix socket names are also per network namespace.
+// A user namespace gives its creator capabilities that act only on the
+// namespaces it owns (has_namespace_capability). Cgroup and time namespace
+// identities do not alone separate their subsystems.
 @[has_globals]
 module proc
 
+import errno
 import katomic
 import klock
 import lib
@@ -30,6 +35,15 @@ pub const clone_newnet = u64(0x40000000)
 
 pub const clone_namespace_flags = clone_newtime | clone_newns | clone_newcgroup | clone_newuts | clone_newipc | clone_newuser | clone_newpid | clone_newnet
 
+// An identity without isolated state is not a namespace implementation.
+// Refuse these requests before clone/unshare changes any process state.
+pub const unsupported_namespace_flags = clone_newtime
+
+// setns(2) may not join these: entering a user namespace would need the
+// credential rules Linux applies there, which Vinix does not implement, and
+// a network namespace keeps state (IP sockets, abstract names) per process.
+pub const unsupported_setns_flags = unsupported_namespace_flags | clone_newuser | clone_newnet
+
 @[heap]
 pub struct Namespace {
 pub mut:
@@ -39,20 +53,53 @@ pub mut:
 	// Immutable user-namespace identity that governs IPC capabilities. A user
 	// namespace alone must not transfer ownership of an inherited IPC one.
 	ipc_user_ns u64 = 4026531837
+	ipc_fsuid u32
+	ipc_fsgid u32
 	// UTS namespaces.
 	hostname   string
 	domainname string
-	// Mount namespaces carry their mount table, cgroup namespaces the cgroup
-	// that is their root. Both belong to fs.
+	// Mount and cgroup namespaces use fs state here. A noninitial user
+	// namespace points to its enclosing UserNamespace.
 	data voidptr
 	// Pid namespaces: the process that is their init, once there is one.
 	init_pid int
+	// Each PID namespace pins its immutable parent. The live memfd policy
+	// includes every ancestor's local setting.
+	pid_parent &Namespace = unsafe { nil }
+	memfd_noexec u32
+	// Private rtnetlink loopback state. Route sockets serialize writes with lock.
+	net_loopback u32
+	// Bound private UDP sockets and their ephemeral port cursor. The inet
+	// module owns this list and protects it with its transport lock.
+	net_udp_bindings voidptr
+	net_udp_next_port u16
+	// TCP binds have independent port ownership and an ephemeral cursor.
+	net_tcp_bindings voidptr
+	net_tcp_next_port u16
+	// The inet transport owns these intrusive links under net_lock.
+	net_tcp_inventory voidptr
 	// A pid namespace other than the initial one numbers its members itself:
 	// `ids` maps each number it has handed out to the kernel's id for that
-	// process or thread. Changed with pid_lock held.
-	ids     map[int]int
+	// process or thread. Changed with pid_lock held. Made on first use: as a
+	// map value it was allocated, and never freed, for every namespace of
+	// every kind that unshare or clone created.
+	ids     &map[int]int = unsafe { nil }
 	next_id int = 1
 	lock    klock.Lock
+	// The user namespace that owns this one: the creator's, or the user
+	// namespace created in the same clone/unshare call. Capabilities held in
+	// a user namespace act only on the namespaces it owns.
+	owner_user u64 = initial_user_namespace_id
+	// User namespaces keep their parent alive (see fs.release_namespace).
+	// Their embedded UID and GID maps translate IDs at the syscall boundary.
+	parent_user u64
+	parent_ns   voidptr
+	user_depth  int
+	// The parent's quota account and ceiling for charges from this subtree.
+	user_owner_uid       u32
+	user_msgqueue_limit  u64
+	user_creator_setfcap bool
+	setgroups_deny       bool
 	// The nsfs file /proc/<pid>/ns/<kind> leads to. One per namespace, so that
 	// comparing two of them by inode tells whether they are the same one.
 	node voidptr
@@ -82,8 +129,6 @@ pub mut:
 	inheritable u64
 	bounding    u64
 	ambient     u64
-	// SECBIT_KEEP_CAPS, from prctl(PR_SET_KEEPCAPS).
-	keep bool
 }
 
 // CAP_CHECKPOINT_RESTORE is the highest capability Linux 6.x defines.
@@ -99,7 +144,9 @@ pub const cap_kill = 5
 pub const cap_setgid = 6
 pub const cap_setuid = 7
 pub const cap_setpcap = 8
+pub const cap_net_bind_service = 10
 pub const cap_net_admin = 12
+pub const cap_net_raw = 13
 pub const cap_linux_immutable = 9
 pub const cap_ipc_owner = 15
 pub const cap_ipc_lock = 14
@@ -107,6 +154,7 @@ pub const cap_sys_chroot = 18
 pub const cap_sys_ptrace = 19
 pub const cap_sys_admin = 21
 pub const cap_sys_boot = 22
+pub const cap_sys_nice = 23
 pub const cap_sys_resource = 24
 pub const cap_sys_time = 25
 pub const cap_mknod = 27
@@ -117,7 +165,22 @@ __global (
 	namespace_id_counter = u64(4026532000)
 	initial_namespaces   NamespaceSet
 	ipc_namespace_release_hook voidptr
+	user_namespaces_made u64
 )
+
+// User namespaces are never freed (fs.release_namespace drops references
+// only), so this bounds how many any user can make after boot, and the
+// memory they keep. Linux's user.max_user_namespaces bounds live ones.
+pub const max_user_namespaces = u64(256)
+pub const max_user_namespace_depth = 32
+
+pub fn count_user_namespace() {
+	katomic.inc(mut &user_namespaces_made)
+}
+
+pub fn user_namespaces_exhausted() bool {
+	return katomic.load(&user_namespaces_made) >= max_user_namespaces
+}
 
 type IPCNamespaceReleaseHook = fn (u64)
 
@@ -126,6 +189,9 @@ pub fn register_ipc_namespace_release_hook(hook voidptr) {
 }
 
 fn new_namespace(kind u64, id u64) &Namespace {
+	if kind == clone_newuser && id != initial_user_namespace_id {
+		return new_user_namespace(id)
+	}
 	return &Namespace{
 		kind:     kind
 		id:       id
@@ -162,7 +228,39 @@ pub fn copy_namespace(parent &Namespace) &Namespace {
 	mut ns := new_namespace(parent.kind, katomic.inc(mut &namespace_id_counter))
 	ns.hostname = parent.hostname.clone()
 	ns.domainname = parent.domainname.clone()
+	if parent.kind == clone_newpid {
+		mut ancestor := unsafe { parent }
+		ns.pid_parent = if is_initial_namespace(ancestor) { ancestor } else { get_namespace(mut ancestor) }
+		ns.memfd_noexec = memfd_noexec_scope(ancestor)
+	}
 	return ns
+}
+
+pub const memfd_noexec_default = u32(1)
+pub const memfd_noexec_enforced = u32(2)
+
+pub fn memfd_noexec_scope(ns &Namespace) u32 {
+	mut current := ns
+	mut scope := u32(0)
+	for current != unsafe { nil } {
+		local := katomic.load(&current.memfd_noexec)
+		if local > scope {
+			scope = local
+		}
+		current = current.pid_parent
+	}
+	return scope
+}
+
+pub fn pid_namespace_contains(ancestor &Namespace, ns &Namespace) bool {
+	mut current := ns
+	for current != unsafe { nil } {
+		if voidptr(current) == voidptr(ancestor) {
+			return true
+		}
+		current = current.pid_parent
+	}
+	return false
 }
 
 pub fn get_namespace(mut ns Namespace) &Namespace {
@@ -192,6 +290,15 @@ pub fn put_namespace(mut ns Namespace) bool {
 	if last && ns.kind == clone_newipc && ipc_namespace_release_hook != unsafe { nil } {
 		hook := unsafe { IPCNamespaceReleaseHook(ipc_namespace_release_hook) }
 		hook(ns.id)
+	}
+	if last && ns.kind == clone_newpid {
+		mut parent := ns.pid_parent
+		for !is_initial_namespace(parent) {
+			if katomic.dec(mut &parent.refcount) {
+				break
+			}
+			parent = parent.pid_parent
+		}
 	}
 	return last
 }
@@ -237,11 +344,15 @@ pub fn own_thread_fs() &ThreadFS {
 			root_mount: process.root_mount
 			current_mount: process.current_mount
 		}
-		process.fs_lock.release()
 		if process.ns.mnt != unsafe { nil } {
 			own.mnt = get_namespace(mut process.ns.mnt)
 		}
+		// The directory reaper scans ThreadFS under threads_lock. Publish a
+		// complete snapshot with that lock, before the scanner can use it.
+		process.threads_lock.acquire()
 		t.fs = own
+		process.threads_lock.release()
+		process.fs_lock.release()
 	}
 	return t.fs
 }
@@ -302,19 +413,21 @@ pub fn inherit_container_state(mut child Process, parent &Process) {
 		time:             get_namespace(mut parent.ns.time)
 	}
 	child.caps = parent.caps
-	unlock_table()
-	// Snapshot filesystem node and route under their own locks, after the
-	// namespace reference transaction has released the process-table lock.
+	// Keep the table lock throughout the source-to-child handoff. A reused
+	// child PID can precede its parent in the reaper's scan; independent field
+	// locks alone could let that scan miss both sides of a transferred cwd.
+	child.fs_lock.acquire()
 	child.root_directory = snapshot_root_directory(parent, &child.root_mount)
 	child.current_directory = snapshot_current_directory(parent, &child.current_mount)
 	child.exe_node = snapshot_executable(parent, &child.exe_mount)
+	child.fs_lock.release()
+	unlock_table()
 	child.mac_domain = parent.mac_domain
 	child.mac_next_domain = parent.mac_next_domain
-	child.no_new_privs = parent.no_new_privs
+	child.login_uid = parent.login_uid
+	child.login_session = parent.login_session
 	child.stack_policy_mode = katomic.load(&parent.stack_policy_mode)
 	syscall_policy_inherit(mut child, parent)
-	child.seccomp_mode = parent.seccomp_mode
-	child.seccomp = parent.seccomp
 	if !child.constructing {
 		child.cgroup = parent.cgroup
 		child.cgroup_account = parent.cgroup_account
@@ -332,29 +445,82 @@ pub fn full_capabilities() Capabilities {
 	}
 }
 
+// A capability over the whole system. Capabilities a process holds inside a
+// user namespace it created are namespace-local (Linux ns_capable) and never
+// satisfy this: they act only through has_namespace_capability.
 pub fn has_capability(process &Process, cap int) bool {
+	if unsafe { process == nil } {
+		return true
+	}
+	return is_initial_namespace(process.ns.user) && process.caps.effective & (u64(1) << cap) != 0
+}
+
+// A capability over a namespace owned by user namespace `owner`. A process in
+// the initial user namespace holds it over every namespace; one in a child
+// user namespace only over those its own user namespace owns.
+pub fn has_namespace_capability(process &Process, cap int, owner u64) bool {
+	if unsafe { process == nil } {
+		return true
+	}
+	if process.caps.effective & (u64(1) << cap) == 0 {
+		return false
+	}
+	return is_initial_namespace(process.ns.user) || process.ns.user.id == owner
+}
+
+// A capability over the process's own state in its own user namespace:
+// dropping capabilities, installing seccomp filters, creating namespaces
+// that its user namespace will own.
+pub fn has_own_capability(process &Process, cap int) bool {
 	if unsafe { process == nil } {
 		return true
 	}
 	return process.caps.effective & (u64(1) << cap) != 0
 }
 
+pub fn user_namespace_of(process &Process) u64 {
+	if unsafe { process == nil } || process.ns.user == unsafe { nil } {
+		return initial_user_namespace_id
+	}
+	return process.ns.user.id
+}
+
+pub fn owns_child_user_namespace(process &Process, user &Namespace) bool {
+	return !is_initial_namespace(user) && user_namespace_of(process) == user.parent_user
+		&& process.euid == user.user_owner_uid
+}
+
 pub fn current_has_capability(cap int) bool {
 	return has_capability(current_thread().process, cap)
+}
+
+// Read while owning the running task, a lookup lock, or a pinned reference.
+// A constructor can run before a boot CPU has a current task.
+pub fn no_new_privs_state(task &Thread) u32 {
+	if task == unsafe { nil } { return 0 }
+	return katomic.load(&task.no_new_privs)
+}
+
+pub fn set_no_new_privs() {
+	mut task := current_thread()
+	katomic.store(mut &task.no_new_privs, u32(1))
+	if task.tid == task.process.pid {
+		katomic.store(mut &task.process.leader_no_new_privs, u32(1))
+	}
 }
 
 // The capability sets a program starts with after execve(2), for a file that
 // carries no file capabilities: root gets everything its bounding set and
 // inheritable set allow, everybody else keeps only the ambient set.
 pub fn capabilities_after_exec(mut process Process) {
-	katomic.store(mut &process.did_exec, u32(1))
 	dumpability_after_exec(mut process)
 	katomic.store(mut &process.stack_policy_mode, u32(0))
 	katomic.store(mut &process.stack_policy_violations, u64(0))
 	syscall_policy_reset(mut process)
 	mut caps := process.caps
 	old_permitted := caps.permitted
-	if process.euid == 0 || process.uid == 0 {
+	bits := securebits_state(current_thread())
+	if bits & secbit_noroot == 0 && (process.euid == 0 || process.uid == 0) {
 		caps.permitted = (caps.inheritable | caps.bounding) | caps.ambient
 		caps.effective = if process.euid == 0 { caps.permitted } else { caps.ambient }
 	} else {
@@ -363,12 +529,12 @@ pub fn capabilities_after_exec(mut process Process) {
 	}
 	// Even uid 0 must not regain dropped privileges through exec when NNP
 	// is set. The bounding/inheritable sets are not the pre-exec ceiling.
-	if process.no_new_privs {
+	if no_new_privs_state(current_thread()) != 0 {
 		caps.permitted &= old_permitted
 		caps.effective &= caps.permitted
 	}
 	// SECBIT_KEEP_CAPS does not survive exec; no_new_privs does.
-	caps.keep = false
+	securebits_after_exec()
 	process.caps = caps
 }
 
@@ -377,11 +543,15 @@ pub fn capabilities_after_exec(mut process Process) {
 // alone clears only the effective set. Called after every credential change.
 pub fn capabilities_after_setuid(mut process Process, old_ruid u32, old_euid u32, old_suid u32) {
 	if process.euid != old_euid { set_dumpability(mut process, 0) }
+	bits := securebits_state(current_thread())
+	if bits & secbit_no_setuid_fixup != 0 { return }
 	had_root := old_ruid == 0 || old_euid == 0 || old_suid == 0
 	has_root := process.uid == 0 || process.euid == 0 || process.suid == 0
-	if had_root && !has_root && !process.caps.keep {
-		process.caps.permitted = 0
-		process.caps.effective = 0
+	if had_root && !has_root {
+		if bits & secbit_keep_caps == 0 {
+			process.caps.permitted = 0
+			process.caps.effective = 0
+		}
 		process.caps.ambient = 0
 	}
 	if old_euid == 0 && process.euid != 0 {
@@ -417,18 +587,6 @@ pub fn set_process_oom_score_adj(pid int, value int) {
 		clamped = 1000
 	}
 	process.oom_score_adj = clamped
-}
-
-// The identity id map a process starts a user namespace with: everything maps
-// to itself, since Vinix does not renumber ids across a user namespace.
-pub fn id_map_text(pid int, _group bool) string {
-	lock_table()
-	defer { unlock_table() }
-	process := process_at(pid)
-	if process == unsafe { nil } || is_initial_namespace(process.ns.user) {
-		return '         0          0 4294967295\n'
-	}
-	return '         0          0 4294967295\n'
 }
 
 // Every live process whose pid namespace is `ns`, other than its init.

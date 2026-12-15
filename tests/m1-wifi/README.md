@@ -6,11 +6,10 @@ Ethernet/control interface. Actual M1 firmware boot, WPA2 association, and DMA
 operation have not been verified on hardware. The V integration and complete clean debug/production ARM64 kernel builds
 are now verified. Do not replace your only working boot entry.
 
-Vinix's existing socket implementation supports Unix-domain sockets, not an IP
-network stack. Even an authenticated Layer-2 link from this driver does not make
-AF_INET applications, DNS, DHCP, `curl`, or ordinary `ping` work. An IP stack and
-its socket integration are separate unfinished work, not hidden dependencies
-that this patch supplies.
+Vinix now attaches an authenticated Wi-Fi link to its IP stack with DHCP.
+Physical firmware boot and association still require hardware validation.
+The [live-Mac capture and startup findings](../../docs/apple-wifi.md) describe
+the BCM4378 preparation and raw firmware layout fixes from 2026-10-18.
 
 ## Source layout
 
@@ -60,13 +59,13 @@ on the host and cross-built as a static AArch64 binary for the desktop image;
 target userspace execution has not been validated on hardware.
 
 The independent protocol machine and its 98 assertions now live in
-`protocolfixture/` as V. `run-protocol.py` compares all 26 groups and
+`protocolfixture/` as V. `run-protocol` compares all 26 groups and
 100,000 parser mutations against immutable C fixture bytes from
 `09e70d945ca7d63ebc4969213994afab9e7e1dbe` on ARM and x86 hosts. Both
 native model guests require every original group marker. These results
 cover injected firmware/ring behavior; physical Wi-Fi remains unverified.
 The platform fixture and all 29 assertions now live in `platformfixture/`.
-`run-platform.py` compares the eight original simulated MMIO policy groups
+`run-platform` compares the eight original simulated MMIO policy groups
 against the same immutable revision; ARM and x86 native guests exercise every
 group using the unchanged production cores and injected platform hooks.
 
@@ -110,7 +109,7 @@ Build the control utility with the compiler for the target ARM64 **userspace**
 sysroot, not the freestanding kernel compiler:
 
 ```sh
-python3 tools/m1-wifi/compile-v.py /tmp/wifi-ctl.c --arch arm64
+tools/m1-wifi/compile-v /tmp/wifi-ctl.c --arch arm64
 cc -std=gnu11 -O2 -fwrapv -fno-strict-aliasing -Wall -Wextra -Werror \
   -Itools/m1-wifi -iquote kernel/c /tmp/wifi-ctl.c -o wifi-ctl
 ```
@@ -120,25 +119,34 @@ locally selected firmware in a test initramfs. The supplied ELF files are
 kernel-only build artifacts, not an installed boot image or hardware test.
 Keep your existing m1n1/U-Boot/Limine chain and a known-working boot entry.
 
-`python3 tests/m1-wifi/run-ctl.py` runs the maintained V utility against an
+`tests/m1-wifi/run-ctl` runs the maintained V utility against an
 independent native device fixture with ASan/UBSan. The same 11 scenarios run
-in ARM and x86 QEMU using `run-ctl-vm.py --arch aarch64|x86_64
+in ARM and x86 QEMU using `run-ctl-vm --arch aarch64|x86_64
 --kernel-dir <isolated-kernel> --state-dir <new-directory>`. These fixtures
 check control messages, polling, terminal restoration, credential wiping and
 file validation; physical firmware/association remain unverified.
+The profile checks run the utility in separate processes sharing a temporary
+home. They cover authenticated saves from both entry points, rejection of a
+superseded join, the stored WPA2 key and file mode, secured-network matching
+on reconnect, malformed profiles and forgetting the saved connection.
+The AArch64 QEMU run also saves to a disk-backed ext2 home and reboots before
+reconnecting with the saved key. This passed with the kernel based on
+`6045ead78` plus the profile change. Logs and checksums are in
+`~/.local/state/vinix/m1-wifi-profile.A18l9v/`.
+
 The device model and guest controller now live in `ctlfixture/` as V; all
-33 original assertions and 11 scenarios remain. `run-control.py` compares
+33 original assertions and 11 scenarios remain. `run-control` compares
 exit codes, stdout and stderr with the immutable original C fixture on both
 host ABIs, then builds and runs the complete native model guest. The native
 `open`/`ioctl` entry adapter contains only ABI instructions.
 The terminal, errno, byte-wipe and file-stat helpers also live in native V.
-`run-helpers.py` compares their SDK behavior with the frozen header bodies,
+`run-helpers` compares their SDK behavior with the frozen header bodies,
 including full terminal state, output sentinels on failed `fstat` and exact
 volatile byte stores, and can run the same checks in both model guests.
 
 ## Firmware and association
 
-No proprietary firmware is included or downloaded. Firmware, textual board
+No proprietary firmware is included in the repository. Firmware, textual board
 NVRAM, CLM and TXCAP must be extracted locally and explicitly selected for the
 reported chip revision, `apple,shikoku` board, module, vendor, module revision,
 and antenna. The per-device calibration blob comes from the device tree.
@@ -146,7 +154,7 @@ Do not substitute files from a different Mac or bypass power/regulatory limits.
 
 1. Boot the experimental entry and run `wifi-ctl status`. A successful probe is
    `chip detected`, **not** a connected radio. Save `wifi-ctl status-raw status.bin`.
-2. On the build host, run `tools/m1-wifi/package.py --status status.bin
+2. On the build host, run `tools/m1-wifi/package --status status.bin
    --firmware MATCHING.bin --nvram MATCHING.txt --clm MATCHING.clm_blob
    --txcap MATCHING.txcap_blob --output wifi-bundle`. Paths are explicit: the
    script does not guess a firmware filename hierarchy. Its identity manifest
@@ -171,9 +179,9 @@ The receive/transmit ABI is raw Ethernet through `/dev/wlan0`; readers must
 handle EAGAIN and preserve complete frames. It is not a socket/IP interface.
 The fixed-size status, radio, scan and network-list ioctl ABI is documented in
 `kernel/c/brcm_m1.h`; it exposes no kernel pointers or arbitrary register
-access. Device permissions are 0600. Vinix does not yet have a complete
-credential/capability model; the mode is not a substitute for enforcing a
-multi-user security boundary. Use a controlled, single-user bring-up image.
+access. The device belongs to the seat: who is signed in at the machine may open
+it, for status, the radio, scanning and joining. Firmware, raw frames and stop
+need `CAP_NET_ADMIN`.
 
 The desktop's **Settings > Wi-Fi** pane uses the same bounded ABI. It can turn
 the radio on or off, request a scan and list the strongest result for each
@@ -193,10 +201,10 @@ one-way `wifi-ctl stop` command.
 This is not a suspend/resume implementation. Bluetooth shares the physical
 combo-chip reset and may be affected; takeover is refused when it is observed
 bus-mastering. Trackpad/keyboard drivers are unrelated. WPA3, enterprise Wi-Fi,
-AP mode, joining from Settings, roaming, reconnect, powersave, and
-IPv4/IPv6/socket support are not implemented. These limitations are
-substantial: this bundle is a bring-up contribution, not a completed answer to
-making normal networking work.
+AP mode, joining from Settings, roaming, automatic reconnect and powersave are
+not implemented.
+Physical radio operation remains unverified; passing simulated transport tests
+does not establish working networking on the M1.
 
 ## Primary implementation references and licensing
 
@@ -209,3 +217,16 @@ FullMAC firmware download/security behavior also references Linux's
 properties are from Linux `arch/arm64/boot/dts/apple/t8103*.dts*`. These are
 protocol/register references, not evidence that this implementation works on
 real hardware.
+
+## Native command ownership
+
+All Wi-Fi runners, including the control aliases and paired host entry point,
+now invoke V directly. `run-control.v` owns parsing, fresh work, immutable
+oracles, allocator guards, all eleven status/stdout/stderr comparisons, native
+objects and guest supervision. `run-ctl-vm` selects the same controller with
+required architecture/kernel/state arguments and places guest state under
+`STATE/guest`. Host and guest deadlines retain their previous values.
+
+The current protocol/platform fixture compile limitations and qualification
+results are recorded in [runner qualification](../apple-protocols/runners.md).
+Independent fixtures, production modules and assertions are unchanged.

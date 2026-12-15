@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module buildcore
 
 import encoding.hex
@@ -164,6 +165,9 @@ fn equal(left Value, right Value) bool {
 		else { return false }
 	}
 }
+
+// Native adapters share the manifest's numeric and container equality rules.
+pub fn values_equal(left Value, right Value) bool { return equal(left,right) }
 
 fn element_equal(left Value, right Value) bool {
 	// Python container comparison checks identity before scalar equality.

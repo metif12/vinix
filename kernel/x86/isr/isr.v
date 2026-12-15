@@ -7,6 +7,7 @@ import event.eventstruct
 import x86.apic
 import x86.cpu
 import x86.cpu.local as cpulocal
+import x86.msr
 import memory.mmap
 import memory
 import katomic
@@ -75,17 +76,21 @@ fn pf_handler(num u32, mut gpr_state cpulocal.GPRState) {
 		// trap. Unknown direct kernel faults retain the existing fatal path;
 		// Linux exception-table recovery is not supplied by this guard.
 		if memory.fault_resolution_disabled() {
-			exception_handler_at(num, mut gpr_state, fault_addr)
+			exception_handler_at(num, mut gpr_state, fault_addr, .resolved)
 			return
 		}
+	} else if gpr_state.cs & 3 == 3 {
+		proc.account_task_perf_page_fault(fault_addr)
 	}
 	exhausted := memory.exhaustions()
-	mmap.pf_handler(gpr_state) or {
+	fault := mmap.pf_handler(gpr_state) or {
 		if memory.exhaustions() != exhausted && out_of_memory(gpr_state) {
 			return
 		}
-		exception_handler_at(num, mut gpr_state, fault_addr)
+		exception_handler_at(num, mut gpr_state, fault_addr, .resolved)
+		return
 	}
+	if fault != .resolved { exception_handler_at(num, mut gpr_state, fault_addr, fault) }
 }
 
 // The page a fault needed could not be had, for lack of memory rather than of
@@ -153,12 +158,29 @@ fn fix_segment_reload(num u32, mut gpr_state cpulocal.GPRState) bool {
 	return true
 }
 
+// A model-specific register this CPU does not have, read or written through
+// msr.read_safe() or msr.write_safe(): the access is skipped and its caller
+// told so, as Linux's exception table has it for rdmsr_safe(). Only the two
+// instructions those are made of; a #GP anywhere else is still a panic.
+fn fix_msr_access(num u32, mut gpr_state cpulocal.GPRState) bool {
+	if num != 13 {
+		return false
+	}
+	resume := msr.fault_resume(gpr_state.rip)
+	if resume == 0 {
+		return false
+	}
+	gpr_state.rip = resume
+	return true
+}
+
 fn exception_handler(num u32, mut gpr_state cpulocal.GPRState) {
-	exception_handler_at(num, mut gpr_state, if num == 14 { cpu.read_cr2() } else { u64(0) })
+	exception_handler_at(num, mut gpr_state, if num == 14 { cpu.read_cr2() } else { u64(0) },
+		.resolved)
 }
 
 // `cr2` is the faulting address of a page fault, read on entry.
-fn exception_handler_at(num u32, mut gpr_state cpulocal.GPRState, cr2 u64) {
+fn exception_handler_at(num u32, mut gpr_state cpulocal.GPRState, cr2 u64, fault mmap.PageFault) {
 	// Userspace is any code segment of privilege 3: an LDT can give a process
 	// others than the GDT's.
 	if gpr_state.cs & 3 == 3 {
@@ -184,6 +206,7 @@ fn exception_handler_at(num u32, mut gpr_state cpulocal.GPRState, cr2 u64) {
 				lib.kpanic(gpr_state, exception_names[num])
 			}
 		}
+		if fault == .beyond_eof { signal = userland.sigbus }
 
 		// Preserve both pieces of x86 exception state in the existing frame.
 		// Hardware error codes occupy the low bits and the vector the high half;
@@ -195,7 +218,10 @@ fn exception_handler_at(num u32, mut gpr_state cpulocal.GPRState, cr2 u64) {
 			0 { 1 } // FPE_INTDIV
 			1 { 2 } // TRAP_TRACE
 			3 { 1 } // TRAP_BRKPT
-			14 { if gpr_state.err & 1 != 0 { 2 } else { 1 } } // SEGV_ACCERR / SEGV_MAPERR
+			14 {
+				// BUS_ADRERR and SEGV_ACCERR are 2, SEGV_MAPERR is 1.
+				if fault != .resolved || gpr_state.err & 1 != 0 { 2 } else { 1 }
+			}
 			else { 128 } // SI_KERNEL
 		}
 		// A CPU exception arrives with interrupts off, and everything past this
@@ -220,13 +246,16 @@ fn exception_handler_at(num u32, mut gpr_state cpulocal.GPRState, cr2 u64) {
 			sti
 		}
 		userland.sendsig(proc.current_thread(), signal)
-		userland.dispatch_a_signal_info(gpr_state, int(signal), fault_code, fault_addr)
+		userland.dispatch_hardware_fault(gpr_state, int(signal), fault_code, fault_addr)
 		// dispatch_a_signal() switches away when it delivered the exception. A
 		// fault nothing handles -- no handler, or the signal blocked -- cannot
 		// be retried: the process dies of the signal, as on arm64 and Linux.
-		userland.exit_with_fatal_signal(signal)
+		userland.exit_with_hardware_fault(signal, gpr_state, i32(fault_code), fault_addr)
 	} else {
 		if fix_segment_reload(num, mut gpr_state) {
+			return
+		}
+		if fix_msr_access(num, mut gpr_state) {
 			return
 		}
 		lib.kpanic(gpr_state, exception_names[num])

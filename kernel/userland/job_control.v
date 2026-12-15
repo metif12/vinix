@@ -6,17 +6,40 @@ import katomic
 import proc
 import posixtimer
 import sched
+import security
 
 fn may_signal(caller &proc.Process, target &proc.Process, signal int) bool {
+	allowed := may_signal_now(caller, target, signal)
+	// A refused signal to someone else's process is worth a record; asking
+	// whether a process exists (signal 0) is not.
+	if !allowed && signal != 0 {
+		security.event(security.event_signal, true, u64(target.pid), 'kill')
+	}
+	return allowed
+}
+
+fn may_signal_now(caller &proc.Process, target &proc.Process, signal int) bool {
+	// Exit retires namespace references before the zombie loses its PID.
+	// Use its saved identity, as pidfd signals do, and serialize the live
+	// namespace read with exit/unshare so no namespace borrow escapes.
+	proc.lock_table()
+	defer { proc.unlock_table() }
+	return may_signal_locked(caller, target, signal)
+}
+
+fn may_signal_locked(caller &proc.Process, target &proc.Process, signal int) bool {
 	if !proc.mac_peer_allowed(caller, target) { return false }
 	// Capabilities acquired in a user namespace cannot signal its host.
-	same_namespace := voidptr(caller.ns.user) == voidptr(target.ns.user)
+	same_namespace := proc.user_namespace_id(caller) == proc.user_namespace_id(target)
 	if proc.has_capability(caller, proc.cap_kill)
 		&& (same_namespace || proc.is_initial_namespace(caller.ns.user)) {
 		return true
 	}
 	if signal == sigcont && caller.sid == target.sid { return true }
-	return same_namespace && (caller.uid == target.uid || caller.uid == target.suid
+	// Rootless managers in the owning namespace need to inspect and stop
+	// their container processes. Only matching global credentials qualify.
+	return (same_namespace || (!target.exiting && proc.owns_child_user_namespace(caller, target.ns.user)))
+		&& (caller.uid == target.uid || caller.uid == target.suid
 		|| caller.euid == target.uid || caller.euid == target.suid)
 }
 
@@ -144,8 +167,18 @@ pub fn notify_signal_parent(target &proc.Process) {
 
 // Select a pending signal while retaining the generation of a stop signal.
 // SIGKILL wins over a stop request, and neither KILL nor STOP is maskable.
-fn take_pending_signal(mut t proc.Thread) int {
-	if katomic.btr(mut &t.pending_signals, u8(sigkill - 1)) { return sigkill }
+// Claim the next deliverable signal and, under the same signal-information
+// lock, take its information for posixtimer.take_signal_info.
+fn take_pending_signal(mut t proc.Thread) (int, bool) {
+	posixtimer.lock_signal_info()
+	signal, shared := claim_pending_signal(mut t)
+	if signal > 0 { posixtimer.claim_signal_info_locked(mut t, signal, shared) }
+	posixtimer.unlock_signal_info()
+	return signal, shared
+}
+
+fn claim_pending_signal(mut t proc.Thread) (int, bool) {
+	if katomic.btr(mut &t.pending_signals, u8(sigkill - 1)) { return sigkill, false }
 	for i := u8(0); i < 64; i++ {
 		signal := int(i) + 1
 		if signal != sigstop && t.masked_signals & (u64(1) << i) != 0 { continue }
@@ -155,12 +188,14 @@ fn take_pending_signal(mut t proc.Thread) int {
 			present := katomic.btr(mut &t.pending_signals, i)
 			if present { t.job_delivered_stop_generation = t.job_stop_generation }
 			process.job_lock.release()
-			if present { return signal }
+			if present { return signal, false }
 		} else if katomic.btr(mut &t.pending_signals, i) {
-			return signal
+			return signal, false
+		} else if katomic.btr(mut &t.process.shared_pending_signals, i) {
+			return signal, true
 		}
 	}
-	return -1
+	return -1, false
 }
 
 fn request_group_stop(mut t proc.Thread, signal int) {
@@ -221,7 +256,7 @@ fn job_boundary() {
 	mut process := t.process
 	if process == unsafe { nil } { return }
 	for owes_job_stop(t) && !katomic.load(&t.must_exit)
-		&& katomic.load(&t.pending_signals) & (u64(1) << (sigkill - 1)) == 0 {
+		&& proc.pending_signals(t) & (u64(1) << (sigkill - 1)) == 0 {
 		process.threads_lock.acquire()
 		process.job_lock.acquire()
 		if process.job_stop_signal != 0 { t.job_parked_generation = process.job_generation }
@@ -298,7 +333,7 @@ fn publish_child_change(child &proc.Process, stop_or_continue bool) {
 // must leave the wait restartable after CONT rather than expose a false EINTR.
 fn job_wake_restarts_syscall(t &proc.Thread) bool {
 	if owes_job_stop(t) { return true }
-	pending := katomic.load(&t.pending_signals)
+	pending := proc.pending_signals(t)
 	if pending & (u64(1) << (sigstop - 1)) != 0 { return true }
 	for signal in [sigtstp, sigttin, sigttou]! {
 		bit := u64(1) << (signal - 1)

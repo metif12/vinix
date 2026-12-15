@@ -1,7 +1,8 @@
 module ext2
 
 #flag -Dvinix_stack_alloc=__builtin_alloca
-fn C.vinix_stack_alloc(bytes u64) voidptr
+// size_t, as __builtin_alloca has it: V emits a prototype for this name.
+fn C.vinix_stack_alloc(bytes uint) voidptr
 
 const ext2_feature_ro_compat_large_file = u32(2)
 struct EXT2Superblock { mut: version_maj u32 = 1 non_supported_features u32 }
@@ -22,6 +23,7 @@ mut:
 	block_size u64
 	superblock &EXT2Superblock = &EXT2Superblock{}
 	cache TestCache
+	journal voidptr
 	backing_device voidptr
 	disk []u8
 	allocated [256]bool
@@ -49,6 +51,7 @@ fn fixture(block_size u64) &EXT2Filesystem {
 	fs.backing_device = fs
 	return fs
 }
+fn (mut fs EXT2Filesystem) checkpoint_cleanup(mut _inode EXT2Inode) ? {}
 fn (mut fs EXT2Filesystem) allocate_block() ?u32 {
 	fs.allocations++
 	if fs.allocations == fs.alloc_fail_at { return none }

@@ -21,6 +21,16 @@ Set `VINIX_QEMU_CORE_NO_BUILD=1` to reuse `kernel/bin/vinix`, or
 `VINIX_QEMU_TIMEOUT` to change the default 300-second deadline. The boot and
 EXT2 images are isolated in temporary directories and removed after the run.
 
+`run.sh` invokes the native V `run-vm` controller. Its direct ARM options are
+`--init`, `--initramfs`, `--state-dir` and `--timeout`; `--root` can select the
+repository supplying `scripts/run-aarch64.sh`. For amd64 use `--arch amd64`,
+`--iso`, `--qemu`, `--firmware` and `--cpus`. The Python frontend and child
+launch bridge are retired. Five saved allocation-campaign runners also have
+native `run-vm` entry points, retaining each captured CPU model. Existing saved
+logs and historical provenance records are unchanged; recover their original
+Python bytes from the Git source pinned in `native-vm-translation.json`.
+See [native VM controller qualification](native-vm-tools.md).
+
 The same test runs on amd64 against the kernel `scripts/build-amd64.sh` built, in a
 throwaway ISO booted once under TCG with four CPUs. amd64 has no persistent
 volume here, so the second, persistence-checking boot is skipped. It adds
@@ -48,14 +58,14 @@ materialize it only outside the checkout. Run the host sanitizer comparisons
 with the actual host architecture, or `--arch amd64` on a Mac with Rosetta:
 
 ```sh
-python3 tests/qemu-core/test-signalfixture.py /tmp/qemu-signal --arch arm64
-python3 tests/qemu-core/test-touchfixture.py /tmp/qemu-touch --arch arm64
-python3 tests/qemu-core/test-restartfixture.py /tmp/qemu-restart --arch arm64
-python3 tests/qemu-core/test-nanosleepfixture.py /tmp/qemu-nanosleep --arch arm64
-python3 tests/qemu-core/test-blockedfixture.py /tmp/qemu-blocked --arch arm64
-python3 tests/qemu-core/test-pollfixture.py /tmp/qemu-poll --arch arm64
-python3 tests/qemu-core/test-epollfixture.py /tmp/qemu-epoll --arch arm64
-python3 tests/qemu-core/test-intfixture.py /tmp/qemu-int --arch arm64
+tests/qemu-core/test-signalfixture /tmp/qemu-signal --arch arm64
+tests/qemu-core/test-touchfixture /tmp/qemu-touch --arch arm64
+tests/qemu-core/test-restartfixture /tmp/qemu-restart --arch arm64
+tests/qemu-core/test-nanosleepfixture /tmp/qemu-nanosleep --arch arm64
+tests/qemu-core/test-blockedfixture /tmp/qemu-blocked --arch arm64
+tests/qemu-core/test-pollfixture /tmp/qemu-poll --arch arm64
+tests/qemu-core/test-epollfixture /tmp/qemu-epoll --arch arm64
+tests/qemu-core/test-intfixture /tmp/qemu-int --arch arm64
 ```
 
 The host touch comparison uses real mappings, forks, pipes, protection and
@@ -69,9 +79,9 @@ amd64` to compile its paired original/V guest. Set `VINIX_AARCH64_SYSROOT` and
 compiler. For example, after building the native signal comparison:
 
 ```sh
-python3 tests/qemu-core/test-signalfixture.py /tmp/qemu-signal-native \
+tests/qemu-core/test-signalfixture /tmp/qemu-signal-native \
   --native-build --arch arm64
-python3 tests/kernel-gaps/run.py --arch aarch64 \
+tests/kernel-gaps/run-native --arch aarch64 \
   --prebuilt-init /tmp/qemu-signal-native/signal-init \
   --kernel-dir /path/to/kernel --state-dir /tmp/qemu-signal-vm \
   --expect 'QEMU CORE SIGNAL DIFFERENTIAL PASS: 6 native signal/fork cases' \
@@ -103,8 +113,13 @@ These bounded comparisons supplement the full feature and persistence runner.
 
 The build controllers run in `fixturehost` V code: input staging, immutable
 oracle checks, source ranges, compiler flags, allocator guards and receipts all
-use the native implementation. The existing Python entry points retain their
-argparse interfaces and narrow import, subprocess and exception bindings.
+use the native implementation. The eight comparison commands and fixture
+generator invoke V directly through `fixturecli`, retaining the original CLI
+modes and architecture defaults. Their Python entry points are retired.
+`compile-basefixture`, `test-basefixture` and `test-futexfixture` also invoke V
+directly. Their generator, host comparison and paired futex guest build preserve
+the pending fixture policies; the shared Python import bridge is retired.
+The base receipt identifies the native host through `uname -srm`.
 The independent `test.c`, fixture assertions and guest deadlines are unchanged.
 Controller qualification compares generated sources, headers, objects and
 logs against frozen Python controls on ARM64 and x86-64, and links both SDK
@@ -121,6 +136,17 @@ the corresponding bodies remain in `test.c`. These scopes receive **zero
 completed migration credit** until their native comparisons and normal-runner
 integration are complete. Original checks, workloads and deadlines remain
 unchanged. Their oracle is the same immutable `bbf1e243` source described above.
+
+The comparison tools are maintained native commands even while these fixture
+bodies await integration. Use `tests/qemu-core/test-basefixture /tmp/base-check`
+for the base/memory host comparison, or
+`tests/qemu-core/test-futexfixture /tmp/futex-check --arch=arm64` for futex.
+The latter retains `--prepare-only`, `--guest` and `--native-build` modes.
+`tests/qemu-core/compile-basefixture /tmp/base-sources --module-only --arch=amd64`
+generates only the V module/header; omitting `--module-only` additionally recovers
+the pinned C oracle, original declarations and full comparison source.
+Recovered originals remain outside the checkout. `VINIX_QEMU_BASE_GENERATOR`
+may select a prebuilt native generator for qualification.
 
 The base/memory scope covers 270 original lines and preserves all 76 `CHECK`
 expressions and logical lines. Its current inputs match the cached ARM host

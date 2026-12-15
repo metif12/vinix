@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Build and boot Vinix into its desktop, in QEMU. One command for the GUI.
 #
 # Usage: ./scripts/run-desktop-aarch64.sh [options]
@@ -82,14 +82,14 @@ while [ "$#" -gt 0 ]; do
         gpuvm|--virgl) VIRGL_DESKTOP=1; PASSTHROUGH+=(--virgl) ;;
         --venus) VIRGL_DESKTOP=1; PASSTHROUGH+=(--venus) ;;
         --ephemeral)  EPHEMERAL_DESKTOP=1; PASSTHROUGH+=("$arg") ;;
-        --v=*)        VINIX_V_COMPILER="${arg#*=}" ;;
+        --v=*)        export VINIX_V_COMPILER="${arg#*=}" ;;
         --v)
             shift
             if [ "$#" -eq 0 ]; then
                 echo "ERROR: --v requires a compiler executable or checkout path" >&2
                 exit 1
             fi
-            VINIX_V_COMPILER="$1"
+            export VINIX_V_COMPILER="$1"
             ;;
         --help|-h)    awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
         *)            PASSTHROUGH+=("$arg") ;;
@@ -131,7 +131,7 @@ if [ "$DISK_ROOT_DESKTOP" -eq 1 ] && [ "$PERSIST_DESKTOP" -eq 0 ]; then
     exit 1
 fi
 
-python3 "$SCRIPT_DIR/tools/prune-build-artifacts.py" --root "$SCRIPT_DIR" --automatic
+"$SCRIPT_DIR/tools/prune-build-artifacts" --root "$SCRIPT_DIR" --automatic
 
 # Keep the chosen compiler in the environment so scripts/build-desktop-aarch64.sh
 # resolves the same compiler after this runner invokes it.
@@ -190,7 +190,7 @@ desktop_image_id() {
 }
 
 desktop_build_key() {
-    python3 "$SCRIPT_DIR/build-support/desktop-build-key.py" \
+    "$SCRIPT_DIR/build-support/desktop-build-key" \
         --root "$SCRIPT_DIR" --v "$V"
 }
 
@@ -215,7 +215,7 @@ prepare_qemu_initramfs_parts() {
     local output part
     local -a parts=()
 
-    output="$(python3 "$SCRIPT_DIR/tools/split-qemu-initramfs.py" "$source" "$directory")"
+    output="$("$SCRIPT_DIR/tools/split-qemu-initramfs" "$source" "$directory")"
     while IFS= read -r part; do
         [ -z "$part" ] || parts+=("$part")
     done <<< "$output"
@@ -240,7 +240,7 @@ prepare_qemu_initramfs() {
     local parts="$3"
 
     if command -v xorriso >/dev/null 2>&1; then
-        python3 "$SCRIPT_DIR/tools/build-qemu-module-iso.py" "$source" "$iso"
+        "$SCRIPT_DIR/tools/build-qemu-module-iso" "$source" "$iso"
         export VINIX_INITRAMFS="$source"
         export VINIX_INITRAMFS_COMPRESSED=0
         export VINIX_QEMU_MODULE_ISO="$iso"
@@ -257,7 +257,7 @@ if [ "$BUILD_DESKTOP" -eq 1 ]; then
     "$SCRIPT_DIR/build-support/prepare-desktop-aarch64.sh"
     DESKTOP_INPUT_KEY=""
     if [ "${VINIX_REFRESH_DESKTOP_STAGING:-0}" != 1 ] &&
-       [ -f "$SCRIPT_DIR/build-support/desktop-build-key.py" ]; then
+       [ -f "$SCRIPT_DIR/build-support/desktop-build-key" ]; then
         DESKTOP_INPUT_KEY="$(desktop_build_key 2>/dev/null || true)"
     fi
 
@@ -282,7 +282,7 @@ if [ "$BUILD_DESKTOP" -eq 1 ]; then
         "$SCRIPT_DIR/scripts/build-desktop-aarch64.sh"
         # Recompute after a successful build because the builder may refresh an
         # old base userland as part of satisfying its prerequisites.
-        if [ -f "$SCRIPT_DIR/build-support/desktop-build-key.py" ]; then
+        if [ -f "$SCRIPT_DIR/build-support/desktop-build-key" ]; then
             DESKTOP_INPUT_KEY="$(desktop_build_key 2>/dev/null || true)"
             write_desktop_build_key "$DESKTOP_INPUT_KEY"
         fi
@@ -327,7 +327,7 @@ if [ "$DISK_ROOT_DESKTOP" -eq 1 ]; then
     export VINIX_BOOT_DISK_SIZE_MB="${VINIX_BOOT_DISK_SIZE_MB:-512}"
 elif [ "$PERSIST_DESKTOP" -eq 1 ]; then
     export VINIX_QEMU_ROOT_DISK=0
-    python3 "$SCRIPT_DIR/tools/split-desktop-initramfs.py" \
+    "$SCRIPT_DIR/tools/split-desktop-initramfs" \
         "$DESKTOP_INITRAMFS" "$QEMU_DESKTOP_INITRAMFS" \
         "$DESKTOP_ROOT_SEED" "$DESKTOP_STORAGE_MANIFEST"
     prepare_qemu_initramfs "$QEMU_DESKTOP_INITRAMFS" "$QEMU_DESKTOP_ISO" "$QEMU_DESKTOP_PARTS"
@@ -381,7 +381,7 @@ if [ "$WITH_MONITOR" -eq 1 ]; then
     rm -f "$MONITOR_SOCKET" "$QMP_SOCKET"
     export VINIX_QEMU_EXTRA="${VINIX_QEMU_EXTRA} -monitor unix:${MONITOR_SOCKET},server,nowait -qmp unix:${QMP_SOCKET},server,nowait"
     echo "==> Monitor: ${MONITOR_SOCKET}   QMP: ${QMP_SOCKET}"
-    echo "    python3 desktop/tools/input.py click X Y"
+    echo "    desktop/tools/input click X Y"
     echo "    ./desktop/tools/screenshot.sh /tmp/shot.png"
 fi
 

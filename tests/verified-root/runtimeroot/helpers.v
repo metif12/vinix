@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module runtimeroot
 
 import androidhost as ah
@@ -163,7 +164,11 @@ fn enroll(bundle string, contents string, args string, work string) ! {
 
 fn tamper(image string, offset string) ! {
 	manager := method(image, 'open', [v(ah.Value('r+b'))], {})!
-	stream := enter(manager)!
+	stream := enter_temporary(manager) or {
+		$if cpython_host ? { release(manager)! }
+		return err
+	}
+	$if cpython_host ? { release(manager)! }
 	tamper_body(stream, offset) or {
 		if !retire(manager, err)! { return err }
 		return

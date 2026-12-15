@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // A bounded personal Trash. Rows own their strings; frame labels borrow them.
 module main
 
@@ -25,6 +26,7 @@ mut:
 	home_alias   string
 	home_fd      int = -1
 	store_fd     int = -1
+	store_name   string = files_trash_store
 	entries      []FilesTrashEntry
 	selected     int = -1
 	page         int
@@ -33,6 +35,7 @@ mut:
 	damaged      bool
 	confirming   bool
 	status       string = 'files.trash.ready' // borrowed translation key
+	progress     FilesTrashProgress
 }
 
 fn files_trash_new(home string) FilesTrash {
@@ -65,6 +68,10 @@ fn files_trash_relative_valid(path string) bool {
 
 fn (trash &FilesTrash) relative(path string) string {
 	for home in [trash.home, trash.home_alias]! {
+		if home == '/' && path.starts_with('/') {
+			candidate := unsafe { tos(path.str + 1, path.len - 1) }
+			if files_trash_relative_valid(candidate) { return candidate.clone() }
+		}
 		if home.len > 0 && path.len > home.len + 1 && path.starts_with(home) && path[home.len] == `/` {
 			candidate := unsafe { tos(path.str + home.len + 1, path.len - home.len - 1) }
 			if files_trash_relative_valid(candidate) { return candidate.clone() }
@@ -98,10 +105,12 @@ fn (mut trash FilesTrash) close() {
 		trash.entries.free()
 		trash.home.free()
 		trash.home_alias.free()
+		if trash.store_name != files_trash_store { trash.store_name.free() }
 	}
 	trash.entries = []FilesTrashEntry{}
 	trash.home = ''
 	trash.home_alias = ''
+	trash.store_name = files_trash_store
 	if trash.store_fd >= 0 { desktop_close(trash.store_fd) }
 	if trash.home_fd >= 0 { desktop_close(trash.home_fd) }
 	trash.store_fd = -1
@@ -195,7 +204,7 @@ fn (mut trash FilesTrash) move(path string) bool {
 		return false
 	}
 	mut info := C.stat{}
-	if unsafe { C.fstatat(parent, &char(leaf.str), &info, C.AT_SYMLINK_NOFOLLOW) } != 0
+	if C.fstatat(parent, &char(leaf.str), unsafe { &info }, C.AT_SYMLINK_NOFOLLOW) != 0
 		|| !files_trash_kind_allowed(u32(info.st_mode)) {
 		trash.status = 'files.trash.unsafe'
 		return false
@@ -257,12 +266,14 @@ fn (mut trash FilesTrash) empty_confirmed() {
 		}
 	}
 	for index in 0 .. trash.entries.len {
-		if !files_trash_empty_one(trash.store_fd, &trash.entries[index]) {
+		trash.progress.index = index
+		if trash.progress.stop_requested() || !files_trash_empty_one_progress(trash.store_fd, &trash.entries[index], mut trash.progress) {
 			trash.scan_locked()
 			trash.status = 'files.trash.partial'
 			return
 		}
 	}
+	trash.progress.index = trash.entries.len
 	trash.scan_locked()
 	trash.status = if trash.damaged || trash.entries.len > 0 {
 		'files.trash.partial'

@@ -203,7 +203,7 @@ fn await_internal(mut events []&eventstruct.Event, block bool, watch_generation 
 	// checked after dequeue. Clearing it later would lose that second wake.
 	katomic.store(mut &t.enqueued_by_signal, false)
 	mask := if explicit_mask { interrupt_mask } else { ~t.masked_signals }
-	if katomic.load(&t.pending_signals) & mask != 0 {
+	if proc.pending_signals(t) & mask != 0 {
 		unlock_events(mut events)
 		return none
 	}
@@ -236,6 +236,9 @@ fn await_internal(mut events []&eventstruct.Event, block bool, watch_generation 
 
 	if !interrupted_before_yield {
 		sched.yield(true)
+		// Count the completion of an event wait once, regardless of which
+		// listener, timer or signal made the thread runnable again.
+		proc.account_event_wakeup(t.process)
 	}
 
 	katomic.dec(mut &waiting_event_count)
@@ -247,7 +250,7 @@ fn await_internal(mut events []&eventstruct.Event, block bool, watch_generation 
 	// Child exit raises an event and SIGCHLD together. If both wake this wait,
 	// retain the consumed event; otherwise waitpid loses the zombie forever.
 	if (interrupted_by_signal || katomic.load(&t.must_exit)) && t.which_event == u64(-1) {
-		if katomic.load(&t.must_exit) || katomic.load(&t.pending_signals) & mask != 0 {
+		if katomic.load(&t.must_exit) || proc.pending_signals(t) & mask != 0 {
 			return none
 		}
 		// A sender can publish its wake after the target already consumed the
@@ -314,15 +317,27 @@ pub fn await_one_masked(mut e eventstruct.Event, interrupt_mask u64) ?u64 {
 // signals must not turn a valid user mapping into a failed fault. Generation
 // checking still prevents a lost completion; must_exit remains interruptible.
 pub fn await_one_from_generation_masked(mut e eventstruct.Event, generation u64) ?u64 {
+	return await_one_generation_with_signals(mut e, generation, 0)
+}
+
+pub fn await_one_from_generation_killable(mut e eventstruct.Event, generation u64) ?u64 {
+	return await_one_generation_with_signals(mut e, generation, u64(1) << proc.pending_bit(9))
+}
+
+fn await_one_generation_with_signals(mut e eventstruct.Event, generation u64, interrupt_mask u64) ?u64 {
 	mut storage := [unsafe { &e }]!
 	mut events := unsafe { stack_list(&storage[0], 1) }
+	t := proc.current_thread()
 	for {
-		return await_valid(mut events, true, true, 0, generation, []u64{}, true, 0) or {
-			if katomic.load(&proc.current_thread().must_exit) { return none }
+		if which := await_valid(mut events, true, true, 0, generation, []u64{}, true, interrupt_mask) {
+			if interrupt_mask != 0 && proc.pending_signals(t) & interrupt_mask != 0 { return none }
+			return which
+		} else {
+			if katomic.load(&t.must_exit)
+				|| (interrupt_mask != 0 && proc.pending_signals(t) & interrupt_mask != 0) { return none }
 			// The bounded listener array may be full. Yield and retry with
-			// the same generation instead of reporting a bad user mapping.
+			// the same generation.
 			sched.yield(true)
-			continue
 		}
 	}
 	return none
@@ -390,6 +405,45 @@ pub fn trigger(mut e eventstruct.Event, drop bool) u64 {
 	e.shrink()
 
 	return ret
+}
+
+// Futex wake selects a bounded number of blocked threads. Keep unselected
+// listeners attached, including timed waits that also listen to their timer.
+// The generic broadcast trigger above retains its existing behavior.
+pub fn trigger_n(mut e eventstruct.Event, maximum u64) u64 {
+	return trigger_limit(mut e, maximum, false, 0)
+}
+
+// A thread can block in one futex wait, optionally with a timer listener.
+// Its mask lives until that wait detaches both listeners. Generic events do
+// not inspect the mask and retain their ordinary wake behavior.
+pub fn trigger_n_bitset(mut e eventstruct.Event, maximum u64, bitset u32) u64 {
+	return trigger_limit(mut e, maximum, true, bitset)
+}
+
+fn trigger_limit(mut e eventstruct.Event, maximum u64, masked bool, bitset u32) u64 {
+	if maximum == 0 { return 0 }
+	ints := interrupt_state()
+	interrupt_toggle(false)
+	defer { if ints { interrupt_toggle(true) } }
+	e.@lock.acquire()
+	defer { e.@lock.release() }
+	e.generation++
+	mut woken := u64(0)
+	mut i := u64(0)
+	for i < e.listeners_i && woken < maximum {
+		listener := e.slot(i)
+		mut t := unsafe { &proc.Thread(listener.thrd) }
+		if masked && t.futex_bitset & bitset == 0 { i++; continue }
+		if katomic.load(&t.is_in_queue) { i++; continue }
+		t.which_event = listener.which
+		if !sched.enqueue_thread(t, false) { i++; continue }
+		woken++
+		e.listeners_i--
+		unsafe { *listener = *e.slot(e.listeners_i) }
+	}
+	e.shrink()
+	return woken
 }
 
 // Native thread ownership changes require an ordinary task on x86. Check

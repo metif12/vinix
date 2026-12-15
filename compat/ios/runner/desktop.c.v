@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // UIKit views cross the same VAPP v10 boundary as standalone Vinix apps.
 module main
 
@@ -58,6 +59,7 @@ fn encode_view(mut bytes []u8, object u64, root bool, depth int) ! {
 	button := header.target != 0 && header.action != 0
 	mut image := ''
 	$if ios_gles ? { image = gles_image_path(object) }
+	if header.image_view_owned { image = image_view_path(object) }
 	defer { if image.len != 0 { unsafe { image.free() } } }
 	label := if button { obj_header(header.fields[5]) } else { header }
 	text := string_text(label.fields[0])
@@ -74,7 +76,7 @@ fn encode_view(mut bytes []u8, object u64, root bool, depth int) ! {
 		u8(1)
 	}
 	bytes << kind
-	bytes << u8(64 | if button {
+	bytes << u8((if header.image_view_owned { if header.image_view != unsafe { nil } && header.image_view.interaction { 64 } else { 0 } } else if !button || alert_button_enabled(object) { 64 } else { 0 }) | if button {
 		8
 	} else if kind == 2 {
 		1
@@ -260,6 +262,7 @@ fn ui_event_loop(request int, response int) ! {
 			6 {}
 			else { return error('unsupported UIKit desktop command') }
 		}
+		ios_runtime.dirty = ns_notification_queues_drain() || ios_runtime.dirty
 		objc_pool_pop(pool)
 		unsafe { payload.free() }
 		if !ui_reply(response, state, encoded) { break }

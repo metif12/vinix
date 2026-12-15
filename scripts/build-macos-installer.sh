@@ -24,8 +24,8 @@ esac
 
 V=${V:-}
 . "$ROOT/build-support/find-v.sh"
-[ -f "$ROOT/third_party/ui2/v.mod" ] || {
-    echo "ERROR: ui2 not found. Clone https://github.com/vlang/ui2 into third_party/ui2." >&2
+[ -f "$ROOT/third_party/ui/v.mod" ] || {
+    echo "ERROR: ui not found. Clone https://github.com/vlang/ui into third_party/ui." >&2
     exit 1
 }
 
@@ -38,7 +38,7 @@ if [ "$BUNDLE_PAYLOAD" -eq 1 ]; then
     else
         BOOT_EFI="$ROOT/boot-image/limine-bin/BOOTAA64.EFI"
         LIMINE_CONF="$ROOT/build-support/limine.conf"
-        VINIX_KERNEL="$ROOT/kernel/bin/vinix"
+        VINIX_KERNEL="${VINIX_INSTALLER_KERNEL:-$ROOT/kernel/bin/vinix}"
         INITRAMFS="$ROOT/build-support/init-aarch64/initramfs-desktop.tar"
     fi
 
@@ -55,12 +55,15 @@ case "$APP" in "$BUILD_DIR"/*.app) /bin/rm -rf -- "$APP" ;; *) exit 1 ;; esac
 /bin/mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 /bin/cp "$SCRIPT_DIR/Info.plist" "$APP/Contents/Info.plist"
 /bin/cp "$SCRIPT_DIR/install-vinix.sh" "$SCRIPT_DIR/fetch-vinix-payload.sh" \
-    "$SCRIPT_DIR/vinix_auto.py" "$APP/Contents/Resources/"
+    "$APP/Contents/Resources/"
 /bin/chmod 755 "$APP/Contents/Resources/install-vinix.sh" \
     "$APP/Contents/Resources/fetch-vinix-payload.sh"
 
-echo "==> Compiling native ui2 installer"
-"$V" -prod -gc none -path "@vlib|@vmodules|$ROOT/third_party" \
+echo "==> Compiling native ui installer"
+export V_C_ERROR_BUG_REPORT_DISABLED=1 V_MACOS_V3_NO_FALLBACK=1
+"$V" -nocache -cc /usr/bin/clang -prod -gc none \
+    -o "$APP/Contents/Resources/vinix-auto" "$SCRIPT_DIR/native-auto"
+"$V" -nocache -cc /usr/bin/clang -prod -gc none -path "@vlib|@vmodules|$ROOT/third_party" \
     -d "vinix_source_root=$ROOT" \
     -o "$APP/Contents/MacOS/vinix-installer" "$SCRIPT_DIR"
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Preview retains image pixels at their edited resolution. Only the visible
 // viewport becomes a compositor surface, so zooming does not allocate an
 // enlarged copy of the image or render pixels outside the window.
@@ -48,6 +49,7 @@ enum PreviewFocus {
 struct PreviewApp {
 mut:
 	open_path          []u8
+	portal_open bool
 	export_path        []u8
 	loaded_path        string
 	source             []u8
@@ -183,6 +185,7 @@ fn (mut a PreviewApp) release_image() {
 }
 
 fn (mut a PreviewApp) open_image() bool {
+	if a.open_workflow_preview(editor_bytes_text(a.open_path)) { return true }
 	// The editable byte array is lent to UI text, but POSIX paths must have a
 	// terminator. A shorter edit can leave old bytes beyond the array's length.
 	path := editor_bytes_text(a.open_path).clone()
@@ -235,7 +238,8 @@ fn (mut a PreviewApp) open_image() bool {
 	}
 	// Own and release the tiny output buffer explicitly. Native V promotes
 	// both scalar and fixed-array addresses passed to stb without freeing them.
-	mut dimensions := []int{len: 3}
+	// C ints: V ints are wider here, and stb_image writes only 32 bits.
+	mut dimensions := []i32{len: 3}
 	defer { unsafe { dimensions.free() } }
 	if C.stbi_info_from_memory(source.data, source.len, unsafe { &dimensions[0] },
 		unsafe { &dimensions[1] }, unsafe { &dimensions[2] }) == 0 {
@@ -243,12 +247,12 @@ fn (mut a PreviewApp) open_image() bool {
 		a.set_status('preview.status.cannot_decode')
 		return false
 	}
-	if !preview_dimensions_valid(dimensions[0], dimensions[1]) {
+	if !preview_dimensions_valid(int(dimensions[0]), int(dimensions[1])) {
 		unsafe { source.free() }
 		a.set_status('preview.status.pixel_limit')
 		return false
 	}
-	if source[0] == 0x89 && !preview_png_inflate_bounded(source, dimensions[0], dimensions[1]) {
+	if source[0] == 0x89 && !preview_png_inflate_bounded(source, int(dimensions[0]), int(dimensions[1])) {
 		unsafe { source.free() }
 		a.set_status('preview.status.cannot_decode')
 		return false
@@ -264,7 +268,7 @@ fn (mut a PreviewApp) open_image() bool {
 		a.set_status('preview.status.cannot_decode')
 		return false
 	}
-	if !preview_dimensions_valid(dimensions[0], dimensions[1]) {
+	if !preview_dimensions_valid(int(dimensions[0]), int(dimensions[1])) {
 		C.stbi_image_free(pixels)
 		unsafe { source.free() }
 		a.set_status('preview.status.pixel_limit')
@@ -277,8 +281,8 @@ fn (mut a PreviewApp) open_image() bool {
 	a.loaded_path = loaded_path
 	a.source = source
 	a.pixels = pixels
-	a.width = dimensions[0]
-	a.height = dimensions[1]
+	a.width = int(dimensions[0])
+	a.height = int(dimensions[1])
 	a.orientation = preview_jpeg_orientation(source)
 	a.rotation = 0
 	a.fit = true
@@ -479,6 +483,7 @@ fn (mut a PreviewApp) pan(dx int, dy int) {
 }
 
 fn (mut a PreviewApp) close_app() {
+	preview_documents.close()
 	a.release_image()
 	unsafe {
 		a.open_path.free()

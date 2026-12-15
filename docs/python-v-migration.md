@@ -1,31 +1,791 @@
 # Python to V migration
 
-The target is to reduce the committed Python share to **5% or less** by porting
-maintained implementations and their tests to native V. The work is in progress.
-At source `7035c592ec5ae7a1eaddc88a5fedba638918c524`, Linguist 7.27.0 reports
-**Python 5.61%** (503 files, 2,455,843 bytes) and **V 79.69%** (1,894 files,
-34,870,510 bytes). The complete committed-blob inventory and reproduction
+The target is now **0% committed Python**, replacing maintained implementations,
+command entrypoints and tests with native V. The work is in progress; zero has
+not been reached. At source `84b7ae2e012fee408bc409375d81e376f8acf173`,
+Linguist 7.27.0 reports **Python 0.20%** (10 files, 89,440 bytes) and
+**V 84.28%** (4,116 files, 37,349,517 bytes). The complete committed-blob inventory and reproduction
 command are in [linguist-files.md](linguist-files.md).
 
 The starting snapshot, `9a70678887e1188926d6c8eacfc6b8f1432438f6`, counted
 5,206,285 Python bytes in 523 files, or 12.51% of 41,610,938 classified bytes.
-The measured net reduction so far is **2,750,442 Python bytes**. Roughly another
-0.27 MB must move at equal replacement size to reach 5%; replacement sizes and
-the other counted languages determine the actual percentage.
+The measured net reduction so far is **5,116,845 Python bytes**. All remaining
+89,440 classified Python bytes must be addressed to reach zero. Absolute
+bytes and the presence of Python implementations are the completion criteria;
+the relative percentage also changes with other languages. In particular,
+the concurrent font-atlas compression in `9013d012` removed substantial V
+source text, raising Python's share despite a reduction in Python bytes.
 
 No Linguist attributes changed. First-party code and fixtures remain counted;
-V code is not padded to alter the graph. Historical benchmark scripts retain
-their captured bytes and Git provenance. Moving an immutable snapshot to an
-archive would receive zero translation credit.
+V code is not padded to alter the graph. Immutable benchmark captures and
+original script Git provenance are preserved. Historical commands included
+in the table receive functional V replacements. Moving an immutable snapshot
+to an archive would receive zero translation credit.
 
-## Completed stages
+## Native command ports toward zero
+
+The 89 stages below remove **518 Python files / 2,271,424 original bytes** and
+replace their commands and selected tests with V. These are complete command
+ports: their maintained entrypoints compile and invoke V directly. No Python
+import bridge is required by these commands. Caller edits and concurrent source
+changes remain separate from this per-stage scope and the measured graph.
+
+| Stage | Native source | Original Python bytes / lines | Source commit |
+| --- | --- | ---: | --- |
+| N64, PS1, PS2 and iOS framebuffer extraction | `tests/emulator-desktop/framecore`, four `frame.v` entrypoints | 7,639 / 180 | `25b91867` |
+| Deterministic disk-root file generator | `tests/disk-root/make-large-file.v` | 700 / 25 | `0507542f` |
+| ANS, SPI, speaker, Wi-Fi, SMC and ACPI compiler commands | `tests/apple-protocols/fixturecompiler`, six V entrypoints | 7,008 / 162 | `7d4ce889` |
+| Kernel allocation source copier and runner tests | `tests/kernel-allocs/copycore`, `copy_sources.v` | 6,589 / 162 | `2c873e8d` |
+| Kernel link-layout checker | `tests/kernel-link-layout/check.v` | 2,215 / 41 | `44ac7e4b` |
+| Ext2 owner and ELF interpreter mutations | `build-support/imagepatch`, two V entrypoints | 4,711 / 124 | `8943b85b` |
+| Apple boot loader and fixture compiler commands | `apple-boot/hostcompiler`, two V entrypoints | 2,807 / 56 | `7580864c` |
+| ISO screenshot decoder and desktop/change checks | `build-support/screenshotcore`, `check-screenshot.v` | 5,382 / 156 | `1837f95d` |
+| Offline Docker rootfs archive generator | `build-support/dockerimage`, `tarcore`, `make-docker-image.v` | 2,796 / 81 | `ab508446` |
+| Initramfs archive duplicate-file linking | `build-support/tarlink`, `tarstream`, `link-duplicate-files.v` | 4,475 / 127 | `ab00fde3` |
+| Allocation and user-access log symbolizers | `tests/kernel-symbols/symbolcore`, two `sites.v` entrypoints | 5,395 / 147 | `5a189a86` |
+| Standalone Alpine dependency resolver | `build-support/alpinecore`, `alpine-resolve.v` | 1,830 / 63 | `5b750ff8` |
+| Wine binary patch commands | `build-support/x86-translation/winepatch`, five V entrypoints | 17,908 / 508 | `52f93ab8` |
+| Java trust-store host and guest commands | `build-support/javacacerts`, `java-cacerts.v`, `java-cacerts-stage.v` | 2,285 / 70 | `0c7a52b8` |
+| Resource-accounting, pagecache and procfs generated-C guards | `tests/generated-source-guards/guardcore`, three V entrypoints | 6,326 / 139 | `2886191c` |
+| Kernel archiver selection and archive test | `tests/compiler-selection/test-kernel-ar.v`, `archivercheck` | 3,039 / 68 | `fb58af4e` |
+| Procfs, IPv6, socket, POSIX timer and process-churn generated-C guards | `tests/generated-source-guards/guardcore`, five V entrypoints | 10,860 / 220 | `03b19974` |
+| Process-churn report checker and callback bridge | `tests/process-churn/churncheck`, `check-results.v` | 5,355 / 170 | `12d47222` |
+| Native header boundary differential runner | `tests/native-boundaries/boundarycheck`, `run.v` | 4,283 / 81 | `0caa1c87` |
+| VMX checker frontend, ELF reader and subprocess leaf | `tests/hypervisor/vmxcheck`, `check-vmx.v` | 5,665 / 118 | `05d938f0` |
+| Limine compatibility patch test and command fixtures | `tests/limine-aarch64/test-patch.v`, `commandfixture` | 4,292 / 108 | `951bf973` |
+| ANS read-only reference verifier and independent tests | `tools/apple-ans/ansreads`, two V entrypoints | 10,400 / 252 | `a99c83e8` |
+| Complete AGX extraction/recovery command and trace boundaries | `tools/agx-re/recoverycli`, native extraction modules and trace entrypoints | 36,385 / 959 | `3b2c914d` |
+| Eight QEMU syscall comparison commands and fixture generator | `tests/qemu-core/fixturecli`, nine V entrypoints | 22,028 / 593 | `ad94fe98` |
+| Base/memory and futex comparison tools and final fixture import bridge | `tests/qemu-core/fixturehost`, three V entrypoints | 25,447 / 517 | `e89a298a` |
+| QEMU/desktop archive splitting, module ISO construction and independent tests | `tools/archivehost`, three native commands, `tests/archive-tools/archivetest` | 24,812 / 639 | `fd303029` |
+| Build archive pruning and desktop launcher bootstrap tests | `tools/prunehost`, `tests/build-cache/test_prune_build_artifacts.v`, `tests/desktop-bootstrap/test_runner.v` | 19,696 / 446 | `52b0601a` |
+| Desktop image preparation and disk-root recovery suites | `tests/desktop-bootstrap/bootstraptest`, two native tests and `run.sh` | 18,412 / 412 | `1eb8dcc8` |
+| Wi-Fi firmware packaging, C producers and linked-artifact verifier | `tools/m1-wifi/wifihost`, five native commands and `tests/m1-wifi/test-tools.v` | 14,627 / 321 | `d2036214` |
+| QEMU firmware test launcher | `tests/qemu-ovmf/test-patch`, existing `ovmffixture` | 1,565 / 49 | `170f9cf6` |
+| Scheduler, TLB and CPU policy host launchers | `tests/host-policy/policyhost`, four native commands | 4,174 / 93 | `6a533e64` |
+| Generated policy fixtures, CPU assembly and linked ELF checks | `tests/generated-policy-host/policyhost`, four native fixture commands and `tests/cpu-mitigations/linkedcheck` | 9,359 / 258 | `defd59e4` |
+| Production init, tracker, console, fault, CPU and network host commands | `tests/native-policy-tools/nativepolicy`, seven native entrypoints | 21,098 / 378 | `e7e2b615` |
+| Guest controllers, PTY/QMP supervision and independent verdict tests | `tests/native-guest-tools/guesthost`, eight native entrypoints | 20,584 / 434 | `6d2661b6` |
+| Independent tracker, console, diagnostic and random-hook guests, compiler APIs and hypervisor ABI launcher | `tests/native-guest-tools/guesthost/policy.v`, seven native entrypoints | 23,919 / 482 | `543480fb` |
+| Fifteen ABI guest runners, strict marker controller and native ARM ext2/ISO setup | `tests/native-guest-tools/guesthost/abi*.v`, fifteen native fronts | 66,059 / 1,172 | `da792787` |
+| Steam and Office generators and host/guest proofs, randomness and N64 bridge tooling | `build-support/native-compat-tools/compathost`, eight native fronts | 38,461 / 684 | `2fed61f8` |
+| Security/volume staging, volume host/guest and X11/Wine guest tooling | `build-support/native-compat-tools/compathost`, twelve native fronts and V host fixtures | 29,757 / 529 | `76466b67` |
+| Process, scheduler, TLB, memory retention, backlog, procfs and signal-return guest commands | `build-support/native-compat-tools/compathost`, nine native fronts | 31,440 / 542 | `70c0a19c` |
+| CPU/job/SysV regression supervision, retention, stack canaries, ELF host/guest, greetings and uname | `build-support/native-compat-tools/compathost`, eight native fronts and native PTY completion policy | 37,579 / 659 | `59fc4cc3` |
+| Stack guards, CPU mitigation and segments, paired SMT boot policy, isolated-worktree ACPI | `build-support/native-compat-tools/compathost`, four native fronts and physical ARM home setup | 14,815 / 284 | `091cdf32` |
+| Resource-group swap/guest workflow and independent speculation host/guest oracle | `build-support/native-compat-tools/compathost`, two native fronts | 12,528 / 229 | `7b27042a` |
+| Resource accounting, read-ahead and sparse filesystem power cuts | `build-support/native-compat-tools/compathost`, shared native PTY controller and three fronts | 19,639 / 339 | `d22c958f` |
+| Hypervisor ABI, mounted-disk admission, securelevel parser, append dispatch and attribute faults | `build-support/native-compat-tools/compathost`, bounded native subprocess API and five fronts | 13,014 / 304 | `cca2fa35` |
+| Apple ANS, SPI, speaker and Wi-Fi controllers, aliases and provider adapters | `tests/apple-protocols/applehost`, seven native fixture controllers and eleven shell fronts | 25,600 / 573 | `a2fd5c1f` |
+| SMC mailbox and display-hotplug command paths and borrowed-object adapter | `tests/apple_smc/run.v`, `tests/apple_display_hotplug/run.v` and native work/signal owner | 11,669 / 221 | `4a88dcb6` |
+| Standalone init and init-policy, process-churn, memlock and RSP budget commands | `tests/native-guest-tools/guesthost`, scoped native process-group and serial owners | 18,962 / 334 | `63c3fc16` |
+| PS1 core/download and N64/PS2 MIPS homebrew builders | `build-support/native-emulator-tools/emulatorbuild`, four native commands and streaming build log owner | 19,437 / 404 | `e4ad8a3f` |
+| N64 and PS2 core builder commands | `build-support/native-emulator-tools/emulatorbuild`, joined native worker pool and core fronts | 4,990 / 142 | `39bb040f` |
+| N64, PS1 and PS2 guest/desktop controllers | `tests/emulator-desktop/emulatorhost`, six native commands, native QMP and logged child owner | 50,249 / 1,097 | `486ce887` |
+| No-sync, mapped writeback, journal, mounted-disk and reboot controllers | `tests/native-disk-tools/diskhost`, five native commands, journal serializer and PTY owners | 45,864 / 979 | `d1534430` |
+| Disk root/writeback, Docker, security, mount, IPv6, NUMA, paging and securelevel controllers | `tests/native-system-tools/systemhost`, ten native commands and shared PTY session owner | 50,430 / 1,315 | `b17c4f04` |
+| Native block, fsync, read-only storage, export, sound and PCI commands | `tests/native-system-tools/systemhost`, `tools/dota2/ext2host`, eight native fronts and two checkers | 44,662 / 1,043 | `f0ec18fb` |
+| Glibc environment, Lavapipe, WAKE_OP, mapping and Steam guest controllers | `tests/dota2/nativehost`, five native commands and independent host checks | 26,828 / 615 | `eff690f6` |
+| Game capture, screenshot, export diagnostics and Venus QEMU preparation | `tests/dota2/nativehost`, native PTY/NBD/QMP owners, screenshot encoder and QEMU patcher | 40,602 / 1,030 | `7a27a254` |
+| Verified-root and verified-boot builders, pinned loader, host tests and guest controllers | `tools/verified-boot/bundlehost`, `tests/verified-boot/verifiedhost`, eight native commands and sparse-image helper | 55,350 / 1,199 | `dc893c8b` |
+| Minecraft fetching, Microsoft sign-in, LWJGL JAR patching and guest staging | `build-support/minecraft/minecraftnative`, `lwjglpatch`, four native commands and four independent host suites | 29,709 / 824 | `9b5e25ee` |
+| Saved allocation-campaign comparison, recomputation, integrity fixtures and Git evidence recovery | `tests/alloc-bench/comparecore`, `reportcore`, `reportfixture`, `evidencearchive`, ten native commands and two host suites | 149,927 / 2,760 | `b1f701ca` |
+| GL source generation, guest staging, sanitizer and Mesa guest runners | `gl-triangle/glhost`, `tests/gl-triangle/glvm`, four native fronts and the native AGX PTY owner | 11,449 / 143 | `6012b9d3` |
+| Desktop source/presenter staging, loopback package service and clipboard host/VM tooling | `stagehost`, `gpustage`, `packageserver`, `hostclipboard`, `clipboardvm`, native command owners and independent fixtures | 32,617 / 783 | `5b9e309d` |
+| Desktop performance current/saved runners, native fixtures and saved v6 validation drivers | `perfrunner`, `perfconsole`, `runnerfixture`, `savedworkflow` and native saved entry points | 146,185 / 3,224 | `541134e8` |
+| Offline Dictionary preparation, native fixtures and utility source-processing blocks | `dictionarycore`, `dictionaryfixture`, `utilitysource`, native preparer and desktop cache inputs | 8,204 / 176 | `45a0f271` |
+| Core VM runner, launch bridge and five saved allocation-campaign runner copies | `corevm`, `vmfixture`, native current/saved entry points and core shell caller | 74,727 / 1,953 | `73741f9d` |
+| Content/staging/desktop cache commands, import bridge and VOffice builder | `cachecli`, `officenative`, native fronts and cache/Office fixtures | 17,638 / 473 | `88708dd9` |
+| Apple image pack/build, IORegistry/FDT/ABI checks, iBoot runner and host fixtures | `boottools`, eight native commands and Unix-socket qualification fixture | 42,568 / 1,006 | `4f93ffc9` |
+| Memory runtime and large-I/O differential controllers | `memorytools`, native fronts and compiler/guest owner fixtures | 13,403 / 246 | `d6492152` |
+| Fixture/module, security/X11, LinuxKPI, benchmark and static kmod generators | `generators`, native fronts and independent ABI/compiler owner fixtures | 25,780 / 531 | `6937b43c` |
+| Allocation C/V fixtures, VM/SSH/kext controllers and saved drivers/serial observers | `allocationhost`, twenty native fronts and process/socket owners | 72,433 / 1,562 | `e8fa673a` |
+| Current/saved musl recipes, cache, ABI checks and atomic staging | `muslnative`, current and saved native entrypoints, build callers and cache inputs | 16,518 / 320 | `cfe94898` |
+| Saved allocation cohorts, correctness, core integration, audits and diagnostics | `campaignhost`, 45 saved native fronts and independent process owners | 140,552 / 1,829 | `2f9d9953` |
+| Android host builders, APK probes, generated runtime and runtime fixtures | `androidtools`, native public fronts, direct SDK API and typed fixture hooks | 48,003 / 1,097 | `6c3f2998` |
+| Android app supervision, runtime APIs, Roblox staging and host fixtures | `androidrun`, native PTY/QMP owners, image codecs and direct V APIs | 55,087 / 1,215 | `f21c1a5e` |
+| OpenGothic builder, guest, KekVM agent and desktop input closure | `gamehost`, direct V APIs, PTY/QMP owners and shared native input | 20,483 / 518 | `c961bf9e` |
+| Debian, dhewm3 and Dota runtime command and fixture closure | `runtimehost`, native Debian/JSON/newc, driver and LLVM tooling, PTY owners and Vulkan fixtures | 68,010 / 1,694 | `109cc28b` |
+| Launcher, GPU, DNS, CLI smoke and X11 checker closure | `validationhost`, `guestvalidation`, native event streams and process owners, guest ELF staging and checked cache | 36,139 / 972 | `af928324` |
+| LinuxKPI audit, fixtures, build recipes and VM closure | `kpihost`, native ABI/bounds/upstream APIs, literal golden reader and native guest supervisor | 54,042 / 1,127 | `8f4b4b4d` |
+| iOS C++ builder, symbol generator and graphics staging closure | `iosbuild`, pinned native archive reader, four-worker compiler/cache owner and ELF dependency staging | 10,889 / 213 | `99cb5e31` |
+| G17, VirtIO/VirGL and production random controller closure | `renderhost`, direct native G17 APIs, owned PTY/QMP paths and isolated native build runner | 23,037 / 586 | `eca3cb2e` |
+| VNC, Venus and Steam launcher helpers | `launcherhost`, native socket-owner/archive commands, streamed decoder owners and static guest helpers | 18,820 / 419 | `92eff41e` |
+| Browser, Activity Monitor and pointer-scroll host closure | `vmhost`, direct PTY/pipe controllers, native QMP and static guest recipes | 26,216 / 524 | `2a63a2ea` |
+| Roblox Windows runner closure | native manifest/ZIP/layer/USTAR, owned PTY/FIFO, concurrent uploads and XWD/PNG reports | 12,279 / 278 | `e892a4d9` |
+| Native stdio transport test closure | `nativequery`, private SDK stdin/stdout actions and exact native callback errors | 3,995 / 126 | `e9d7f0f0` |
+| Android binding closure | native `androidrun`/`androidtools` contexts, cold dispatchers and actual native suites | 21,866 / 537 | `3fe13236` |
+| Native wallpaper generation | libjpeg-turbo SDK, V Lanczos-3, native cache/download/index and CLI owners | 5,952 / 144 | `1a9c278d` |
+| Ext2 host fixture generator and runner | native generator, original V fixtures and direct production test-suite builds | 6,852 / 147 | `f0a0c4f6` |
+| Native font generator and atlas test closure | direct FreeType/HarfBuzz owners, native SFNT metadata, cached SDK driver and PNG previews | 21,749 / 574 | `8d358c7a` |
+| Native iOS UIKit, 2048 and desktop UI tests | native duplex protocol, direct host app checks and isolated QMP desktop workflow | 17,035 / 373 | `b9443a23` |
+| Native CPython runtime smoke controller | V C API, owned callbacks and native dynamic-musl guest builder | 9,112 / 270 | `0a74a267` |
+| Native macOS installer policy | V allocation/action policy, keyword method descriptors and preserved upstream SDK authentication | 8,147 / 203 | `54cb7b15` |
+
+Follow-up `29ccceb7` updates the kernel's ACPI make rule and dependencies to
+invoke the native compiler. Make recipe checks on both target architectures
+select the qualified ARM/x86 profiles. This caller repair adds no translation
+credit; other sessions' makefile edits were excluded from its commit.
+
+The first seven stages checked actual ARM and Rosetta x86 host binaries against frozen
+Python originals. Frame extraction passed 240 cases with PNG dimensions, CRCs
+and decoded pixels compared; compressed bytes may differ. The disk-root fixture
+matched all 3,145,728 generated bytes. All 46 Apple protocol compiler profiles
+and eight Apple boot compiler profiles emitted byte-identical C. The allocation
+copier matched complete inventories, bytes, modes and nanosecond timestamps on
+both kernel architecture source lists (537 ARM and 472 x86 files). Native tests
+also preserve both-architecture report enforcement and refusal to update an
+allocation baseline after compiler failure.
+
+The link checker passed real LLD/llvm-nm checks on isolated AArch64 and x86 ELF
+objects, plus 21 controlled success/failure and cleanup cases. Image mutations
+matched 21 ext2 cases and ten interpreter cases on both hosts; four ext2 cases
+used real mke2fs images. Native parser/image tests and the existing storage
+helper tests passed. The Apple boot AArch64 loader cross-build passed, along
+with the 78-field host ABI check and loader-core allocator-import guard.
+
+Qualification limits remain explicit: the SMC and Apple boot host suites hit
+existing compiler-generated undeclared `memdup` calls; original drivers emit
+the identical failing C. The shared kernel object directory mixes architectures
+and duplicate fixture symbols, so its original and native link checkers both
+fail until it is rebuilt cleanly. These ports do not establish new kernel builds,
+guest boots or hardware runs. Detailed commands and limits are recorded in each
+native module's README. Local comparisons and logs are under
+`/tmp/vinix-python-zero-20261010`.
+
+The next four stages remove five Python files / 18,048 original bytes. They
+were verified with native V fixtures and independent tools, following the
+repository's current prohibition on running Python. Screenshot tests decode
+144 RGB/RGBA fixtures, exercise all five PNG filters and unknown-filter behavior,
+PPM comments, desktop thresholds, percentage rounding, changed pixels and CLI
+status. ARM and x86 tests passed. Truncated and oversized screenshots now return
+bounded read errors; native decompression diagnostics may differ.
+
+Docker tests independently inspect all 64 USTAR members and payloads for six
+binary sizes, then use system tar to list and extract the output. ARM and x86
+tests passed. Archive deduplication passes plain/gzip/bzip2/xz inputs, PAX/GNU
+metadata, exact Unicode names, streamed data and publication-failure checks on
+both hosts and under ASan/UBSan. System tar independently supplies three input
+formats and confirms output hard links share inodes. Sparse and unknown member
+types fail before publication rather than attempting an unreliable USTAR rewrite.
+
+Both log symbolizers passed native parsing, subprocess and stdin checks, plus
+real LLVM symbolization of isolated ARM and x86 ELF debug fixtures on each host.
+These stages establish host-tool behavior, not new image builds or guest boots.
+Their commands invoke V directly, and existing ISO/Docker shell callers and
+kernel-diagnostic documentation use the native entrypoints. Qualification
+artifacts are under `/tmp/vinix-python-zero-20261010/continuation`.
+
+Between the `29ccceb7` and `5a189a86` inventories, counted Python
+declined by 16,895 bytes. That graph delta includes concurrent source changes;
+it is separate from these four stages' 18,048-byte translation scope.
+
+The following two stages remove six Python files / 19,738 original bytes.
+The standalone Alpine resolver retires its Python entrypoint and callback
+controller, retaining strict UTF-8 reads, universal newlines, Unicode splitting,
+repository and provider preference, FIFO traversal, ignored dependencies,
+deduplication and sorted manifests. All maintained shell and V build callers
+invoke it directly, and staging cache keys include its native policy sources.
+ARM, Rosetta x86 and ARM ASan/UBSan checks passed, including a 1,000-package
+closure and exact cached Java, Go and QEMU manifests. The Debian controller still
+compiles against the shared whitespace helpers. No Python was run.
+
+The five Wine patchers retain their pinned Alpine 9.17 bytes and offsets.
+System tar independently extracts seven original PE/ELF payloads; all native
+outputs match the pre-existing patched images byte for byte and remain stable
+on a second run. Input and reference hashes are committed. Both host
+architectures and ARM ASan/UBSan passed the native fixtures, CLI checks,
+malformed/truncated inputs, pointer overflow, mode/link behavior, failed
+publication and 100 repeated success/already-patched/error resource cycles.
+This establishes host patching behavior, without new guest or Office runs.
+
+Follow-up `ba45ee8c` routes compiler messages to stderr in the shared V launcher.
+Cold compiler cache-status text could otherwise enter a tool's stdout and corrupt
+its first package manifest. A native compiler fixture verifies stream routing,
+literal arguments, working directories, exit statuses and temporary cleanup on
+ARM and x86. All five Wine launchers and fourteen caller shell syntax checks
+passed. This fix adds no Python translation credit. Native qualification logs
+remain under `/tmp/vinix-python-zero-20261010/continuation`.
+
+Between `5a189a86` and `52f93ab8`, counted Python declined by exactly 19,738
+bytes, matching these two stages. Other sessions also committed V changes;
+their bytes affect the language shares independently.
+
+The next three stages remove five Python files / 11,650 original bytes. The
+Java writer matches every byte of the existing 119-certificate Mozilla trust
+store, whose SHA-256 is
+`a25f4464a74cfba595a04f135b3ee2f6927479161baac152feef2161cc893bad`.
+OpenJDK independently accepts its default and supplementary-Unicode passwords
+and rejects wrong passwords. OpenSSL verifies the JKS checksum independently.
+Native tests cover permissive PEM padding, all byte values, sorted files,
+empty/duplicate blocks, read errors, output preservation and CLI status.
+The host command, image builders, Android controller and package frontend now
+invoke V directly. Both static Linux musl guest executables cross-build with
+the expected ELF architecture and no dynamic interpreter. Staging rejects a
+wrong compiler target and cleans temporary files after failed publication.
+The full package-command suite passes using a native download fixture and the
+real V trust-store writer. Other Minecraft download/login paths still contain
+Python; no Python was run during these qualifications. No new guest Java run
+is established by these host checks and cross-builds.
+
+The three generated-C guards preserve function selection, Unicode word and
+whitespace matching, allocation detection, stack-slot counts, loop ordering,
+procfs template identity, lock/return accounting and ancestry-before-retarget
+checks. Native fixtures cover passing sources and ownership regressions,
+truncated/invalid input, argument errors and partial stdout before a failure.
+Follow-up `42eac0bc` preserves Unicode line separators when selecting the
+root-creation receiver; text on a later line cannot satisfy that ownership check.
+All three pass against the current ARM production blob. The cached x86 blob
+is older: the guards correctly reject its missing caller-stack record, hidden
+read-ahead allocation and unchecked procfs dispatch. These checks do not build
+or boot a kernel and do not establish new retention measurements.
+
+The archiver test isolates the committed kernel makefile and snapshots the
+untracked compiler-runtime makefile into a private fixture. A V `uname`
+stand-in exercises macOS LLVM discovery, configured/explicit precedence,
+Linux defaults, missing-tool errors and cleanup goals. Clang and LLVM build
+and list the real one-object AArch64 ELF runtime archive. Both successful
+runs and forced compiler failures remove their temporary directories.
+ARM, Rosetta x86 and ARM ASan/UBSan checks pass for all three stages. Local
+logs are `/tmp/vinix-java-*`, `/tmp/vinix-guards-*-final-v3.log` and
+`/tmp/vinix-ar-cleanup-*.log`.
+
+Between `52f93ab8` and `42eac0bc`, counted Python declined by exactly
+11,650 bytes, matching these three stages. Concurrent V and C changes affect
+the language shares independently.
+
+The next stage removes five standalone Python source guards / 10,860 bytes.
+The native commands retain their function selectors, exact scratch counts,
+allocation boundaries, loop rules, shared socket flags, interface-box release,
+queued FD shallow-transfer backreferences and buffer/path ownership checks.
+Native fixtures cover each function and ownership regression, Unicode matching,
+multiline timer arguments, nested/truncated braces, invalid UTF-8, CRLF/CR input,
+argument errors, optional operations and partial stdout before a later failure.
+ARM, Rosetta x86 and ARM ASan/UBSan builds and all three V test files pass.
+All five cold launchers pass against the current ARM generated C with clean
+stdout/stderr. No Python was run.
+
+Follow-up `d99bfe83` updates the IPv6 receive and process inheritance guards to
+follow the current kernel's explicit delegate chains. Missing or duplicate calls,
+changed forwarding arguments, missing destination owners and path handling in
+inheritance wrappers are rejected. The original inline forms remain supported.
+All five guards pass the current ARM generated C on each host profile. The
+cached October 1 x86 C is older: it lacks an IPv6 definition and the required
+scratch patterns, and all five checks correctly reject it. No new kernel builds,
+guest boots or retention measurements are established by these host checks.
+Logs are `/tmp/vinix-scratch-guards-*-final.log` and
+`/tmp/vinix-scratch-production-final.log`. Between `42eac0bc` and `d99bfe83`,
+counted Python declined by exactly 10,860 bytes, matching the new stage.
+
+The next stage replaces the process-churn report checker and its Python bridge
+with a native V command. All seven modes retain cohort coverage, six-second
+grace, allocation tracking, timed-work evidence, filesystem identity and optional
+flatness thresholds. Native field parsing covers Unicode words, whitespace and
+decimal digits, replacement UTF-8 decoding, integer aliases and arbitrary-size
+values. Reports preserve measurement order and emit no partial stdout on failure.
+
+ARM, Rosetta x86 and ARM ASan/UBSan builds and native tests pass. Seven cold
+launcher checks compare complete output, and a controlled tracking failure
+checks status, error streams and temporary compiler cleanup. The generated-C
+source guard still passes. Caller auditing permits removal of the old callback
+query, bindings and three bridge aliases; the separate Python QEMU runner is
+unchanged and still needs translation. No Python was run. These are guest-format
+fixtures, not new guest boots or kernel retention measurements. Logs are
+`/tmp/vinix-churn-report-*-final.log` and `/tmp/vinix-churn-cold-final.log`.
+
+Between `d99bfe83` and `12d47222`, counted Python declined by exactly 5,355
+bytes, matching this stage. Concurrent V source changes affect the language
+shares independently.
+
+The next stage retires the Python native-boundary differential runner. The
+native V command directly uses the shared V module producer to compare pinned
+original C headers with maintained V UART tracing, callback, stack-pointer and
+SMC-counter implementations. The independent fixture and all production kernel
+sources are unchanged. Both C and V fixture executables pass the ten UART traces,
+256 callbacks, stack alignment and monotonic-counter checks, with identical
+stdout and stderr under Clang ASan/UBSan and stack-use-after-return detection.
+
+Ordinary ARM and ASan/UBSan host builds pass real-compilation tests for success,
+compiler failure, allocator-import rejection, fixture failure and output mismatch.
+Each case checks status, streams and removal of all temporary source/object
+directories. The Rosetta x86 runner correctly refuses the unsupported host before
+creating work; its assembly and architecture tests pass. The cold launcher also
+passes from an unrelated working directory and cleans up after a missing compiler.
+No Python was run, and no new kernel build or guest boot is established. Logs are
+`/tmp/vinix-boundary-{arm,asan,x86}-final.log` and
+`/tmp/vinix-boundary-cold-final.log`.
+
+Between `12d47222` and `0caa1c87`, counted Python declined by exactly 4,283
+bytes, matching this stage. Concurrent V and C changes affect the language
+shares independently.
+
+The following two stages remove two Python files / 9,957 bytes. The VMX command
+now owns the CLI, source/object directory, ELF64 reader and subprocess text
+handling in V. It removes the private phase protocol and embedded Python leaf
+while retaining compiler recipes, allocator guards, instruction/CF/ZF checks,
+operand order and clobber checks. All 7,680 C ABI cases and the ARM no-op fixture
+pass under Clang ASan/UBSan. Optimized x86 controls pass inspection, and every
+entry byte matches the pre-port C at `bf2fdd33^:kernel/c/vmx.c`. A changed entry
+is rejected after the earlier instruction report. Production VMX sources,
+assembly and the independent C fixture are unchanged.
+
+ARM, Rosetta x86 and ARM ASan/UBSan builds pass all four native test files,
+covering malformed/truncated ELF ranges, full-width addresses, Unicode names,
+instruction regressions, compiler search, all 27 standard-descriptor states,
+100 repeated captures, decoding-error precedence, descriptor retirement,
+CLI status/streams and temporary cleanup. Captured tool text now uses native
+strict UTF-8 with universal newlines and native errors; arbitrary Python locale
+codecs and exception classes are retired. The cold launcher checks exact real
+fixture reports from an unrelated working directory and cleanup after a missing
+compiler. Logs are `/tmp/vinix-vmx-{arm,x86,asan}-final.log` and
+`/tmp/vinix-vmx-cold-final.log`. These host checks establish no privileged VMX,
+nested VT-x, new kernel build or QEMU boot.
+
+The Limine test preserves all three original independent patch scenarios:
+fresh patching before build/install, an idempotent rerun with identical source
+bytes, and incompatible-source rejection before build without modifying it.
+The maintained builder and patch are unchanged in isolated copies. Configure,
+make and tool-discovery substitutes are native V, and the actual Git patch
+logic runs. ARM, Rosetta x86 and ARM ASan/UBSan builds pass these scenarios,
+forced configure/make failures, help/status checks and private scratch cleanup.
+The cold launcher also compiles fresh native fixtures from an unrelated working
+directory and cleans up after success or a forced make failure. No source is
+downloaded and no real UEFI loader is compiled or deployed. Logs are
+`/tmp/vinix-limine-{arm,x86,asan}-final.log` and
+`/tmp/vinix-limine-cold-final.log`. No Python was run for either stage.
+
+Between `0caa1c87` and `951bf973`, counted Python declined by exactly 9,957
+bytes, matching these two stages. Concurrent V source changes affect the
+language shares independently.
+
+The ANS reference verifier and its independent tests remove two Python files /
+10,400 bytes. Both command entrypoints now compile and invoke V directly, and
+all three documented callers use them. The native implementation keeps a single
+read-only, close-on-exec source descriptor, checks its actual file type, streams
+SHA-256 in the original chunk/pass/range order, and retains mismatch and EOF
+rejection. New manifests use exclusive, no-follow creation with mode 0600,
+complete writes and fsync; existing images, devices and symlinks cannot be
+overwritten. Manifest reads remain bounded to 1 MiB. Numeric JSON tokens remain
+exact above 2^53 and outside machine widths, while Boolean, float and quoted
+range values are rejected. UTF-8/16/32 input detection and Unicode labels and
+integer syntax are covered. Informational system strings now use uname; usage
+text and OS/JSON error wording are native.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan builds pass all nine native test groups,
+including the seven original scenarios, independent shasum comparisons, full
+megabyte streaming, signed offset bounds, overlap/order/adjacency, exclusive
+publication and dangling links, malformed and oversized manifests, CLI status
+and 100 repeated success/error cycles with no descriptor growth. Native suite
+compiler-selection failures also retire their private directories. Cold
+launchers pass a fresh suite build and record/check from an unrelated directory,
+preserving source bytes and clearing temporary files after success and an
+exclusive-create failure. Logs are `/tmp/vinix-ans-reads-{arm,x86,asan}-final.log`
+and `/tmp/vinix-ans-reads-cold-final.log`. No Python was run. Only synthetic
+regular files and device/type rejection were tested; this establishes no ANS
+hardware identity, guest execution or power-loss persistence.
+
+Between `951bf973` and `a99c83e8`, counted Python declined by exactly 10,400
+bytes, matching this stage. Concurrent V changes affect the language shares
+independently.
+
+The next two larger batches remove 21 Python files / 58,413 bytes. AGX tools
+now contain no Python files: the three extraction commands, complete G17 ABI
+and T6050 power recovery commands, trace generator and trace comparison invoke
+V directly. Their four import adapters and fixture encoding shim are retired.
+DeviceTree discovery retains its fixed Preboot depth, deterministic ambiguity
+diagnostics and regular-file requirement, including followed symlinks and FIFO
+exclusion. Both recovery commands preserve ordered image reads, UUID/proof
+validation and report schemas; T6050 creates no output until every proof passes.
+Native values own their DeviceTree and returned metadata buffers. CLI paths,
+option prefixes, help, failure status and failed-publication behavior are checked.
+
+All 28 affected AGX native test files passed on ARM64, Rosetta x86-64 and
+ASan/UBSan. Both complete real-image reports matched the saved independent
+qualification reports in each profile; T6050 file bytes equal stdout and source
+inputs remain unchanged. The trace workflow passed its four complete frozen-C
+JSON comparisons, explicit allocation/release counts, rollback and Mach/dyld
+sanitizer probe. Fresh recovery help commands, trace generation, native module
+generation and trace-runner help also passed. No Python was run and no Apple
+image was committed. Logs are `/tmp/vinix-recovery-{arm,x86,asan}-tests.log`,
+`/tmp/vinix-agx-recovery-real-final.log` and
+`/tmp/vinix-agx-trace-native-test.log`.
+
+The eight QEMU signal/touch/restart/nanosleep/blocked/poll/epoll/C-int comparison
+commands and normal fixture generator now compile and invoke V directly.
+They retain host, prepare and native modes, architecture defaults, paired
+helper selection, guest defines, mutually exclusive actions and Path handling.
+Existing native policies retain provenance-checked C oracle ranges, independent
+fixture assertions, compiler flags, allocator guards and complete receipts.
+Normal generation stages only maintained V fixtures; recovered C remains
+outside the checkout. Both `run.sh` generation branches use the native command.
+
+All five QEMU command/controller test files passed on ARM64, Rosetta x86-64 and
+ASan/UBSan. All eight original-C/V host comparisons passed with sanitizer and
+allocator guards on both architectures, and all sixteen paired guest binaries
+cross-built for AArch64/x86-64. The nine fresh shell entrypoints passed help and
+temporary cleanup, followed by a standalone host comparison and normal generator
+run from an unrelated directory. No Python was run. Logs are
+`/tmp/vinix-qemu-fixture-{arm,x86,asan}-tests.log`,
+`/tmp/vinix-qemu-fixture-qualified-{arm,x86}.log` and
+`/tmp/vinix-qemu-fixture-cold.log`. These are host and target-build checks;
+they add no physical GPU, kernel or guest-boot result.
+
+Between `a99c83e8` and `ad94fe98`, counted Python declined by exactly 58,413
+bytes and 21 files, matching these two batches. Concurrent V changes affect
+the language shares independently.
+
+The next batch replaces the pending base/memory generator and host comparison,
+the futex host/guest comparison and the final shared fixture import bridge.
+Five Python files / 25,447 bytes are retired. Native commands preserve compiler
+profiles, original line ranges, exact assertion text, function-only ABI call
+remapping, target-SDK syscall numbers, allocator guards, evidence hashes and
+seven paired futex diagnostics. Base generation retains module-only output and
+full immutable-C reconstruction. The original full source and all generated
+comparison artifacts remain outside the checkout. The base host receipt now
+uses native `uname -srm` identification; native failures use native diagnostics.
+
+All six QEMU command/controller test files passed on ARM64, Rosetta x86-64 and
+ASan/UBSan, including the new range, CHECK-count, target-number and diagnostic
+pair checks. Fresh base/memory and futex sanitizer comparisons passed on both
+actual host ABIs and in a sanitized command process. Reconstructed originals,
+API headers and host logs matched saved independent controls; the full base
+reconstruction accounts only for the header-placement fix already present in
+the committed Python source. Source-hash receipts were verified against every
+generated input. Both futex guest targets linked with their allocator guards.
+All three cold shell entries passed help, protected-output and temporary cleanup
+checks, and both complete standalone host commands passed. No Python was run.
+Logs are `/tmp/vinix-qemu-pending-{arm,x86,asan}-tests.log`,
+`/tmp/vinix-qemu-pending-final-{arm,x86,asan}-tests.log`,
+`/tmp/vinix-qemu-pending-qualified-{arm,x86,asan}.log` and
+`/tmp/vinix-qemu-pending-cold.log`. The fixture bodies still await normal guest
+runner integration and receive zero completed C-implementation migration credit.
+These host-tool ports establish no new kernel or guest-boot result.
+
+Between `ad94fe98` and `e89a298a`, counted Python declined by exactly 25,447
+bytes and five files. The three larger batches together retire 26 Python files
+and 83,860 bytes. Concurrent source changes affect the relative graph separately.
+
+The next three complete batches retire **11 Python files / 62,920 bytes**.
+The archive commands retain member order and USTAR metadata, size limits,
+streamed root-seed gzip, exact source identities, locks, cache hits and publication
+order. Native checked closes expose pending write failures before publication;
+old outputs survive failed rebuilds. System tar and real xorriso independently
+verify payloads. Tests also cover malformed archives, unsafe names, shrink cleanup,
+symlink targets, one-nanosecond cache invalidation, lock contention and repeated
+descriptor retirement. All three production binaries and their native suites pass
+on ARM, Rosetta x86 and ARM ASan/UBSan. Cold launchers pass from `/tmp`.
+See [the archive qualification](../tests/archive-tools/README.md) for commands,
+logs and platform limits. Frozen benchmark drivers that name historical commands
+remain counted and await their own complete workflow translation.
+
+The pruning command preserves shallow selection, allocated-block accounting,
+age/ctime retention, repeated keeps, markers and environment overrides. Native
+process/open-file inspection protects active inputs; inspection failures prevent
+deletion, and automatic opt-out remains effective. The cutoff is computed after
+the lock, with nanosecond file-state checks before removal. Native tests verify
+real ps/lsof protection, redacted failures, concurrent replacement, lock contention
+and descriptor retirement. Unique fixture archive names prevent concurrent suites'
+root-relative input protection from interfering with each other. Make, build and
+desktop callers now invoke V directly. ARM, Rosetta x86 and ARM ASan/UBSan tests
+pass for the command and separately compiled frontends, together with cold entry
+and the full cache suite. See [the pruning qualification](../tools/prunehost/README.md).
+
+All three desktop bootstrap suites now use V, including their fake commands.
+The launcher preserves help, dependency ordering, warm reuse, no-build behavior
+and compiler selection. Image preparation retains all eight original scenarios.
+Recovery tests exercise current production function bodies, failure cleanup,
+publication lifetimes and preserved existing payloads. Every host profile builds
+and inspects a real AArch64 recovery ELF, then compares its exact archived bytes.
+The recovery launcher uses the existing native init producer through `compile-init`;
+the older init-policy Python runners and their generator remain counted. The
+desktop cache fingerprints the native producer. All native suites and the complete
+cold launcher pass. See [the bootstrap checks](../tests/desktop-bootstrap/README.md).
+No Python was run in these three batches, and no new guest boot is claimed.
+
+Between `e89a298a` and `1eb8dcc8`, counted Python declines by exactly 62,920 bytes
+and 11 files, matching these stages. Concurrent source changes affect the relative
+language shares separately.
+
+The next three batches retire **10 Python files / 20,366 bytes**. Native Wi-Fi
+packaging preserves all 128 manifest bytes, payload bytes, ordered provenance,
+size and identity validation, and exclusive output creation. Its tests cover
+failure cleanup and independent SHA-256 checks. Both native C producers retain
+compiler arguments, staging metadata and exact source transformations. Six real
+generator profiles compile into ARM/x86 target objects, and both control profiles
+link statically. An independently linked AArch64 ELF exercises the verifier and
+all eleven malformed-copy regressions. ARM, Rosetta x86 and ARM ASan/UBSan host
+products and suites pass, together with cold native launchers.
+See [the Wi-Fi host tools](../tools/m1-wifi/wifihost/README.md).
+
+The Wi-Fi verifier retains the original nineteen-symbol policy. Available cached
+kernels fail that policy: the current V providers use module-prefixed symbols and
+inline entrypoints, while the older production artifact lacks five required
+symbols. The verifier correctly rejects both; a fresh full kernel build, guest
+boot and hardware validation are not claimed. The remaining driver build callers
+need a separate update for the current providers.
+
+The QEMU firmware suite retires its Python launcher and runs all twelve existing
+real-Git cases directly from V, including single-case selection and the
+Git-unavailable skip. All three host profiles and the cold launcher pass.
+See [the firmware fixtures](../tests/qemu-ovmf/ovmffixture/README.md).
+
+Scheduler preemption, QoS and TLB commands now create, compile and run their own
+private fixtures. Their generator overrides remain supported. The CPU command
+uses native process capture and retains all 12,288 C ABI/hardware-adapter cases.
+All four commands pass on the three host profiles; sanitizer runs also instrument
+the generated fixtures. Native checks cover twelve compiler-failure owners,
+three generator failures, successful overrides and private-work cleanup. A V
+constructor records absent and empty caller `VEXE` before V's startup supplies a
+default, preserving compiler precedence without the retired Python bridge.
+See [the policy host commands](../tests/host-policy/README.md).
+
+Follow-up `2a663317` fingerprints the complete Wi-Fi V core and shared producer
+helpers in the desktop cache. All three cache test files pass, including
+independent producer-dependency invalidation checks. This repair receives no
+Python translation credit. No Python was run in these three batches.
+Between `1eb8dcc8` and `2a663317`, counted Python declines by exactly 20,366 bytes
+and ten files, matching the retired commands. Concurrent V changes affect the
+relative language shares separately.
+
+The next complete batch retires **six Python files / 9,359 bytes**. Syscall,
+execute-only and mounted-block generated-code checks and CPU assembly adapters
+invoke their V policies directly. The old file/process/exception callback bridge
+is removed. V retains strict UTF-8 and universal newlines, checked writes,
+caller architecture, compiler arguments, inherited streams and private fixture
+cleanup after compiler or fixture failure. LLVM symbol addresses use native
+arbitrary-width conversion. Existing C fixture constants and assertions remain
+unchanged; nine previously qualified complete ARM/x86 fixture contents retain
+their exact hashes and lengths.
+
+The current ARM execute-only function also needs its emitted file-state bit
+definitions. The extractor now includes those definitions, and the unchanged
+128-case protection/gate/attribute fixture passes. Both architecture variants
+of all three generated-code policies pass on ARM, Rosetta x86 and ARM ASan/UBSan
+hosts. The actual assembly adapters pass all 1,024 CPU/flag cases, fifteen thunk
+registers and the scheduler resume checks on each host profile. Native tests
+verify twenty-one compiler/fixture failure retirements and argument/encoding
+errors. All five cold entrypoints pass outside the checkout.
+
+The linked-ELF checker preserves Unicode boundaries and whitespace, greedy
+matches, the first twenty raw-branch failures, unresolved thunk checks, the
+required scheduler symbol and the minimum one hundred thunk branches. Its
+independent rejection tests pass on all three host profiles. A cached production
+x86 kernel passes with 1,549 thunk branches; the older checkout artifact is
+correctly rejected for raw indirect branches. No new kernel build, guest boot
+or hardware validation is claimed. See
+[the generated policy qualification](../tests/generated-policy-host/README.md)
+for input hashes and native commands. No Python was run. Between `2a663317` and
+`defd59e4`, counted Python declines by exactly 9,359 bytes and six files.
+
+The next batch retires **seven Python files / 21,098 bytes**. Init, allocation
+tracking, console output, stack diagnostics, CPU arithmetic and the network
+producer/controller now use native V commands. Production policies, independent
+fixture assertions, compiler flags and allocator guards remain. Both CPU V
+templates retain the original literal bytes. An independent replay of the
+retired network producer's compiler recipe emits byte-identical C.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan hosts pass the tracker, both console
+profiles, both serial diagnostic adapters, CPU arithmetic and the init host/ARM
+link suite. The original C init recorder and three original C policies also
+pass both echo variants through the native reference adapter. Native guard tests
+verify Unicode allocation boundaries and fixture timeout kill/reap behavior;
+twenty-one forced compiler failures retire all private owners. All seven cold
+shell entrypoints pass their expected outcomes outside the checkout. The console
+adapter supplies the current panic-terminal recorder and adapts ELF section and
+symbol directives for Darwin x86 without changing assembly instructions.
+
+The four network fixtures still fail at the existing undeclared `memdup` calls
+introduced by the selected compiler for stack records. Source generation and
+all failure/cleanup paths pass; successful network fixture execution is not
+claimed. No kernel build, guest boot or physical hardware evidence is added.
+See [the native policy qualification](../tests/native-policy-tools/README.md).
+No Python was run. Between `defd59e4` and `e7e2b615`, counted Python declines by
+exactly 21,098 bytes and seven files; concurrent changes affect other languages.
+
+The following batch retires **seven Python files / 20,584 bytes**. The generic,
+hypervisor, console, resource, poll, exception and page-table commands now build
+and supervise guests directly in V. The independent runner test suite is also
+V. Compiler profiles, original C controls, allocator guards, source/executable
+hashes, expected/forbidden markers and raw serial evidence remain. ARM uses the
+pinned ISO builder and direct QEMU launch, completing the fixture path without
+the desktop script's Python package server.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan hosts pass all seven controller builds
+and the original twelve verdict methods. Additional checks cover QMP, SIGINT,
+failed exec, UTF-8 replacement and one hundred repeated FD/child retirements.
+Original C and V poll, exception and both-architecture page-table fixtures pass
+24 static builds across those hosts, with ELF machine IDs and manifest hashes
+verified. Nine further init compiler profiles, including linked sandbox/audit
+cores, also pass. All eight cold entrypoints pass outside the checkout.
+
+Actual hypervisor fixtures boot successfully on prepared ARM and x86 kernels
+under TCG and report hypervisor unavailable; VMX execution is not established.
+The V poll fixture and original C control both fail the line-48 predicate with
+errno 22 on the cached x86 kernel. Their ISOs contain identical kernel bytes.
+That guest verdict remains a failure. No new production kernel build or physical
+hardware run is claimed. See
+[the native guest qualification](../tests/native-guest-tools/README.md).
+No Python was run. Between `e7e2b615` and `6d2661b6`, counted Python declines by
+exactly 20,584 bytes and seven files; concurrent changes affect other languages.
+
+The next batch retires **nine Python files / 23,919 bytes**. Independent tracker,
+console, serial-diagnostic and random-hook guests, the live tracker launcher,
+three compiler APIs and the public hypervisor ABI launcher now use V directly.
+Existing shell callers also invoke the native compiler. Compiler flags, original
+C controls, variadic assembly, receipt hashes, production console selection and
+guest verdicts remain. The live tracker retains support for an existing state
+directory. Independent builds retain their fresh-directory rule, and the added
+build-only modes allow qualification without a boot.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan hosts pass all seven command builds,
+CLI checks, the public ABI oracle and native hook compilation. Sixteen static
+guest builds cover both architectures, both console modes, live/independent
+tracker fixtures and V/original C diagnostic/hook controls. ELF machine IDs and
+all captured input/receipt hashes are verified. The three existing random,
+SHA-256 and erasure host test files pass through the native compiler. Seven
+cold fronts, invalid arguments, prior-state preservation, nine dotted-directory
+object-name checks and both-architecture diagnostic success/failure owner
+retirements also pass.
+
+All fourteen real guest cases pass on prepared ARM and x86 kernels: independent
+tracker, debug/production console, and V/original C diagnostic/hook fixtures.
+The live tracker is cross-built; its in-kernel coverage still requires an
+`ALLOC_TRACK=1` kernel. No new kernel build, retention measurement, physical
+hardware run or VMX execution is claimed. See
+[the independent policy qualification](../tests/native-guest-tools/policy-guests.md).
+No Python was run. Between `6d2661b6` and `543480fb`, counted Python declines by
+exactly 23,919 bytes and nine files. The three batches in this continuation
+retire **23 Python files / 65,601 bytes**.
+
+The next batch retires **fifteen Python files / 66,059 bytes**. ABI scratch,
+capability exec, stack and syscall policy, dumpability, shared streams, timers,
+socket I/O, procfs allocations, network options, terminal jobs, securelevel,
+execute-only, procfs mounts and clock control now have native V commands.
+The original compiler/ASM inputs, C controls, rootfs fixtures, baselines,
+readable/reuse options, marker counts and architecture-specific exit rules
+remain. ARM retains its private 64 MiB ext2 home and kernel command line.
+All boots snapshot an existing matching kernel; none rebuilds shared state.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan host profiles pass controller and
+real-PTY qualification, strict CLI and prior-state preservation, raw invalid
+UTF-8/NUL output, interrupts and one hundred FD/PID retirements each. Forty-five
+forced compiler failures retire their private workspaces, and all fifteen
+cold fronts pass. Each host attempts 37 cross-build profiles: 29 succeed, while
+eight preserve undeclared-`memdup` errors in existing shared-streams, socket-I/O
+and terminal-job generated C. Original strict compiler recipes reproduce those
+errors. All twelve original C fixture recipes produce byte-identical ELFs.
+Final source, controller-executable and linked-ELF receipt hashes are verified.
+
+Actual ARM guests pass the permission, timer, network, clock and procfs-reuse
+checks, including execute-only with PAN disabled. Original securelevel and full
+procfs-mount C controls also pass. Securelevel retains its real ext2 write/fsync;
+the image passes read-only e2fsck and contains the expected byte. The unchanged
+ARM stat/poll C fixture exceeds its original retention bound, and procfs
+allocation checks require tracking files missing from this prepared kernel.
+Several suites also fail on the prepared x86 kernel; securelevel and procfs
+mount C controls reproduce the failures on the exact same kernel bytes.
+These verdicts remain failures. No fresh kernel or hardware qualification is
+claimed. See [the native ABI qualification](../tests/native-guest-tools/abi-guests.md).
+No Python was run. Between `543480fb` and `da792787`, counted Python declines
+by exactly 66,059 bytes and fifteen files; concurrent changes affect other
+languages.
+
+Eight more complete command ports retire **38,461 Python bytes / 684 lines**.
+Steam preload generation and both host/guest checks, Office DLL generation and
+both host/guest checks, the randomness runner and N64 bridge now run through
+native V. Their original C controls, ABI/layout assertions, compiler recipes,
+marker predicates and public options remain. Native workspaces are fresh and
+default temporary owners retire on success/failure. Steam/Office runtime staging
+preserves execute permissions and timestamps, snapshots an existing ARM kernel
+and owns QEMU directly. Desktop cache inputs and N64 corresponding-source
+staging include the transitive native and embedded-fixture dependencies.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan hosts pass both Steam differentials
+and actual i386/x86_64 links, Office sanitizer goldens and all 33 Windows64 DLL
+exports, and the randomness original-C/V sanitizer comparison. Real ARM guests
+pass all four Steam original/V executables and both Office Windows64 fixtures
+through staged Wine. ARM and x86 randomness guests pass. The N64 bridge passes
+on ARM and the sanitizer controller with the existing ARM archive and a local
+homebrew ROM, including replacement, frames, save, reset and cleanup.
+All eight cold fronts pass outside the checkout, as does the N64 front from
+a copied corresponding-source tree. Declaration/ABI parsing, runtime byte/stat
+copying, CLI errors, prior-state preservation and twelve failed-build owner
+retirements pass separately on each of the three profiles. The three cache-key
+test files pass, and the updated N64 source policy compiles. macOS uses
+`detect_leaks=0` because Apple's runtime rejects LeakSanitizer; supported hosts
+retain leak detection. ASan/UBSan and the allocator-import guard remain. No
+new x86 N64 archive, production kernel, physical hardware or macOS leak-check
+result is claimed. No Python was run. Between `da792787` and `2fed61f8`, counted
+Python declines by exactly eight files and 38,461 bytes. See the
+[native compatibility qualification](../build-support/native-compat-tools/README.md).
+
+The next batch retires **seven Python files / 29,757 bytes**, plus embedded
+Python in three security host runners. Security and volume staging, volume
+host/guest checks, X11 host/guest checks and the Wine guest now invoke V.
+Compiler precedence, strict static builds, ABI checks, atomic publication,
+original C controls, volume assertions and six frozen X11 traces remain.
+The maintained volume host templates are actual V files, with the current
+production health dependency and independent access/fault tests. X11's termios
+adapter explicitly borrows its stack record, avoiding an implicit allocation.
+
+Fresh ARM, Rosetta x86 and ARM ASan/UBSan hosts pass security original-C/V
+stream comparisons and input hashes, volume host tests, X11 goldens, atomic
+publication/disk checks, twelve CLI checks and failed-stage owner retirements.
+The power-cut supervisor passes malformed/partial verdicts, raw binary and
+large PTY output, deadlines, SIGINT and one hundred FD/PID retirements per
+profile. All twelve cold fronts and three cache-key test files pass. Both
+musl targets build all staging utilities from committed production sources
+at `5e431bdc`; another session's unfinished volume source fails strict C
+warnings and remains outside this port. Real ARM and x86 guests pass Wine
+and X11. The ARM volume guest passes all retention classes and verifies disk
+sentinels after SIGKILL. The prepared x86 kernel rejects the unchanged status
+ioctl with ENOTTY; both guest binaries match the original compiler recipes
+byte for byte. Assertions remain intact. No new kernel, hardware or macOS
+LeakSanitizer result is claimed. See the
+[native compatibility qualification](../build-support/native-compat-tools/README.md).
+No Python was run. The three batches in this continuation retire
+**30 Python files / 134,277 original bytes**. Between `2fed61f8` and `76466b67`,
+counted Python declines by exactly seven files and 29,757 bytes; concurrent
+source changes affect the other language totals separately.
+
+The remaining work includes Python callers and import bridges around earlier
+V policy ports, host/guest supervisors, independent tests, fixture and package
+generators, and frozen benchmark scripts. A V implementation behind a Python
+entrypoint still contributes Python and does not complete this target. Historical
+source must retain its captured bytes and provenance; no snapshots were moved
+or hidden in these 89 stages.
+
+The next fifty-one stages remove 366 Python files / 1,773,081 original bytes.
+The nine process commands retain seventeen target build profiles, independent
+C controls, exact retention/progress assertions, real musl signal return and
+private PTY/QMP ownership. ARM, Rosetta x86 and host ASan/UBSan qualification
+passes; actual guest passes and prepared-kernel failures are recorded in
+[process-guests.md](../build-support/native-compat-tools/process-guests.md).
+The follow-on regression, protection and loader workflows are qualified in
+[regression-tools.md](../build-support/native-compat-tools/regression-tools.md).
+The next opt-in and policy stages retain exact counts, topology, worktree
+guards, genuine instruction probes, physical volumes and original C controls;
+see [optin-tools.md](../build-support/native-compat-tools/optin-tools.md) and
+[policy-guests.md](../build-support/native-compat-tools/policy-guests.md).
+No Python was run. Together with the previous three batches, this continuation
+translates **396 Python files / 1,907,358 original bytes**. Earlier qualification
+caches were cleared during shared-machine disk cleanup, and later RAM volumes
+detached. Those older local receipts are no longer available. Fresh Minecraft
+and saved-campaign analysis checks and inputs are retained on disk under
+`/Users/alex/.cache/vinix-minecraft-native-20261011` and
+`/Users/alex/.cache/vinix-benchmark-native-20261011`; each stage's qualification
+document records its results and retention limits.
+
+## Earlier completed stages
 
 Counts below describe each stage's own original Python implementations and
-tests, including comments and blank lines. The 137 completed stages have a gross
-scope of **3,142,885 bytes**. Counted import bridges, forwarders, fixed public data, caller edits
-and concurrent committed Python changes account for **392,443 bytes**
-between gross scope and the measured net reduction. Adapter additions receive
-no extra migration credit.
+tests, including comments and blank lines. The 182 stages recorded at the
+previous `d9933b67` inventory have a gross scope of **3,361,548 bytes**. At that
+snapshot, counted import bridges, forwarders, fixed public data, caller edits
+and concurrent committed Python changes accounted for **495,712 bytes**
+between gross scope and its measured net reduction of 2,865,836 bytes. Adapter
+additions receive no extra migration credit. These historical figures are
+separate from the zero-target stages and current committed totals above.
 
 | Stage | Native source | Original Python bytes / lines | Source commit |
 | --- | --- | ---: | --- |
@@ -39,7 +799,7 @@ no extra migration credit.
 | Pagefault host controller and module generation | `tests/linuxkpi/pagefault.v`, `hosttest/module.v` | 22,314 / 486 | `7764654abe4b1e7eecfe2cf1f37fc1dd45adc394` |
 | AGX firmware, fileset and PMP extraction with tests | `tools/agx-re/imageextract`, `extractionabi` | 47,310 / 1,248 | `1eb9d935609b9c7bd2e7b5f2f668dcbe612845e1` |
 | Direct kernel allocation comparison, tests and validation | `tests/alloc-bench/kernelcompare`, `compare_kernel.v`, `validate_kernel.v` | 25,002 / 478 | `5e1e3f3fc0f316ff136774faaeb2c23039a60d0b` |
-| Scalar read/store host controllers | `tests/linuxkpi/scalar_reads.v`, `scalar_store.v` | 39,169 / 841 | `98a1d2b40c86217f2589065026cb9c542162d569` |
+| Scalar read/store host controllers | `tests/linuxkpi/scalar_uaccess.v`, `scalar_store.v` | 39,169 / 841 | `98a1d2b40c86217f2589065026cb9c542162d569` |
 | Fake-G17 plan/reference encoder/source generator and tests | `tools/agx-re/g17plan`, three V entrypoints | 120,096 / 3,008 | `e7807a42eeb0d2111ba011a17462ec8b235f5c8f` |
 | Usercopy and checked-access host controllers | `tests/linuxkpi/uaccess.v`, `user_access_scope.v` | 46,230 / 1,006 | `e973e7fbb1acc808b068b74b73ea6721ef3035cc` |
 | Nocache ABI/primitive host controller | `tests/linuxkpi/nocache.v` | 26,985 / 512 | `c395bd3093a50f1a42816984d1e22dbe0626ae25` |
@@ -166,6 +926,51 @@ no extra migration credit.
 | Verified-root command and image mutation helpers | `tests/verified-root/runtimeroot` | 1,232 / 28 | `3e25cfc15b3dbdfc5e7ac6dc8796a0358d8fa6ac` |
 | Android runtime guest preparation and execution | `build-support/android/runtimevm` | 7,861 / 119 | `4f0e8797671aa73ff22e7f3a96a5241528725e6e` |
 | Musl locked build, export checks and publication | `build-support/musl/muslstage/publication.v` | 5,597 / 86 | `7035c592ec5ae7a1eaddc88a5fedba638918c524` |
+| Dota native wake-operation guest workflow | `tests/dota2/wakehost`, `wakeguest` | 7,916 / 165 | `5550eaee3aa924ee938d805220f036120d0d5363` |
+| Verified-root full fixture workflow | `tests/verified-root/runtimeroot/main.v` | 7,365 / 113 | `bf5cb1a510f9f1cb668cb0bd3964e011ef54bb29` |
+| Browser guest supervision policy | `tests/browsers/browsercore` | 5,281 / 149 | `0d5a58de60effd7d5fea4a2824ced5573530b8cf` |
+| Android ATL native-provider fixture workflow | `build-support/android/atlcontroller` | 7,037 / 102 | `440715658b2db8b7070a9160976da25f0b45ba8b` |
+| QMP input command and event policies | `desktop/tools/qmpinput` | 2,923 / 70 | `cf955d2ffbfeeb8813df125de1cafe103f92a81b` |
+| ARM PCI guest serial supervision | `tests/pci-config/pcivm/core.v` | 3,661 / 59 | `ec8726238cb898c2e711c5cb7f22dea86a151152` |
+| Allocation benchmark validation workflow | `tests/alloc-bench/benchtest` | 8,726 / 124 | `85cfcac7059569d249c136556263a399c54393da` |
+| Package-store object table and callback lifetime | `build-support/cpythonhost/package_d_cpython_package.c.v` | 10,104 / 219 | `a0ae707a325580955f427a8b3cec91b1313bcd0d` |
+| Kernel-gap ordinary object bridge | `build-support/cpythonhost/gap_d_cpython_gap.c.v` | 4,299 / 84 | `37db2e12a9e600efed40c7f12b753ae60d5face6` |
+| Sampler fixture build and execution workflow | `tests/alloc-bench/samplertest` | 5,603 / 76 | `08bd66f565841125505d202dc19c7e50207ceb4a` |
+| Android Boot object lifecycle and ordinary bindings | `build-support/cpythonhost/boot_d_cpython_boot.c.v` | 2,767 / 47 | `3db65ebbedf6543e279047a1407970bb6b6dd293` |
+| PCI ARM guest preparation | `tests/pci-config/pcivm/preparation.v` | 6,574 / 105 | `92cbbddd42234c8d4986ec34788146e4f01e78ad` |
+| iBoot alignment, ADT and boot-argument helpers | `build-support/cpythonhost/iboot_d_cpython_iboot.c.v` | 3,404 / 76 | `5fd1129ac75dbf7b992cc8d729c7fa8d12d714b8` |
+| iBoot PNG assembly | `build-support/cpythonhost/iboot_d_cpython_iboot.c.v` | 856 / 17 | `944e6aa60effcc1a60bccbd139f8d898d75b2dd9` |
+| iBoot actual QMP transport | `build-support/cpythonhost/iboot_d_cpython_iboot.c.v` | 1,170 / 32 | `791bfec2729bcce45189404afb6e3e1a524da359` |
+| iBoot guest preparation | `build-support/cpythonhost/iboot_prepare_d_cpython_iboot.c.v` | 2,569 / 48 | `9cdce31dc14ccf393592337f780230e5dc527348` |
+| Desktop measurement independent fixture controller | `build-support/cpythonhost/perftest_d_cpython_perftest.c.v` | 7,072 / 117 | `2db694f628177631e71e77e96e95339cc451e02a` |
+| iBoot monitor and report controller | `build-support/cpythonhost/iboot_monitor_d_cpython_iboot.c.v` | 3,052 / 59 | `f58d814101dac2aef225b317a595c92652699464` |
+| TLB independent host-policy generator | `tests/tlb/policy.v` | 2,290 / 48 | `ae2770a3741c1b2870b4c1a35a426cf67779da08` |
+| Android Run ordinary object bridge | `build-support/cpythonhost/run_d_cpython_android_run.c.v` | 5,540 / 126 | `8244f8fa9300ee5fca4a264fb3630dc469bceece` |
+| Dota Vulkan ordinary object and preparation policies | `build-support/cpythonhost/vulkan_d_cpython_vulkan.c.v` | 5,646 / 124 | `47ff6efd23a8127efa82a9b15e236e5241a83fd9` |
+| Mounted-disk independent host generator | `tests/mounted-disk-policy/host_generator.v` | 599 / 8 | `3ef3701d36fe2cc72f51cbe4a1555f094e508b10` |
+| Scheduler QoS independent host generator | `tests/scheduler-qos/policy.v` | 1,513 / 38 | `7361951566ba8b5a8df505ffec2a4badbacd4d94` |
+| Scheduler preemption independent host generator | `tests/scheduler-preemption/policy.v` | 540 / 15 | `451cad711d8e9b9f064b848c08b40d5ad78e6a6e` |
+| VirGL VM host controller | `tests/virtio-gpu-virgl/virglcore/core.v` | 8,674 / 207 | `acb31a0838354e1334906eefabfc3a6be9566e27` |
+| Verified-boot independent policy controller | `tests/verified-boot/boottest/policy.v` | 5,750 / 94 | `ad563b364a603076f50b0c730d5f0a944d7526b0` |
+| Apple SPI independent fixture controller | `tests/apple-spi-keyboard/run.v` | 8,462 / 107 | `9c9117b2be2951f1e2481783a5ab559033f32d55` |
+| J313 speaker independent fixture controller | `tests/apple-speakers/run.v` | 8,372 / 100 | `670f3d15b17cedc8fdcd1469677cbf17c5ddcc67` |
+| M1 Wi-Fi control independent fixture controller | `tests/m1-wifi/run-control.v` | 7,841 / 94 | `a6ebc78dc87d7abc651f4e405c362a1c5b82cfc0` |
+| Dota Vulkan supplied-object fixture bindings | `build-support/cpythonhost/vulkan_fixture_d_cpython_vulkan.c.v` | 1,360 / 21 | `f9bc4f4a2cfaa347be9729cb0b77884dd51ad9da` |
+| OpenBSD security VM host controller | `tests/openbsd-security/securitycore/core.v` | 6,494 / 154 | `7b8a9d493d4598fbb2939744fab60d368e4d358a` |
+| CPU mitigation independent fixture controller | `tests/cpu-mitigations/check-policy.v` | 1,945 / 27 | `d7133c117e2a8c3bfd183f962c2010fcd9da0974` |
+| Disk no-sync VM controller | `tests/disk-no-sync/run_native.v` | 4,447 / 102 | `1030dde029ab17fe5ec62997acb8089d851ef87b` |
+| Reboot persistence VM controller | `tests/reboot-persistence/rebootcore/core.v` | 6,314 / 136 | `08672646790fa82976fabd2fce24f85132b4192a` |
+| M1 Wi-Fi protocol independent fixture controller | `tests/m1-wifi/run-protocol.v` | 6,377 / 77 | `0364411c90ce7c26c3d824992597aa2c7e02ffc8` |
+| M1 Wi-Fi helper independent fixture controller | `tests/m1-wifi/run-helpers.v` | 5,078 / 67 | `4befc6dbf6d97184720586757ea757c8a3fc8ba8` |
+| Apple ANS media independent fixture controller | `tests/apple-ans/run.v` | 7,193 / 81 | `4bc9c76338875b21410f2fe996fa29768d5f0952` |
+| M1 platform independent fixture controller | `tests/m1-wifi/run-platform.v` | 6,827 / 72 | `8d4b4dc7a724edaa18374bf74664235d10c06dd4` |
+| Android Boot ordinary stdlib primitive dispatch | `build-support/cpythonhost/boot_stdlib_d_cpython_boot.c.v` | 2,093 / 49 | `4355c909465114002843f74ad40cfc875e41e5e1` |
+| NUMA VM host controller | `tests/numa/numacore/core.v` | 3,776 / 104 | `cc2a12bd9e798ffc8a6187de9617fc911d82cf44` |
+| Sound VM supervisor | `tests/sound/soundcore/core.v` | 2,074 / 46 | `033f6a3ed72e95bba79410c3f70c2364d3f68774` |
+| VMX host build and validation controller | `tests/hypervisor/check-vmx.v` | 4,757 / 78 | `f4c41516d642390ab1ecec15299cb5fdb1e33434` |
+| Roblox staging policy | `build-support/roblox/robloxstage/policy.v` | 3,975 / 69 | `e9f18c70d5b45f0cc1999030e6e5e211a7e5486f` |
+| Vinix allocation benchmark host runner | `tests/alloc-bench/vinixcore/core.v` | 5,491 / 93 | `f477d5efbe7c79976ff993ac52a1990d28f9aa45` |
+| N64/PS1/PS2 desktop preparation | `tests/emulator-desktop/desktopprep/policy.v` | 4,856 / 57 | `d9933b67dc233a1e7239939f999bc36879f9bb8c` |
 
 Shell entrypoints compile V executables in a private temporary directory using
 `build-support/run-v-tool.sh` and the compiler selected by `find-v.sh`. They
@@ -234,7 +1039,7 @@ GAP temporary-owner primitives and bounded Mesa digest correction receive zero
 new algorithm credit. The latter two add 635 and 708 counted Python bytes.
 
 The next eight stages add 44,917 original implementation bytes of gross scope;
-the committed Python total falls by 18,262 bytes at the current snapshot.
+the committed Python total falls by 18,262 bytes at the preceding snapshot.
 Counted adapters, retained parser/public data and simultaneous source changes
 remain included. Nine support corrections receive zero repeated port credit:
 `9e0c3ba9`, `e9435c24`, `fc57193d`, `eb815876`, `1337c4a6`, `4dc132a6`,
@@ -243,6 +1048,90 @@ remain included. Nine support corrections receive zero repeated port credit:
 retirement preserves the incoming exception context, and actual library
 traceback frames retain their original aliases. Private invocation adapter
 locals retire on failure; exact private traceback-frame layouts are not claimed.
+
+The next four ports add 27,599 original implementation bytes of gross scope;
+the committed Python total falls by another 12,978 bytes at this snapshot.
+Their own net retirement is 14,342 bytes: Wake removes 3,017, verified-root main
+7,325 and ATL 5,033, while the browser adapter adds 1,033 counted Python bytes.
+Browser fixed profiles, parser and lazy generator syntax stay counted; the
+60-byte original generator expression earns zero extra algorithm credit.
+ATL's original lazy generator likewise remains counted. Three owner/replay
+corrections (`2cb9a92f`, `3b77e847`, `8402b5b6`) add 402 counted Python bytes
+and receive zero repeated algorithm credit. Remaining simultaneous Python
+changes stay included in the measured total. The stack-storage correction
+`5333d31d` receives zero new migration credit.
+
+The following four ports add 25,414 original implementation bytes of gross
+scope. Their own counted Python reduction is 17,641 bytes: QMP removes 1,231,
+PCI supervision 2,469, benchmark validation 6,934 and the package adapter 7,007.
+The package count excludes eleven lines of retained Python unpacking, duplicate
+keyword and raising syntax. The benchmark count excludes its 495-byte existing
+V source literal. The optional CPython library foundation and separate replay,
+temporary-manager, boot-exit and stack corrections receive zero repeated
+algorithm credit. All remaining Python bindings and concurrent committed source
+changes stay in the measured total; no historical benchmark snapshot earns
+translation credit.
+
+The next two ports add 9,902 original implementation bytes of gross scope.
+Their own counted Python reduction is 4,993 bytes: the ordinary gap bridge
+removes 745 and the sampler controller 4,248. The sampler count excludes its
+282-byte existing V source literal token; the parser, imports and small syntax
+bindings remain counted Python. Concurrent committed Python changes add 214
+bytes between these two snapshots. The package-session error-slot retirement
+(`154ed797`) receives zero new algorithm credit: active binding IDs remain
+stable, finish consumes the exported per-call slots, and separately retained
+actual exception/traceback aliases retain their ownership. Historical benchmark
+snapshots remain unchanged and receive zero port credit.
+
+The next eleven stages add 40,940 bytes of active original Python algorithm
+scope. The Boot object bridge's initial 4,630-byte scope is adjusted to
+2,767 bytes/47 lines after `5ec83227` restores 1,863 bytes/42 lines of recursive
+snapshot and selection helpers to their original Python frames. Direct/contextual
+recursion thresholds and result selection remain exact. Arbitrary callbacks'
+private bridge frame and global recursion-budget contribution remain explicitly
+outside the native-boundary contract. Its combined frontend grows from 20,883
+to 21,383 bytes, a net increase of 500 bytes; that growth stays counted.
+
+The TLB generator ports 2,290 original algorithm bytes/48 lines and separately
+transfers 8,889 bytes of existing V fixture text into byte-identical V templates,
+with zero algorithm credit for that text. The full counted Python reduction is
+10,702 bytes. The desktop fixture controller's 7,072-byte scope excludes the
+retained lazy 30-byte `path.name` generator; its 117 original body-span lines
+include that partial line. Its counted adapter shrinks by 3,639 bytes. Android
+Run removes 1,330 counted bytes while recursive snapshots and result selection
+remain in their original Python frames.
+
+The fixed-name GAP correction (`77018122`), Boot allocation/exception guard
+(`f5634250`) and iBoot global-lookup/order correction (`01e83e4f`) receive zero
+new algorithm credit. They preserve finite literal identity, genuine pending
+lookup errors, checked allocation retirement and original lookup/reference
+order. Earlier actual negative controls remain recorded. All frontend bindings,
+retained syntax and concurrent committed source changes remain counted; these
+small per-stage reductions are separate from the committed graph totals.
+
+The next 24 bounded stages count selected original behavior, excluding retained
+Python syntax, loader/forwarding code and fixed compiler or guest recipe data.
+The mounted-disk, QoS, preemption and CPU controllers also transfer byte-identical
+V fixture literals with zero algorithm credit. Historical result snapshots and
+independent guest fixtures remain untouched. Gross stage credit and counted
+Python reductions remain separate: the Sound supervisor adds 370 Python bytes
+through its ownership bridge, despite translating 2,074 original behavior bytes.
+
+Roblox translates 3,975 bytes/69 lines and removes 1,468 counted Python bytes;
+its returned provenance literals receive zero credit. Emulator preparation
+translates 4,856 bytes/57 lines and removes 2,371 counted Python bytes across
+three harnesses and the shared bridge. The allocation benchmark runner translates
+5,491 bytes/93 lines and removes 2,622 counted Python bytes. Its independent
+allocator/sampler, shell expressions, lazy generator syntax and original
+TemporaryDirectory/finally owners remain intact.
+
+Finite literal/keyword allocation (`589a4629`), raw Unix paths (`deeac98c`),
+dual-stream capture/reaping (`ec1a25af`), original global lookup (`6e95bbcb`,
+`03a1eed7`), the Sound import repair (`dc8097f7`) and invoking-Python text codecs
+(`4d2b7285`) receive zero new algorithm credit. Their binding additions remain
+counted. Unrelated committed kernel and iOS changes affect the denominator;
+the language graph is measured from the explicit source revision, rather than
+attributed entirely to these Python ports. The current 0% target has not been reached.
 
 ## Validation
 
@@ -1153,6 +2042,232 @@ workloads were not weakened.
   builtin pending-expression temporaries retire before manager exit. Both cold
   installers pass. The correction adds 139 counted Python bytes.
 
+- Wake-operation policy passes 36 workflows, six raw/child, ten digest,
+  thirteen JSON, ten archive/environment, five named-local, twenty pending-call,
+  five wait-index and four ignored-return controls per profile, plus five CLI
+  cases and 200 actual original/native PTYs at exact FD baselines. Both cold
+  installers pass. Original/native prepared guests pass with the same existing
+  kernel and translator hashes; no new kernel, game or physical-device claim.
+- Verified-root main passes 62 workflows, including 39 injected error identities,
+  alongside 57 helpers, 29 lifetime cases, five CLI cases and 100 actual tamper
+  exchanges per profile. Four actual cross-architecture guest C/ext2/Merkle/archive
+  plans and both complete cold installers pass. An earlier fixture accepted a
+  positional-only mode while pathlib supplied a keyword, hiding lost branch
+  coverage. Its logs and premature commit remain recorded; corrected full gates
+  passed against the exact committed source before publication. No new kernel,
+  guest or UEFI Secure Boot claim is made.
+- Browser policy passes 115 original/native cases, twelve named/context lifetime,
+  nine tuple/marker/errno and three detached-factory controls per profile. Twenty
+  ignored EIO exceptions retire before the next wait without requiring GC.
+  Fourteen actual PTYs, 100 descriptor exchanges, process-group SIGINT and lost
+  replies after real owned forks pass. Both cold installers pass seven CLI cases
+  and two actual helpers with mode 0700. READ uses the actual rich equality and
+  WRITE the actual rich inequality; earlier order/comparison failures remain.
+  Host supervision tests do not establish a new kernel or browser rendering guest.
+- ATL controller passes 80 workflows, twenty digest/lifetime cases, 100 actual
+  digest exchanges, four spawn/EOF cases, owned SIGINT and six CLI cases per
+  profile, plus both cold installers. Real patched-provider ARM C/V links,
+  strict ARM/x86 object builds, exact independent Linux C/V goldens, ELF closure,
+  archive and SHA checks pass. The separate stack correction removes unintended
+  address-escape allocation from the unchanged native probe; generated objects
+  import no allocator. Provider allocation, frozen C oracle and every assertion
+  remain unchanged. The captured guest plan is not a fresh Vinix QEMU result.
+- Three zero-credit owner/replay corrections pass the existing package or GAP
+  suites on all profiles and both cold installers. Private owner method/manager
+  aliases retire after exit; replay locals retire after conditional traceback
+  restoration. Forty ignored-error iterations across two paths retain no actual
+  exception before the next call. Actual library frames remain intact.
+
+- QMP input passes 269 original/native policy comparisons, six lifetime, nine
+  numeric, eight loop and two factory controls per profile. Twelve actual Unix
+  socket cases include 100 exchanges with flat descriptors; CLI covers four
+  parser cases and five actual commands. Original/native owned-group SIGINT
+  pairs reap all children. Both cold installers pass three helpers at mode 0700.
+- ARM PCI supervision passes 39 policy, 22 lifetime and eighteen rich-object
+  controls, two GC/context-timeout and five CLI cases per profile; 200 real
+  Popen descriptor exchanges, TERM-to-KILL and SIGINT checks pass. Prepared
+  AArch64 QEMU checks reuse kernel hash `4e260cf9a3e055073ed2cec0e93bc6c83153c9ab314a6adaf8f624b3f9cc45d6`.
+  Host supervision does not establish a fresh kernel, SMP or physical PCI test.
+- Allocation benchmark validation passes 186 complete workflow comparisons,
+  thirteen weak-reference and sixty property/format/context-order checks per
+  profile, plus intrinsic, actual child/descriptor, EOF, SIGINT and six CLI
+  gates. Both complete cold installers pass at mode 0700. The unchanged 136
+  Linux ARM C/V sanitizer comparisons include all 64 OOM rollback cases and
+  LeakSanitizer with `detect_leaks=1`. Both macOS ABI providers build and link;
+  the original macOS unsupported LeakSanitizer failure remains preserved.
+  No fresh Vinix guest or benchmark-performance claim is made.
+- The package adapter passes 73 full workflows, twenty ownership controls,
+  twelve batches of twenty consumed errors with GC disabled, 58 actual rich
+  objects, twelve result/ID boundaries, 36 Unicode/NUL/surrogate cases and
+  eighteen independent Python-with comparisons per profile. Five hundred
+  result calls retain their exact reference baseline; 100 constructors retire,
+  twenty nested calls and 100 calls across four threads preserve handled
+  exceptions, and actual SIGINT/errors propagate. Independent review passes
+  forty rich result-key/temporary-manager lifetime comparisons per profile.
+  QMP caller controls, actual sockets and owned-group interrupts also pass
+  against the frozen library. Both cold libraries and queries build on the
+  ordinary invoking CPython, preserve descriptors and retire temporary products.
+  The failed macOS `.so` filename check led to the qualified `.dylib` correction;
+  inherited ASan child-environment failures remain recorded, followed by passing
+  explicit copied-interpreter checks with unchanged assertions.
+- The optional CPython foundation passes 57 helpers, 29 lifetimes, nested/thread
+  reference and signal cases, independent with statements, strict providers,
+  invalid-library and default-query gates. It uses actual interpreter objects
+  and public development headers; it does not claim the limited ABI. Its
+  separate temporary-manager correction passes 22 independent manager cases:
+  both special methods resolve before consumption and detached managers retire
+  before entry. The separate native replay and boot-exit corrections preserve
+  caller-owned traceback/context while releasing private replay references.
+  Foundation and replay fixes add counted Python bindings and earn no new
+  original implementation credit.
+
+- The ordinary kernel-gap bridge passes 69 legacy helpers, 31 fork and 29
+  guardian controls per profile, plus 100 actual PTY exchanges with flat
+  descriptors. Focused actual-object, lifetime, strict-provider, registration,
+  comparison, boot and close checks cover original factory lookup and release
+  order. Five hundred alias calls, thirty nested calls, 100 calls across four
+  threads and 100 GC-disabled error calls retain their baselines. Both cold
+  library/query installers pass at mode 0700. Failed earlier comparison and
+  receiver-retirement probes remain recorded; corrected final V source passes.
+- The sampler controller passes 129 build/failure, 240 main-policy, 221 rich
+  object and 251 callable-order original/native comparisons per profile.
+  Four GC-disabled saved-error controls retain the detached comprehension
+  iterator until the actual traceback is cleared. One hundred normal calls
+  retire actual temporary directories with flat descriptors; spawn/EOF, two
+  owned-group SIGINT, six no-compiler CLI, signature and Python-O controls pass.
+  Both actual cold installers pass at mode 0700 and retire their private output
+  directories. Original/native controllers each build and run both the
+  immutable C and production V fixtures under ARM/x86 macOS ASan/UBSan, with
+  original assertions intact. Byte-identical ARM artifacts also pass GCC 13
+  ASan/UBSan/LeakSanitizer on Linux with `detect_leaks=1`. Host ENOSPC interrupted
+  earlier final checks; isolated retries pass with unchanged source/binaries.
+  These checks add no fresh kernel, QEMU, hardware or performance claim.
+- The package error-slot retirement passes all prior package/QMP controls on
+  ARM, x86 and ASan, sixteen active/finished alias cases per profile and the
+  additional saved-error/path/writer lifetimes. Finishing retires the private
+  exported list slots; scalar exception and traceback aliases remain actual
+  objects. The consumed-list boundary is documented in `tools/package-sdk.md`.
+
+- Boot ordinary-object bindings pass all 27 existing client groups on ARM,
+  x86 and ASan/UBSan, with direct/contextual recursion and rich result-selection
+  controls. The later bounded guard correction adds 28 actual exception pairs
+  and six injected allocation failures per profile. Actual saved traceback and
+  incoming handled state remain observable. Both fresh cold installers pass.
+  The sampler controller also passes against the then-current 420-input Boot
+  integration snapshot on all three profiles; that integration receipt remains
+  separate from each original pinned stage.
+- PCI preparation passes its twelve groups per profile, including 212 actual
+  workflow and 344 rich writer/path comparisons, saved lifetimes, actual
+  interruption and cold installation. Previously tested guest evidence uses
+  its recorded older kernel and does not qualify a new kernel.
+- iBoot helpers pass 91 original/native pairs, rich callbacks, identity and
+  lifetime controls. PNG adds malformed/full-size bytes, CRC and saved-row
+  cases; QMP adds actual Unix-socket exchanges, pending errors and flat FDs.
+  Preparation passes 29 groups per profile with real ELF packing and ARM stub
+  assembly, parser/CLI checks, detached targets and original cleanup. The
+  subsequent global correction preserves rich key equality errors and all
+  three PHYS_BASE lookup positions. Monitor/report adds 40 groups per profile
+  and 60 paired real process/Unix-QMP workflows with exact FD baselines, saved
+  qemu/qmp lifetimes, receiver timing and BUILD_SLICE retirement. Both actual
+  cold installers pass at 0700. No fresh kernel or guest boot is claimed.
+- The desktop fixture controller passes nine groups on ARM, x86 and ASan/UBSan,
+  including all twelve original and twelve native unittest cases, real local
+  dictionary corruption/size checks and temporary-VM SIGTERM cleanup. Rich
+  formatter/comparison/target-order and saved-error controls retain the actual
+  objects; 500-call, GC-disabled and threaded controls retain their baselines.
+  Both cold installs, four CLI modes per architecture, original signatures and
+  scenario constants pass. The ASan child-launch negatives are retained; the
+  corrected copied-interpreter/runtime environment passes unchanged fixtures.
+- The TLB generator creates the same six fixture files byte for byte on all
+  profiles. Forty-one actual original-extractor comparisons, malformed UTF-8,
+  universal newlines, custom umasks and partial filesystem effects pass. The
+  unchanged original/native generated fixture assertions pass on ARM and x86,
+  and under ASan/UBSan. Actual cold CLI routes, three compiler/generator failure
+  paths and two process-group SIGINT paths per architecture retire mode-0700
+  disposable owners and reap the actual compiler children.
+- Dota Vulkan and preparation pass all eighteen original workflow cases on each
+  profile, seventeen focused groups and five additional groups, with four real
+  cold installer gates. Named local, supplied callback, finite literal, actual
+  global-lookup error and process/FD controls pass. Original recursive codec,
+  context-exit and conversion syntax remains counted Python to preserve the
+  maintained recursion thresholds. Failed earlier drafts and interrupted old
+  workflow logs remain preserved; the final complete matrices retain unchanged
+  assertions. The stage removes 960 counted Python bytes. No fresh guest/GPU
+  evidence is claimed.
+- Android Run passes eighteen groups per profile, including 239 result,
+  transport, installer, plan and actual PTY controls. Both actual cold installers
+  preserve mode 0700 and FD baselines. Twelve focused allocation failures and
+  8,400 measured table allocations/frees retain zero live tables. Actual saved
+  locals and error aliases remain owned; documented private-frame/recursion
+  and bounded OOM limits remain intact. Host checks add no fresh guest/GPU claim.
+
+- Mounted-disk, QoS, preemption and CPU generators pass ARM, Rosetta x86 and
+  ASan/UBSan controls for exact generated files, partial effects, raw paths,
+  malformed input, original fixture extraction/assertions, subprocess errors,
+  SIGINT and disposable-owner retirement. The CPU policy's unchanged original
+  and native ABI checks pass 12,288 cases per profile. Fixed fixture text has
+  zero translation credit.
+- Apple SPI, speakers, ANS and M1 protocol/platform host recipes pass complete
+  original/native command, raw-path, encoding, missing-import, CLI, FD and cold
+  installer comparisons. The tested original and native actual compilation
+  failures remain identical: existing V-to-C memdup casts block these fixture
+  builds, and the ANS x86 attempt also encounters ARM assembly. These are not
+  reported as successful fixture executions. Wi-Fi control and helper stages
+  separately execute all eleven original/native fixture bodies successfully on
+  both host architectures. None of these host results adds physical Apple or
+  Wi-Fi operation evidence.
+- OpenBSD, VirGL, NUMA, disk no-sync, reboot persistence and Sound controllers
+  pass all three host profiles with real PTYs/children, EOF, signals, incoming
+  handled errors, named/saved locals, exact FD/reference baselines and actual
+  cold installers. NUMA's clock failure and Sound's named-local retirement
+  negatives were retained and corrected before qualification. Reboot's actual
+  retained generator uses the original shared loop cell. Disk's frontend Git
+  executable mode was restored before its qualified commit. No fresh QEMU
+  boot, desktop performance measurement or audio playback is claimed.
+- The Android Boot stdlib dispatcher passes its original client groups on all
+  three profiles, actual filesystem syntax leaves, supplied callbacks, rich
+  global lookup, saved-error order, 500 repeated reference checks and both cold
+  installers. An actual saved-Path destruction-order mismatch required one
+  ordered dictionary matching the original named locals. Original archive,
+  recursive conversion and Python context/exception syntax stays counted.
+  The Dota fixture bridge adds original recursive/selection and rich-object
+  ownership checks without claiming a new rendering or guest run.
+- VMX passes controlled full build/validate workflows on all three profiles,
+  raw/surrogate paths, actual CLI/closed-stdio/CLOEXEC/FD controls, owned child
+  interruption and both five-controller cold installers. Actual original/native
+  ABI fixtures pass 7,680 cases per profile. The complete checker's unchanged
+  cross inttypes header failure is retained; no VMX entry or QEMU/kernel build
+  success follows from those host controls.
+- Roblox passes the ten unchanged filesystem fixtures and 158 supplied-object,
+  failure and teardown pairs on each profile. An actual formatting callback
+  that changes RuntimeError exposed factory-lookup ordering; the final source
+  captures the original factory first. Each profile also passes 500 ordinary
+  calls, 100 saved errors, exact reader references/finite literal identities,
+  actual CLI/closed-stdio children and real SIGINT publication rollback. Both
+  actual cold routes build and retire SDK, staging and Android controllers.
+- The allocation benchmark runner passes full controlled workflows, actual
+  USTAR payloads, supplied checksum/compiler/validation objects, detached
+  writers, retained generators, actual child/CLI/SIGINT cases and GC-disabled
+  500-call/100-saved-error/threaded ownership checks. Final qualification includes
+  the source's restored original Git mode, with all execution bytes identical
+  to its complete three-profile matrix; fresh CLI and both cold routes confirm
+  that final mode. These controls do not constitute benchmark measurements.
+- Emulator preparation passes six real filesystem/raw-path pairs, 408 supplied
+  object/fault/prior-error pairs, 42 controlled complete harness workflows and
+  eleven environment-field retirement cases per profile. The first source
+  inserted fields too early and dropped temporary values in the wrong order
+  on failure; its actual negative remains retained. The final V source evaluates
+  the complete field stack before publication and retires it in reverse order.
+  Each profile passes 500 calls, 100 saved errors, exact references/literal
+  identities/FDs, 24 actual closed-stdio children and nine CLI pairs. Both actual
+  cold routes create six mode-0700 SDK/query owners, perform 101 preparation
+  calls per harness and retire every owner at interpreter exit. Original QMP,
+  pixel/gameplay assertions, parser/context owners and deadlines are unchanged.
+  The frozen archive has one unused older Roblox frontend; all actual consumed
+  dependencies match the committed checkout, and that drift is recorded rather
+  than claiming a complete current-HEAD snapshot. No fresh emulator/guest/GPU
+  execution result is inferred from controlled host workflows.
+
 Machine-local evidence is under `/Users/alex/.cache/vinix-python-to-v/`:
 
 | Stage directory | Qualified receipt | SHA256 |
@@ -1427,6 +2542,184 @@ Machine-local evidence is under `/Users/alex/.cache/vinix-python-to-v/`:
 | `gap-owned-retirement-20261009` | `postcommit.json` | `bef9d50da20d86954c4d49331ba5d6d25f5bb5898b6a392842fd9758d8a3bf77` |
 | `package-expression-retirement-20261009` | `qualification.json` | `0da4188cbe50efb57bea68f89be44da93fba171a4d1e25320be445c931dcb313` |
 | `package-expression-retirement-20261009` | `postcommit.json` | `dc4a32ac3efef40f73b81f92432816c48ba19a5dfa3f757b770495252091bd16` |
+| `dota-wake-resume-20261009` | `qualification-v7.json` | `c04d08fd3304f9e7b8dc7a20df74bb1d8b85da5d4382925585d0996996bab752` |
+| `dota-wake-resume-20261009` | `postcommit-v7.json` | `a3b7a365065d2b20b51e3d931f90450b3882e5febdba7952c4abd5bbcac051f2` |
+| `verified-root-main-20261009` | `qualification-final-corrected2.json` | `07a8446f05b67cbd708c2d6f33dc7ad42ae1869c6804cf5ec53eda4e75ef6182` |
+| `verified-root-main-20261009` | `post-commit-corrected2.json` | `d7654f440ce278ed30923d7ab03c0ccd97041924cd99b817d241c0a14566a361` |
+| `browser-controller-20261009` | `qualification.json` | `4a7098bd22cabd6eb10d284fde22826938fee6c4bd8ac2d48fe20af65a52e122` |
+| `browser-controller-20261009` | `postcommit.json` | `c38ab8d56a1a44b7e44b7820df8f8eb41514106a353fca1508c150d9c1e7bb01` |
+| `android-atl-controller-20261009` | `qualification.json` | `e7e9bde8a18678f4f4cc2065a2c5eed903bff969b644e24f0f21b2d9af4903f5` |
+| `android-atl-controller-20261009` | `postcommit.json` | `6fa940f6fff35a7f11a2a116f4be46b85cbe97b2ae1dbd272c230698377207ac` |
+| `package-owner-retirement-20261009` | `qualification.json` | `84acd157dc373fd5280ae3b9bea87e583b631aa5d32c8b899768b9ffaf0b9a50` |
+| `package-owner-retirement-20261009` | `post-commit.json` | `261e81eabfc8aec3ed46be663b1c4910602f4fcff3f12f2fd08901f3ae42946f` |
+| `gap-owner-reference-20261009` | `qualification.json` | `28e41da1a58ab056a522e5ea37dbde321bb27f038ed8bd4fbaf9e60d017db621` |
+| `gap-owner-reference-20261009` | `post-commit.json` | `7cb8a91805e0a8075f0430df06bcf80aa8ab60c1ae2a3ae37de1ea9336564d41` |
+| `gap-replay-retirement-20261009` | `qualification.json` | `21bc501a7b1d27e259af97bd04a5d2e465acd939dccb37d73789e026474195f0` |
+| `gap-replay-retirement-20261009` | `post-commit.json` | `78b8e40ece8b4f5bb032debd9f59d7d0aa6c102dc79e5eca766c487a4a09f79a` |
+| `android-atl-stack-20261009` | `qualification.json` | `f9533e906ee919112a7d043f05b506d94b0f237b21e343625c2bd03585ba21e0` |
+| `android-atl-stack-20261009` | `postcommit.json` | `b257eb74f230c9cedc27bd8a40ac16a84ba06a205762cb7b8e2dc02066514a8e` |
+| `qmp-input-20261009` | `qualification.json` | `3853dae4e6a830f18328072ad236a488a49ac4ede0228358bf261201a9295106` |
+| `qmp-input-20261009` | `postcommit.json` | `d96e2eab8645c215242eeb7f523f6cb782c6235f054535ce45e61bedaf5d0e39` |
+| `pci-arm-controller-20261009` | `qualification-v2.json` | `ea31385cdde9adc772144fbf46f075fd6f28703fcdeef1e53859cc12e6c1c945` |
+| `pci-arm-controller-20261009` | `post-commit-v2.json` | `092e19d6a631fa217973739c37432b81f65ef2de7119b58cc9851d2ec7f1efe1` |
+| `benchmark-controller-20261009` | `qualification.json` | `11f045199f0748222ae5dbff03c817a96641709d97d555ce0d6ef8ce37b5fb32` |
+| `benchmark-controller-20261009` | `postcommit.json` | `7c39e50345950e37c786d6c4ce9351058aa55a27231618d82985f5c432bf9e4b` |
+| `package-cpython-sdk-20261009` | `qualification-final-v3.json` | `7aac6785750b83442d56b69d04e04d6885a424c09b66b2f46c5aadd9749f53bc` |
+| `package-cpython-sdk-20261009` | `post-commit-final-v3.json` | `f965e908d68e0d87b3582010f52969f060abf1e08795ae025147011108649c73` |
+| `native-replay-context-20261009` | `qualification.json` | `1344e2d7cc4b904a5d59428e98ee65a2d62e4d3bac30166c734a7f24e1fe7098` |
+| `native-replay-context-20261009` | `post-commit.json` | `fc202d896c06a6ab44e9621c0c03da3a0eac9c6f1c8c04fcf5b8ff6d0efb0397` |
+| `package-consumed-errors-20261009/final-v2` | `qualification.json` | `4f38ff6a1a1c870452a26a7b56f0cc150e2e5bf45c48bfed82855aa09a52e0a9` |
+| `package-consumed-errors-20261009/final-v2` | `post-commit.json` | `36b870f7a78b28c704fa7d7aa0010f00c1dfabc7f88ee7c7719831967fc53f0d` |
+| `cpython-helper-backend-20261009` | `qualification-final-v5.json` | `0ce34c44ad6805dbaef4d94b4f469ab47cc3ded90b64a0b59fd3d5b4bbe220f7` |
+| `cpython-helper-backend-20261009` | `post-commit-final-v5.json` | `09c78751a66d50f743818627520c17538a04c1c88c75b59a1f5e5ef8fe6863e5` |
+| `cpython-temporary-manager-20261010` | `qualification-final-corrected-v2.json` | `721061a67bf019dc4de51f5b7ac24284c93a655f9570647e5c1ba2667c0db652` |
+| `cpython-temporary-manager-20261010` | `post-commit-final-corrected-v2.json` | `8b6f71ebd8398b4c186def6010e6d2499196ba0d9f88ad191ffbb09f6bc1cc20` |
+| `android-exit-retirement-20261010` | `qualification.json` | `7925a5ede73336a55e5235fe60936fcedec7bc13df9eeeb1c7da3b6ec33cf1e8` |
+| `android-exit-retirement-20261010` | `postcommit.json` | `8e51659451ad86f7c44ca2adf6c3c273dd42010be5592f5fa4ec5a22b7eefb99` |
+| `benchmark-stack-20261009` | `qualification.json` | `a9625cc462fdc1881588d3d02288548b0b4c8c9f578939179934e99a0537f66c` |
+| `benchmark-stack-20261009` | `postcommit.json` | `24e0b2797ee4ff76cbebccd959125356234f4829572a77e3158893dd42ff5418` |
+| `benchmark-stack-20261009` | `linux-qualification.json` | `c2976879c835792ddf43e2c4fe3290b5cfe46e56774683261cfcf16a11c9dfb3` |
+| `benchmark-stack-20261009` | `post-linux.json` | `2a66be8077b2e199e4cfaf34a082dfe609419c8a6b8c381f0abfca3a8814f296` |
+| `gap-library-core-20261010` | `qualification-final-v5.json` | `47a0a6bec8414828341b43750f99c8f8c316155641ae467dff2d91a4c0536fe4` |
+| `gap-library-core-20261010` | `post-commit-final-v5.json` | `16f7a16e8e2714ace3cd0085114d7e21d5a0d1b8b4a4e4c21234c3bb1450b9b4` |
+| `sampler-controller-20261010` | `qualification-final-v7b.json` | `b35836d62af0b3c8a28404f2c1a09880371dd3d008e4232f1ccd9c6d4ab5e37e` |
+| `sampler-controller-20261010` | `post-commit-final-v7.json` | `76483f4c7bd1cd22a2d00139eebe93264c954a53ce9969f38716699cd271db39` |
+| `package-errors-finish-20261010` | `qualification-v1.json` | `9932e1ff4bf6051205d50f26fb1bce5edc5ed4b77a2217e23e448fb4cedc4cfa` |
+| `package-errors-finish-20261010` | `postcommit-v1.json` | `fac245ca2742318ce240fa08c6d07199f1cdf6668776f36fc82df3ed156ea3d0` |
+| `android-boot-object-adapter-20261010` | `qualification5.json` | `553ca4242aa9724b9eda606966548b34d75ce7647817eb8101871d53d491e1a3` |
+| `android-boot-object-adapter-20261010` | `post-commit5.json` | `1e74bd606a6c6fcb82542a34fc1776cb8c0b46a1d48b99896c0744ede1ba6050` |
+| `android-boot-object-adapter-20261010` | `agx-peer-source5.json` | `aa246e7601a16534a15da7ad8f82a65d7496e77a68b691396a1860e244e09166` |
+| `android-boot-object-adapter-20261010/sampler-integration` | `qualification.json` | `a9c4974e52db3fe9835c2b76475849124f2720d5e3dac6eeaf8f16ad3b992600` |
+| `android-boot-object-adapter-20261010/sampler-integration` | `post-integration.json` | `a127ccf8599ebc7cf0eba802d5d4791f9a5f0556823186a172aa6f55317c7fe1` |
+| `android-boot-snapshot-retirement-20261010` | `qualification5.json` | `7077f76a7b67965255b34802d7cad72357d847a0c9b940602c07d9178dec1451` |
+| `android-boot-snapshot-retirement-20261010` | `post-commit5.json` | `564716985172a4a743ecca369ec32c70aa198cd2cfc4924f441f736084d0bf9e` |
+| `android-boot-snapshot-retirement-20261010` | `agx-peer-source5.json` | `14187ea7465b2d680d1c12faee8e795d087177a7f612ce66d9880dd6e833a81b` |
+| `android-boot-allocation-guards-20261010` | `qualification6.json` | `dd467e0709b4ef8f1502cee2715ab4aa8af9f89d8f2734f4b97b9c008cb33b07` |
+| `android-boot-allocation-guards-20261010` | `post-commit6.json` | `413e86e37e0e9710dcdc2bda9c596d7710d4a3cf8619af2a7799923a930ba887` |
+| `android-boot-allocation-guards-20261010` | `agx-peer-source6.json` | `54cc52ac3fa2805a8880bd5bc40d4a26bcc392dbd8fd131c063f1d4bbc70dd9c` |
+| `pci-arm-controller-20261009` | `qualification-preparation-final-v5.json` | `a1994c183e56776a216badc253c4b019a1bc0486f504e39497d4982bf388265e` |
+| `pci-arm-controller-20261009` | `postcommit-preparation-final-v5.json` | `5b13caeb94b0fc55322df31ffd1ce9b20f0780f3f07876100d7088b6f9d8d832` |
+| `gap-fixed-name-20261010` | `qualification-final-v2.json` | `f5240c505ef077b40faa31dee931304d468b95e2de796dce7e1039bd266052f9` |
+| `gap-fixed-name-20261010` | `post-commit-final-v2.json` | `82ef93dcf98ee42fd0f7802aade82645f17837f02943e247e3e143ca963ef9fe` |
+| `gap-fixed-name-20261010` | `agx-peer-v2.json` | `cf98bf8f433bdf88ca213058cedd593d2a162e3759bed56894a79b0096ad14e9` |
+| `iboot-helpers-20261010` | `qualification-final-v4.json` | `50bfebded4a8874ed6f6909b18387a05dd4e1a7fd3ee7221061dd0bf46cdecc8` |
+| `iboot-helpers-20261010` | `post-commit-final-v4.json` | `3c93e824f4fe3d9d7d2778ffff7ee3d7ceeeef1b39bd0385dbd7fd135e2385da` |
+| `iboot-helpers-20261010` | `root-peer-v4.json` | `105c4a909318b824692263ddc0e7026ae9e3533d9723fe4cebef0c31ab2dee34` |
+| `iboot-png-20261010` | `qualification-final-v3.json` | `a04f0bfed1cb0f681afa0df4730efcb23613c8c42a9262c5fd79aa0c78c91109` |
+| `iboot-png-20261010` | `post-commit-final-v3.json` | `bb2905995ed58b8d1b2bacf7c8554541f5e938cc66decf16ce86576929504521` |
+| `iboot-png-20261010` | `root-peer-final-v3.json` | `49ef94fc8a72c88e0eb6690217b3277ee2f72c361a324a36b6110349ca31ae28` |
+| `iboot-qmp-20261010` | `qualification-final-v2.json` | `a0e66cca7f02b5e28104e70a5c11ae003769355e929dd810f8821d69c9e613a6` |
+| `iboot-qmp-20261010` | `post-commit-final-v2.json` | `6daedf48461df2f2b97fd28622c4b7508cdc0ca4f66e4bf108e6486173f0aabf` |
+| `iboot-qmp-20261010` | `root-peer-final-v2.json` | `b6bf9f949290a3001461a92e82062f2aba206faf16e9295bd4982ccd760462e0` |
+| `iboot-main-prepare-20261010` | `qualification-final-v1.json` | `e20938e3971fbf591ce37efbfccead2ecf0cb5ad37b60c373833499324aafa18` |
+| `iboot-main-prepare-20261010` | `post-commit-final-v1.json` | `2be0031268bb866ab94f74b7f11d672be1d0154ee3a5da0720230ec5b51b9e06` |
+| `iboot-main-prepare-20261010` | `root-peer-final-v1.json` | `0624417d03392e7459a3a9e3ca42df100c9ffec54da9b2ff8d93110b35938ff9` |
+| `iboot-global-lookup-20261010` | `qualification-final-v3.json` | `0b4449ccb3f7277fcaf7abcd8d1377ea103655b0af1062e9a492fa6ebfe36f78` |
+| `iboot-global-lookup-20261010` | `post-commit-v3.json` | `29b56cf1f86d64bdb7e8c8df2d67f0fd03fbc520882df7a0c2950e1770318697` |
+| `iboot-global-lookup-20261010` | `root-peer-v3.json` | `2781aa767782e53de25f5836c3b189f96902c352c2d1ddac69b9812ed48fe17d` |
+| `iboot-main-monitor-20261010` | `qualification-final-v1.json` | `f437b226131c83a56c1836a574f7e12f41331bdb79e1e769ad90bbfee2a1a8d5` |
+| `iboot-main-monitor-20261010` | `post-commit-final-v1.json` | `0e3a058ef40fffda072d80f4bb96e09c9f996f97c0e51b6314a4429266758e55` |
+| `iboot-main-monitor-20261010` | `root-peer-final-v1.json` | `21f4a2a3cb13ac9c7de7932f0a377ddd1ff0eb3d027f228b22ae4dfef72ba0e5` |
+| `desktop-perf-fixtures-20261010` | `qualification-final-v3.json` | `62b8adcd5c03a310881fbffdbf83603a7ff9164d5b83c8825831d67cd7d61c67` |
+| `desktop-perf-fixtures-20261010` | `post-commit-final-v3.json` | `b9a9e22756f49b09b5d81d3fef729cce1637975e62dfe51d550bbc23d2e008b8` |
+| `desktop-perf-fixtures-20261010` | `agx-peer-final-v3.json` | `87d3ef77bfb2bab7450922b4e5aa0d35e1fc94c0b6c91d7cccaf03bf821f0769` |
+| `android-run-object-adapter-20261010` | `qualification3.json` | `4a676c99c8c562d428833e5175f759ff152e98916485575a9e1d27c1260f89b9` |
+| `android-run-object-adapter-20261010` | `post-commit3.json` | `7976aafd127a99780d2cf53f76d547b684d06f94678e7c2b32eb2107035ad326` |
+| `vulkan-object-adapter-20261010` | `qualification-v10.json` | `295cbb8feb79014fa8e6bdaf61e21e5d714ccf3eafbd9de87673c55b328dda32` |
+| `vulkan-object-adapter-20261010` | `post-commit-v10.json` | `fe85696045c5f5725d422883da7dbce18cc0478818f91e7b329f2031360068c8` |
+| `tlb-policy-generator-20261010` | `qualification-final-v1.json` | `8e34e78b90e850f890a7b16b6f9d02eb2d93e0a966ff1d09ce79358dce847066` |
+| `tlb-policy-generator-20261010` | `post-commit-final-v1.json` | `5fd1dfe62fe0776a2a4ae4fb9776ed71f260fc8e4a030a9801bcb39675c3327d` |
+| `tlb-policy-generator-20261010` | `android-peer-final-v1.json` | `b95c72b452bd4b9da33de82e5fd4c88c93d7b38916f5983fc5ca89bd2dd353fa` |
+| `mounted-disk-host-generator-20261010` | `qualification-final-v1.json` | `2f16ad38b03b07c928636f226e07614c24a212f731e8d6fc029d6c534bbc9b3f` |
+| `mounted-disk-host-generator-20261010` | `post-commit-final-v1.json` | `fa9f7bbc7467e63715339faed2dd03b0b653f1993559e278b99dcb5c4e2b337b` |
+| `mounted-disk-host-generator-20261010` | `android-peer-final-v1.json` | `2970df5238d0a3a6aa5d102192ee37588fad1c733e08d3e899c10ebbd5a49231` |
+| `scheduler-qos-host-generator-20261010` | `qualification-final-v2.json` | `64028d7716499bb3fc2cbd52bd09c5aaab2339f487e4829452502d69d8cdac9e` |
+| `scheduler-qos-host-generator-20261010` | `post-commit-final-v2.json` | `74d9c02a2323d77b46834528824caeac243caecd8f570df7cde4fb0b5f2ea7b0` |
+| `scheduler-qos-host-generator-20261010` | `agx-qos-peer-final-v2.json` | `bda9704322f89e72e91222a43f307faf6d5060ba80ac0c092544650d14151309` |
+| `scheduler-preemption-host-generator-20261010` | `qualification-final-v2.json` | `315c3afebf828b7c1039d9d915c2490014c8a6db3fe8306783092d160c5e9156` |
+| `scheduler-preemption-host-generator-20261010` | `post-commit-final-v2.json` | `07299c9ee36fb0883f42d41c14e6e3c1224780d67f5358bd1771347828967e5a` |
+| `scheduler-preemption-host-generator-20261010` | `agx-peer-final-v2.json` | `ed9972f800f2a6c980f131804bb7ccabe710bc90b9de7528bf5c99681ffca610` |
+| `virgl-vm-controller-20261010` | `qualification5.json` | `b47f8beac7dc66bcaa4a9da8459f10b1e7aea0e3ca50f1aa428b8ce70402951e` |
+| `virgl-vm-controller-20261010` | `post-commit5.json` | `d9485075b3a9cc6bbecce4c10726e08d346e5d661fddeb97e3210e3c85b1c5d1` |
+| `virgl-vm-controller-20261010` | `agx-peer-final-v5.json` | `059bd587b50fcd91a4d98d3a8d14878edb74690ca31b6f700e615c3511c811f7` |
+| `boot-policy-fixture-20261010` | `qualification-final-v5.json` | `4afc0166b0cce5a6c37060bc770d842ae3a6b886f7966210abf841ddd39f5538` |
+| `boot-policy-fixture-20261010` | `post-commit-final-v5.json` | `1e0dc09603e43671b28cc8bba181f798ea9a53d53ba4c3d297f7a7cc0779c63f` |
+| `boot-policy-fixture-20261010` | `agx-peer-final-v5.json` | `6e95d8d3758749288934b57bcb6da936d9227ac3cfe101374eb2ebdb2aad7210` |
+| `spi-host-controller-20261010` | `qualification-final-v3.json` | `0f9ac5d6c88d643f21ff90a2b83c1660d3a81d2625023afedc87fc279785a761` |
+| `spi-host-controller-20261010` | `post-commit-final-v3.json` | `6cecf218de8f3d8e0d896d4f1c3aeb35d36ec20c0d9d370725eacbbaa9e578db` |
+| `spi-host-controller-20261010` | `root-peer-final-v3.json` | `2604a7f67f5a79f08a4222b72a20d9c1b9a239e080c094e951fa8572ea8c2acc` |
+| `speaker-host-controller-20261010` | `qualification-final-v2.json` | `c45af29bacbb428ccc182752f67c3f3d532104a775cf90a92c4a9daaf858027a` |
+| `speaker-host-controller-20261010` | `post-commit-final-v2.json` | `3d6c96140ff9b1b3c7819ba41b7057c806ba8e6dc508f045034ae57d944b855e` |
+| `speaker-host-controller-20261010` | `root-peer-final-v2.json` | `98322f2af6623c88210dd8035c8b5d650010074798e90138613e8d76a8925427` |
+| `wifi-control-host-controller-20261010` | `qualification-final-v2.json` | `9609f6ac9b4fd204c853f0317af761795fec437ad4cd62e80ed399cacb6ef386` |
+| `wifi-control-host-controller-20261010` | `post-commit-final-v2.json` | `d5e3af4c17330b75aa6e187b97ecc69507f8b8a2954f7d1d28940bf000e1bbe8` |
+| `wifi-control-host-controller-20261010` | `agx-peer-final-v2.json` | `e21c1e10e87034872ec37542d9733534a6973b02a2905eabd0c684ea013ff399` |
+| `vulkan-fixture-object-adapter-20261010` | `qualification-v3.json` | `f4b83777bb774697c76668103008e18426f9ea30809daeba5ff7f890b1590c2a` |
+| `vulkan-fixture-object-adapter-20261010` | `post-commit-v3.json` | `1207dd54a5705eddb88e50a7dd459d55eb0d19ab913d8449b133a65ed14cc1e2` |
+| `vulkan-fixture-object-adapter-20261010` | `linux-host-peer-final-v3.json` | `5cc198e2b25137e3d106931c71c7f8ae635e4b4479ef3463d16e6ad7658f35c9` |
+| `openbsd-security-controller-20261010` | `qualification-final-v2.json` | `acf899db3c06af1e72816bc99e0f218ce371057a2666b3a662deef0f3347b1a8` |
+| `openbsd-security-controller-20261010` | `postcommit-final-v2.json` | `16154c5be44ff8dcbadc4cd6dc5f84b5ba44537a75a0e2786860f2143430b0f1` |
+| `openbsd-security-controller-20261010` | `agx-peer-final-v2.json` | `6fb5409c55e33713ce9a6cf97f668aee4d19e7689aa08607ebe40d22874d03e0` |
+| `cpu-policy-host-controller-20261010` | `qualification-final-v2.json` | `f1ae65a5f35a88f8eeb30a70e687b053a5bfa2eae3fbd0fa96be55a3d7f7b385` |
+| `cpu-policy-host-controller-20261010` | `post-commit-final-v2.json` | `7add134100d283f1621480ca1d115d7a568f800f5e5cae4d1445df68db9c9fcb` |
+| `cpu-policy-host-controller-20261010` | `android-peer-final-v2.json` | `55e553ea3c4adcf79d5cb54047aefb80457fd54d4f20d5fbecff825e60d85b96` |
+| `disk-no-sync-host-controller-20261010` | `qualification-final-v2.json` | `fcfa3931ba28294f510a66c8ac1f1309f103b3bb7550f5963ed10c3cf2b7cbf8` |
+| `disk-no-sync-host-controller-20261010` | `post-commit-final-v2.json` | `319ed189597453f2be4c3d3bb0748c079f024adff88ef56ef83bef7cd0645bee` |
+| `disk-no-sync-host-controller-20261010` | `linux-host-peer-final-v2-mode.json` | `3b9cbfac7efc915240459555f1a68af456a0e868274a9f7df2b0bdcbef865260` |
+| `reboot-persistence-controller-20261010` | `qualification-final-v2.json` | `6e29ef7c5ca5b49ac5504868e1211f1086c60697d8e01009d6122c83212d363c` |
+| `reboot-persistence-controller-20261010` | `postcommit-final-v2.json` | `261e76af63f28e15c2c963455c2e5eed67061ba968733445bec478deb805d74f` |
+| `reboot-persistence-controller-20261010` | `agx-peer-final-v2.json` | `33ec50f9f6299cba640d291717dff8df04c9dfc2c62b7d97241e280db0860b07` |
+| `wifi-protocol-host-controller-20261010` | `qualification-final-v5.json` | `3ac7df7ee5eb1e454daea656fee05b887366d9704785bf9cca9770bf84707fd4` |
+| `wifi-protocol-host-controller-20261010` | `post-commit-final-v5.json` | `ce146531afeac4d8a639a3fabcc3e9023e7a9be6132093cef0d5ecd623e98151` |
+| `wifi-protocol-host-controller-20261010` | `agx-peer-final-v5.json` | `ba54ddd76677f4d85fb748298cf988308b418231f278325c3e80e465f8a2b129` |
+| `wifi-helpers-host-controller-20261010` | `qualification-final-v3.json` | `7bcadca67d53b2379abddb884551ab8a4b0df83f58ff5a5f1ceb364a7124626e` |
+| `wifi-helpers-host-controller-20261010` | `post-commit-final-v3.json` | `50e906d6a35efc7a665332f7506d12258ca6ab7309e6e341fac932c2c131b66b` |
+| `wifi-helpers-host-controller-20261010` | `root-peer-final-v3.json` | `2a500c59440e8b3c8854a91afd2c9807f691b3fdb8c90bfabf279eb1bef80189` |
+| `ans-host-controller-20261010` | `qualification-final-v9.json` | `aed9185d375692b908d9cb045f689f39be5331939b4d516ef36e59c89b8c0ca7` |
+| `ans-host-controller-20261010` | `post-commit-final-v9.json` | `88a394d12eef9f8e5f2ff6a5f252e2abdc15e97cb277744aa86a2f3ecc73bdd3` |
+| `ans-host-controller-20261010` | `root-peer-final-v9.json` | `12f6cde759c3705bc24e02179a2cb6b2b30295974b70bca08c2fd7367120af7f` |
+| `wifi-platform-host-controller-20261010` | `qualification-final-v4.json` | `6d261f072a8bee82a8e1702bf6a233a407888405df1fa00b191ec49133373cda` |
+| `wifi-platform-host-controller-20261010` | `post-commit-final-v4.json` | `000ed9a384a83ea2489401332bd5b57566a30dfed380290d612106059d98e283` |
+| `wifi-platform-host-controller-20261010` | `root-peer-final-v4.json` | `cda5121249c055c339262be9aae7524525394b784a8e142c91b1ce31bef597bd` |
+| `boot-stdlib-dispatch-20261010` | `qualification-final-v2.json` | `3151fb3f396cf1a12545281bdcba013201d136adfa587698c2395a08b5d80463` |
+| `boot-stdlib-dispatch-20261010` | `post-commit-final-v2.json` | `ec3c60e5eb666e2d968c9163949303ab2e5a05d95c4ce43163f98e71db7bf469` |
+| `boot-stdlib-dispatch-20261010` | `agx-peer-final-v2.json` | `cdd76e12e2e451df068933701559d41b39b6c0330e307877767f4f01077ab5aa` |
+| `numa-vm-host-controller-20261010` | `qualification-final-v3.json` | `0e12495ab17e9fecab9dc4b8544d2fd8f33efdba595cb94a5035168b5b38dbb3` |
+| `numa-vm-host-controller-20261010` | `post-commit-final-v3.json` | `fbeee7067211fdd33d998109b38fbb7caf6be25a6e7658e520c20c42b565ed12` |
+| `numa-vm-host-controller-20261010` | `linux-host-peer-final-v3.json` | `b636116b21db9b0835197ead4d44307f2a5e2a6d0520e9afb29238b872713572` |
+| `sound-controller-20261010` | `qualification-final-v2.json` | `ec6975cc6b453b90f24e9cd66a59b4d62df7c81115bca9c9c8722abbef5a5e64` |
+| `sound-controller-20261010` | `postcommit-final-v2.json` | `8393d48c90f65631d787da3655e3dfe8697c3c737f5f48c15781e32627f83115` |
+| `sound-controller-20261010` | `agx-peer-final-v2.json` | `ecc719b84da5636b57fd34ce568fd8173ddce845a3af821d924bdfb2b658b2f0` |
+| `vmx-host-controller-20261010` | `qualification-final-v6.json` | `b57253c49a6defcff0282551e63bed73d37b2f12435a36c1b8ad9406b62a8b40` |
+| `vmx-host-controller-20261010` | `post-commit-final-v6.json` | `b2027799e3ea5f461ddf7a30a17df3580fa245b962f20adf52e820e17a495fe4` |
+| `vmx-host-controller-20261010` | `agx-peer-final-v6.json` | `278c8fe8a6394b8bf378e4af33131bf075c828cafdc93f504e72724f007c6bc3` |
+| `roblox-stage-controller-20261010` | `qualification-final-v3.json` | `9ab7ebb121d0252868eb46b016f250ce0cd44aef9c9d916b9d57ec03c09958a1` |
+| `roblox-stage-controller-20261010` | `post-commit-final-v3.json` | `7d34a8ec5a6e484ff49e930f5f481fe5e2c35104cd678a3a46dcd5099d1a0f98` |
+| `roblox-stage-controller-20261010` | `android-peer-final-v3.json` | `268d5ba8923a937309500d91717c40aa377420dd3a423a8f4f732cfbf10957f7` |
+| `alloc-bench-vinix-controller-20261010` | `qualification-final-v2.json` | `4e0408e65688576ee57fce9ce65dba1019aef5b7744a1aa1b13709ee16bfe372` |
+| `alloc-bench-vinix-controller-20261010` | `post-commit-final-v2.json` | `815521a5e8bf93d924381a7ec50d8f291adeb42fc8bab892c2028ffc829c0d81` |
+| `alloc-bench-vinix-controller-20261010` | `linux-host-peer-final-v2.json` | `02b69ef12f745ab84da84f1f2c3fce827bc9b04ec5f946ca3e0c48fd10db4609` |
+| `emulator-desktop-preparation-20261010` | `qualification-final-v3.json` | `67575f868295bfffdf6fe6ce139ec7a7e2da8e149c6f0ec6b78a5e5294609c22` |
+| `emulator-desktop-preparation-20261010` | `post-commit-final-v3.json` | `11d3788acf178050456bd9f0c625c91bd6711c6fd7cc1c9dc203516587b0e0cf` |
+| `emulator-desktop-preparation-20261010` | `linux-host-peer-final-v3.json` | `8b8795928121ed0bdd12a41dbc6a743aab4e19138e964648189fb4dc183e67cf` |
+| `package-load-global-20261010` | `qualification-sdk-v2.json` | `c61dc9c26cf4820fae1acd4e035b4bfabc762ea6526e6cf7123ce1979da932d2` |
+| `package-load-global-20261010` | `post-commit-sdk-v2.json` | `923498acfc9f8be1919286af9f2c4c54958024c650544663c1ea77c02239cccb` |
+| `package-load-global-20261010` | `agx-peer-sdk-v2.json` | `333b219b702cceebc4b10e0f1738fae1e822a4632ea6ffddbedbf924b5ebc916` |
+| `virgl-load-global-20261010` | `qualification2.json` | `1d539762951fd44d1654920db03f43c0c13fd2af6cb4771998bf438caa482edd` |
+| `virgl-load-global-20261010` | `post-commit2.json` | `8274ac0488a1f7426bab0a583b76156e74fb31c3f3ec0156f54c89a6774926a9` |
+| `virgl-load-global-20261010` | `agx-peer-final-v2.json` | `ffd9acbef433e4b1488a27ff24d0b11d339fbe166e63810589c3a67b47075eeb` |
+| `dual-stream-capture-20261010` | `qualification-final-v1.json` | `8623cf893a97f53e3155999ac4c870d2320aaca5c989979ecffacae07643f3ba` |
+| `dual-stream-capture-20261010` | `post-commit-final-v1.json` | `97c5fac5c6a20b87ed9c356fb558558b3a60134362bbeb5f08f7b8e804686cf8` |
+| `dual-stream-capture-20261010` | `agx-peer-harness-correction.json` | `2be1e1daef6b23c9275faa28d0e810a3a92d98b3eb3297b70e0c2e0d5660d34d` |
+| `unix-generator-paths-20261010` | `qualification-final-v1.json` | `372eac1230766c128ea7296db47eb59a23711870308a78612607305b4213b945` |
+| `unix-generator-paths-20261010` | `post-commit-final-v1.json` | `c0ba21a0289ac730c642eadd0706a11447b0e328fd40ebe7f16f1c1285dc881f` |
+| `unix-generator-paths-20261010` | `agx-peer-harness-correction.json` | `456dd757cc7c4b758401850c8dd4fda93c548f4338119b3cbdc9569ced6f93c7` |
+| `nm-parent-codec-host-controllers-20261010` | `qualification-final-v1.json` | `f92625a7ab99eea0c1b69749c37ae425f6b717524e6389df63fc6deb96cc6d20` |
+| `nm-parent-codec-host-controllers-20261010` | `post-commit-final-v1.json` | `e4ec6deb6dd9a975127ef3ab96fbca401091dcc8b47143b616595da3e6f1bafa` |
+| `nm-parent-codec-host-controllers-20261010` | `root-peer-final-v1.json` | `a4a4b4757bded0937890a86c7e2ddd605a47778a2fa3d5a50fc5b3d9d39931e5` |
+| `sound-controller-20261010/loader-fix` | `qualification.json` | `f5e4e2c3055cd3c779f8d7937b18251bf28a80e0b26865ac06a47c0331511171` |
+| `sound-controller-20261010/loader-fix` | `postcommit.json` | `0ccd107b7717e92a9406284f5c991f7c38eadb8abb0439b72797d912c09c0fb0` |
+| `sound-controller-20261010/loader-fix` | `root-peer.json` | `960cec6a7007ae86ea8619fef955063c07632117e97d322aded506f23e53f1b2` |
 
 The allocation comparator's `alloc-compare-20261008/final-qualification.json`
 and `postcommit.json` bind its source, compiler, control results and exact
@@ -1447,3 +2740,772 @@ other build tooling, desktop generators and benchmark controllers.
 Keep original protocol, build profile, fixture identity, deadlines, allocation
 and lifetime behavior. Commit finished stages using only reviewed owned paths,
 then regenerate the language inventory from an explicit committed source SHA.
+
+The filesystem stage passes all eight target profiles on ARM, Rosetta x86 and
+ASan/UBSan, preserves direct power cuts, and independently checks each completed
+disk with debugfs and e2fsck. ARM read-ahead, accounting retention and all six
+sparse epochs pass on the prepared kernel. Full accounting passes its guest
+assertions but fails the final filesystem check; x86 retains existing retention,
+read-ahead and sparse timeout failures, including frozen C controls. Detailed
+evidence and limits are in [filesystem-tools.md](../build-support/native-compat-tools/filesystem-tools.md).
+
+The host policy stage passes all five workflows on ARM, Rosetta x86 and the
+ASan/UBSan controller, plus instrumented production parser/attribute models.
+It retains exact frozen C/V host differentials and fixture bytes, adds current
+non-journaled ext2 dependency stubs, and verifies timeout/EOF/SIGINT retirement,
+60 FD/PID cycles per host, failed workspace cleanup and cold native fronts.
+See [host-tests.md](../build-support/native-compat-tools/host-tests.md) for
+commands, evidence and the explicit absence of kernel-build or VMX-entry claims.
+
+The Apple/Wi-Fi command stage retires fourteen frontends and provider adapters.
+Its native CLI, private work, SIGINT/direct-child cleanup, 24 fresh entry-point
+builds and seven unit tests pass on ARM, Rosetta x86 and ASan/UBSan. Independent
+control/helper host goldens and both guest ELF builds pass. Original C and V
+control guests pass on the prepared ARM kernel; both hit the same x86 bundle
+`fclose` failure and retain the original deadline. Strict undeclared `memdup`
+fixture failures and ANS provider dependency/assembly errors remain visible.
+No fixture assertion or compiler guard was relaxed and no kernel was rebuilt.
+See [runner qualification](../tests/apple-protocols/runners.md) for evidence.
+
+The SMC/display-hotplug stage retires three Python files and the obsolete
+borrowed-object V bridge. Six native command builds, eight shared tests,
+original API/CLI producer parity, failure and SIGINT owners and cold frontends
+pass on ARM, Rosetta x86 and ASan/UBSan. Independent display-hotplug C/V host
+results match on all three profiles; original C and V static model guests pass
+on both prepared kernels. SMC retains its current strict fixture `memdup`
+failure, with all 27 verdict checks intact. No kernel was rebuilt. See
+[qualification](../tests/apple-protocols/mailbox-hotplug.md) for artifacts.
+
+The serial-tool stage retires six Python files. ARM, Rosetta x86 and
+ASan/UBSan command builds, 24 original init option combinations, SDK objects,
+actual RSP cores, process-group cancellation and cold entrypoints pass. All
+three ARM init policy guests pass for both V and original C programs; ARM
+memlock passes every group. Prepared kernels retain their churn, x86 memlock
+and real-time failures. Realtime receives no file-removal credit while its
+import callers remain. No kernel was rebuilt. See
+[qualification](../tests/native-guest-tools/serial-tools.md).
+
+The emulator-input stage retires four Python files. All three host profiles
+pass actual MIPS builds, complete N64/PS2 artifact comparisons, streamed
+download and archive guards, 27 standard-descriptor layouts and LLVM/V/make/
+curl cancellation. Fresh PCSX-ReARMed and native frontend builds and fresh
+pinned Tetrade downloads pass. The independent original make recipe produces
+the same complete PS1 archive with a shared SOURCE_DATE_EPOCH; license notices
+match exactly. N64/PS2 core builders and guest/desktop controllers remain
+pending. No Python was run or kernel rebuilt. See
+[qualification](../build-support/native-emulator-tools/README.md).
+
+The core-builder stage retires two Python commands and their obsolete borrowed-object
+controllers. All three host profiles pass worker, receipt, ordered-log, standard
+descriptor and cancellation checks. Independent original recipes reproduce all
+220 upstream objects and both ordered archives; both native frontend integrations
+pass. The N64 native host boundary and distributed source closure pass. A Linux
+ARM/glibc 2.39 worker build and run pass; the local Linux V bootstrap crashes, so
+this does not establish a native Linux compiler build. No Python was run, kernel
+rebuilt or new guest gameplay established. Guest and desktop controllers remain
+pending. See [qualification](../build-support/native-emulator-tools/core-builders.md).
+
+The emulator controller stage retires seven Python files and the unused borrowed
+preparation/QMP query. ARM, Rosetta x86 and ASan/UBSan host checks pass, including
+complete controlled desktop workflows, all 27 standard descriptor layouts and
+SIGINT during an unanswered socket command. All six cold fronts pass from /tmp.
+The three ordinary ARM emulator guest regressions pass with the unchanged guest
+workloads and frozen kernel. Historical C controls fail their status-label check;
+the actual N64 desktop boot fails the retained fixed-coordinate start-game check.
+Those failures remain recorded; actual desktop gameplay qualification is incomplete.
+No Python was run or kernel rebuilt. See [qualification and limits](../tests/emulator-desktop/controllers.md).
+
+The disk controller stage retires seven Python files and obsolete object bridges.
+ARM, Rosetta x86 and ASan/UBSan host checks pass, including the 17-epoch journal
+model, fragmented markers, owned writer retirement, read-only sparse 4 GiB export
+and complete payload checks. All seven public fronts pass cold builds from /tmp.
+Real reboot and mounted-policy guests pass on both architectures; production
+journal restart/inspection and blank 4 GiB formatter scenarios also pass on both.
+Mapped sync, syncfs and background pass on both, with private/pageout passing on
+ARM. No-sync exit and mapped retention failures remain recorded. Frozen kernels
+lack journalcut, so actual injected cuts were not requalified. No Python was run
+or kernel rebuilt. See [qualification and limits](../tests/native-disk-tools/README.md).
+
+The system controller stage retires twelve Python files and obsolete query bridges.
+ARM, Rosetta x86 and ASan/UBSan host and complete CLI checks pass, including PTY
+retirement, packet boundaries, echo shutdown, root installation and quoted QEMU
+arguments. Ninety strict guest preparations and sixteen cold public fronts pass.
+Frozen-kernel guests pass security, mount, normal/pressure paging and all eight
+securelevel cases on both architectures, plus ARM NUMA, persistent securelevel, root reboot and
+the full 768 MiB/8 GiB writeback workload. IPv6 networking and packet checks pass
+on both architectures; the original guest retention assertion still fails and
+remains a failure. Docker controller checks pass; full Docker smoke needs missing
+daemon staging. No Python was run or kernel rebuilt. See
+[qualification and limits](../tests/native-system-tools/README.md).
+
+The device controller stage retires nine Python files. ARM, Rosetta x86 and
+ASan/UBSan cold builds, independent host checks, complete CLI checks, strict guest
+SDK payloads and extracted production driver fixtures pass on all three profiles.
+Eight native fronts pass cold compilation and help or full fixture checks. Real
+frozen ARM guests pass fsync isolation, read-only VirtIO/cache/alias/raw-write
+checks, synthetic 130 MiB package ranges, sound and default PCI Linux ABI startup.
+The original fsync failure prefix and MMIO device order are preserved; initial
+port mismatches and shared-host disk failures remain recorded. The old exporter
+adapter stays for its unported game caller and receives no removal credit. No
+Python was run or kernel rebuilt. See [qualification and limits](../tests/native-system-tools/devices.md).
+
+The Dota controller stage retires eight Python files. Eighteen cold builds and
+independent host checks pass on ARM, Rosetta x86 and ASan/UBSan. Thirty complete
+controlled success/failure runs pass and retire QEMU; interrupts return 130 and
+retire their controlled guest on all three profiles. All five public fronts pass
+compilation/help checks. Real frozen ARM guests pass the paired glibc and WAKE_OP
+controls, translated V/C mapping variants and Valve library-load smoke. Lavapipe
+fixed modes pass; strict control rejection on the newer kernel remains recorded
+separately from qualification on its original frozen kernel. Game execution and
+rendering are outside this stage. No Python was run or kernel rebuilt. See
+[qualification and limits](../tests/dota2/native-controller.md).
+
+The game capture stage retires seven Python files and inline screenshot Python.
+Eighteen cold builds, host contracts and complete controlled game failure/capture
+cases pass on ARM, Rosetta x86 and ASan/UBSan. All three profiles return 130 and
+retire QEMU on interrupt. Actual NBD/QMP, image formats, eight network bridges,
+real signed QEMU copies and idempotent preparer checks pass. A real ARM game
+launch reads the export without errors and correctly reports game exit 139;
+a repeat reaches capture-only status without a launch marker. Neither verifies
+rendering. The original and updated broader emulator fixtures fail at the same
+N64 screenshot step; QMP protocol/timing/interrupt controls pass. No Python was
+run or kernel rebuilt. See [qualification and limits](../tests/dota2/native-game.md).
+
+The verified-root and boot stage retires ten Python files. Thirty cold builds,
+full host suites, genuine signature checks and native resource contracts pass
+on ARM, Rosetta x86 and ASan/UBSan. Twelve complete controlled observer runs
+and six interrupt checks retire their QEMU owners. All nine public launchers
+compile and pass help checks. Actual ARM and x86 guests pass boot artifact
+checks and all eleven production-kernel root cases; x86 additionally verifies
+temporary firmware trust and rejection of unsigned/modified loaders under
+Secure Boot. Native V edits private EDK II templates. ARM firmware enrollment
+and optional Linux veritysetup compatibility remain outside this qualification.
+No Python was run and no kernel rebuilt. See [qualification and limits](../tests/verified-boot/native-tools.md).
+
+The Minecraft stage retires six Python files, including the extensionless
+sign-in command, and packages static native fetcher/sign-in executables. ARM,
+Rosetta x86 and ASan/UBSan host suites and actual curl workflows pass, including
+six signal/descendant retirement checks. Both static guest builds and the
+existing launcher/package-manager regressions pass. Real LWJGL 3.3.3 and 3.4.1
+JARs pass independent decoded-payload and instruction checks. Actual ARM and
+x86 QEMU guests run native curl and pass full/cache/index-only/checksum
+preservation plus sign-in preflight with frozen production kernels. No Python
+is run or kernel rebuilt; live account sign-in and game rendering are not
+qualified. See [qualification and limits](../build-support/minecraft/native-tools.md).
+
+The saved allocation-campaign analysis stage retires ten Python scripts in one
+complete dependency closure, including all three preserved comparator copies,
+recomputation and negative fixture suites, and the evidence materializer.
+Every saved JSON observation/provenance value and Markdown report body matches;
+all 170 original checks plus native CLI tampering pass per campaign. All 145
+archived blobs verify and all 111 historical source records recover exactly.
+ARM, Rosetta x86 and ASan/UBSan cold builds, CLI and public-bootstrap checks,
+100-cycle descriptor measurements, SIGINT/SIGTERM and exited-leader/descendant
+retirement checks pass. The saved captures, plans, manifests and reports remain
+unchanged. No Python runs, new timing captures or kernel rebuilds are used.
+See [native analysis qualification](../tests/alloc-bench/native-reports.md).
+
+The GL-tooling stage retires four Python files. Native generation and standalone
+staged rebuilding preserve module/source hashes and target flags; maintained
+callers and cache inputs use V. All four tools build on ARM, Rosetta x86 and
+ASan/UBSan, and all independent rendering fixtures pass. The x86 sanitizer found
+an existing EGL extension pointer type mismatch, corrected with a const SDK type
+alias. One hundred native PTY lifecycles per profile keep descriptors flat;
+SIGINT/SIGTERM and exited-leader/descendant retirement checks pass. The native
+ARM Mesa image preparation and image preflight checks pass. No Python or fresh
+QEMU rendering is used; the shared package service is being ported next. See
+[GL qualification](../gl-triangle/native-tools.md).
+
+The source-tooling stage retires nine Python files. Native staging preserves
+generated content and links, including Unicode boundaries and truncation before
+transformation failure. Native package and clipboard suites, portable staging
+closures and committed presenter builds pass on ARM, Rosetta x86 and ASan/UBSan.
+Repeated uploads and command owners keep descriptors flat; real Unix QMP replies,
+blocked interrupts and descendant retirement pass. Existing package-persistence
+and live source-sync scripts pass with the native service. Interrupted uploads
+retain the previous overlay and remove their private files. The ARM X11 clipboard
+client and overlay prepare with the existing cross-toolchain. No Python, fresh
+kernel build or fresh QEMU interaction is used. Shared CPython bridges still used
+by other controllers remain counted. See [source-tool qualification](../tools/source-tools-native.md).
+
+The desktop-performance stage retires eleven Python files, including four saved
+allocation-benchmark runners and three v6 preparation drivers. Fifteen final cold
+builds and full report/controller fixtures pass on ARM, Rosetta x86 and ASan/UBSan.
+Native PTY owners keep descriptors flat; reserved-leader descendant retirement
+and blocked-QMP SIGINT/SIGTERM checks pass in all three profiles. Serial output
+continues draining under QMP backpressure. Saved drivers preserve PID/log ownership,
+stream hashes, independently inspect historical coverage and reject tampered
+results or inputs. The public host suite, shared source-tool regression and three
+materialized native entry-point builds pass. The unchanged production sampler
+cross-builds to static AArch64 ELF. Captured guest workloads/logs stay unchanged;
+no Python, fresh kernel build or fresh QEMU interaction is used. See
+[desktop-performance qualification](../tests/desktop-perf/native-tools.md).
+
+The Dictionary stage retires two Python files and replaces two embedded Python
+source-processing blocks with V. Eighteen cold builds, original data fixtures,
+utility-source and cache invalidation suites pass on ARM, Rosetta x86 and
+ASan/UBSan. Every real archive conversion matches the existing 147,306-headword
+lexicon and license exactly. Native fetch fixtures cover failure/output bounds,
+valid publication, interrupts and descendant retirement; atomic-write descriptors
+stay flat. The public preparer passes. The broader utility workflow reports
+421 passed / 21 failed / 442 total model tests; an independent reconstruction
+of the frozen procedure produces the same source and reproduces the same failures.
+Assertions remain unchanged, and later memory/IPC stages are not claimed.
+Presenter option parsing is fixed in `e8eb94f3`. No Python or fresh kernel/QEMU
+run is used. See [Dictionary qualification](../build-support/dictionary/native-tools.md).
+
+The core VM stage retires seven Python files. Nine cold builds and full host
+controller suites pass on ARM, Rosetta x86 and ARM ASan/UBSan; six public native
+fronts and CLI failure checks pass. Independent frozen marker lists, all missing
+and duplicate markers, environments, two-boot sequencing, real PTY controls,
+large output, resistant timeouts, both interrupt signals and descendant cleanup
+are checked. One hundred PTY launches per profile preserve descriptor counts.
+Saved CPU models are exercised through actual recorded launch arguments. Closing
+the terminated PTY master before the sole reap fixes a measured macOS teardown
+stall while keeping the leader identity reserved through group retirement.
+Captured evidence and guest code remain unchanged. No Python, fresh kernel build
+or fresh QEMU boot is used. See [core VM qualification](../tests/qemu-core/native-vm-tools.md).
+
+The cache/Office stage retires six Python files and the obsolete Office object
+bridge. Thirty-nine cold builds pass across ARM, Rosetta x86 and ARM ASan/UBSan,
+including final compiler-discovery checks. Native CLI/signal fixtures, tree and
+build-key suites, both original fake-toolchain workflows, four public fronts,
+public workflows and shared command regression pass. Compiler/linker recipes,
+all-job completion and submission-order failure selection remain intact. Exact
+SDK rename preserves failed destinations and removes temporary state files;
+state writes preserve descriptor counts. Interrupting two active compiler groups
+requires all descendants to disappear while prior binaries and state survive.
+Content-key bytes remain unchanged; staging/desktop/Office state explicitly
+upgrades to version 3 with native producer dependencies. No Python, fresh
+kernel build, real Office cross-build or guest boot is used. See
+[cache/Office qualification](../desktop/tools/native-cache-tools.md).
+
+The Apple boot stage retires all nine Python files in that family and its
+obsolete iBoot object bridge. Forty-eight cold builds pass on ARM, Rosetta x86
+and ARM ASan/UBSan, followed by eight public cold fronts and nine syntax checks.
+Frozen C/V boot goldens, ten binary converter cases, all 78 ABI fields, live
+IORegistry (233 matched, four skipped, zero failures), independent memory
+oracles and shared command regression pass. Eleven real Unix-socket QMP modes,
+verbose inherited streams, signals, descendant retirement, output preservation
+and flat descriptor counts pass. Explicit static fixture/reporter storage fixes
+compiler-generated allocation imports while preserving every assertion. Real
+reporter/ustar, assembly stub and private AArch64 loader builds pass. Historical
+ADT/boot/scratch/firmware/AIC bytes match completely; the capped historical
+image is compared only over its retained 1 MiB prefix. No Python, fresh kernel,
+QEMU guest or hardware boot is used. See
+[Apple host-tool qualification](../apple-boot/native-tools.md).
+
+The memory-controller stage retires both remaining Python files in that family.
+Twenty-one qualified cold builds pass on ARM, Rosetta x86 and ARM ASan/UBSan,
+with two public cold fronts. Complete independent C/V memory outputs and all
+22 large-I/O fault cases pass on every profile. Eight static target C/V
+executables pass on AArch64 and x86-64. Compiler and guest SIGINT/SIGTERM
+fixtures retire descendants; cache units and original guest-supervisor
+regression pass. A uniquely named signal callback fixes a measured compiler
+name collision when cache and guest modules are combined. Darwin disables the
+unsupported LeakSanitizer option while preserving ASan/UBSan and allocator
+import checks; Linux retains leak detection. No Python, fresh kernel, QEMU guest
+or hardware boot is used. See
+[memory controller qualification](../tests/memory/native-tools.md).
+
+The generator stage retires ten Python files. Twelve qualified cold builds
+pass on ARM, Rosetta x86 and ARM ASan/UBSan, followed by 23 public cold builds
+and ten syntax checks. Both complete 196-byte native kmod descriptors, symbol
+exports, alignment and callback relocations match the immutable C input.
+Strict benchmark workloads, source/header manifests, serial object recipes,
+compatibility aliases and the independent sampler ownership/failure assertions
+pass. Malformed metadata/object guards, CLI failures, protected state, both
+interrupts, separate compiler failure streams and temporary/descendant retirement
+pass. Public workflows include all security cores, Wine fixture mode, XInput and
+default compatibility architecture. No Python, new kernel, guest boot, Darwin
+GCC campaign or kext execution is used. See
+[native generator qualification](../tests/native-generators/README.md).
+
+The allocation stage retires 22 Python files and their obsolete object bridges.
+Thirty qualified cold V builds pass on ARM, Rosetta x86 and ARM ASan/UBSan;
+twenty public help builds and ten complete public workflows also pass. Each
+profile preserves the full 136-case immutable C/V benchmark comparison, both
+sampler fixtures, 30 controlled VM/SSH/kext workflows and twelve compiler/VM/SSH/
+kext signal cases. Real serial/QMP exchanges verify byte offsets, live log
+visibility, persistent command cursors and final stop after either signal.
+Saved drivers preserve cwd, literal paths, UTC timestamps and success/failure
+logs and exit records. Log owners preserve ordered large output and retire
+all private descendants with flat descriptors. Existing source-tool and guest
+regressions pass; eight static C/V AArch64/x86 target executables have the
+correct ELF machine and no interpreter. The excluded preboot runner preserves
+its old artifact failure. Python is not run, and no fresh kernel, guest boot,
+Darwin GCC timing campaign or kext execution is claimed. See
+[native allocation qualification](../tests/native-allocation-tools/README.md).
+
+The musl stage retires the current and saved Python stagers and their obsolete
+object bridge. Twelve final cold V builds qualify ARM, Rosetta x86 and ARM
+ASan/UBSan recipe, cache, ABI/export, atomic publication, malformed archive,
+failed retry, signal and resource cases. Both public fronts compile fresh
+and publish real caches on both targets. GNU GCC rebuilds the two pinned
+releases; static target tests link the staged archive and have no ELF
+interpreter. A private ARM build also preserves the Android accounting patch,
+its required export, retention disabled and 64 KiB load segments. Userland,
+desktop and Android callers invoke native V; their cache inputs include the
+native producer. Python is not run. Full userland/desktop builds, new kernels
+and guest allocator execution are not claimed. See
+[native musl qualification](../build-support/muslnative/README.md).
+
+The saved campaign stage retires 45 Python programs, preserving immutable
+captures, historical input pins and private-tree prerequisites. Sixty-three
+final cold builds qualify ARM, Rosetta x86 and ARM ASan/UBSan workflows,
+resume protection, signal/resource owners, strict serial evidence, readiness
+gates, packaging admission and saved desktop profiles. Every saved bootstrap
+forwards its arguments to V, with three further real public cold builds.
+Real GNU preparation covers x86 v3/v4/v6 and ARM v5/v6; both static core
+executables have exact original/diagnostic flag identity and the completed
+core ISO is independently extracted. The full object collector checks 24 real
+libc objects; the audit validates all three immutable core modes. Python is
+not executed. New kernels, fresh guest allocator execution and complete
+production desktop/userland rebuilds are not claimed. See
+[native saved campaign qualification](../tests/native-campaign-tools/README.md).
+
+The Android host stage retires 19 unchanged Python command and fixture files.
+Thirty-six final cold builds qualify ARM, x86 and ASan/UBSan, all 45 original
+runtime/boot/musl cases on each profile, seven Androidhost regressions and native
+archive, manifest, metadata and compressed APK path/link controls. Public checks
+exercise 20 fronts, eight argument guards, the three complete fixture suites
+and three real cold bootstraps. Real GNU builds verify ARM64/x86 runtime ELF
+outputs and allocation import guards; real host ASan/UBSan fixtures compare V
+with frozen original C. Inline Python in ART/Bionic/ATL builders is native too.
+No new Android application, VM boot or full native Alpine source build is
+claimed. Eight Android API/bridge/supervisor files remain unchanged while
+their other consumers are translated, including the callable bootclasspath
+API. They receive no retirement credit. See
+[native Android host qualification](../tests/native-android-tools/README.md).
+
+The Android app and Roblox stage retires eight unchanged Python files.
+Thirty-six cold V builds pass on ARM, x86 and ASan/UBSan, including all 20
+native interactive/Roblox cases and 45 existing runtime cases per profile.
+Four complete mock VM sessions per profile use real PTYs and Unix QMP sockets;
+preparation, malformed input, image pixels, archive/socket descriptor ownership
+and shared command regressions pass. Sixteen public compiler bootstraps cover
+eight fronts and native commands, fixtures and argument guards. Runtime APIs
+and desktop build preflights use V. SDK spawn headers now use their system
+prototypes with the updated V compiler. Existing legacy bridges remain for
+other consumers, including OpenGothic input; no fresh Android application,
+Vinix guest boot or full Alpine source build is claimed. See
+[native app and Roblox qualification](../tests/native-android-run/README.md).
+
+The OpenGothic stage retires six unchanged Python files, including the last
+desktop input interpreter entry and bridge. Eighteen qualified cold program/profile
+builds pass on ARM, x86 and ASan/UBSan. Full controlled build/rerun/failure recipes,
+all six joined download workers, Git/curl/tar, native archive and input controls,
+eight complete mock PTY/QMP cases per profile and real guest-agent transfers pass.
+Interrupted transfers close their remote file handles; malformed replies, failed
+constructors and archives keep descriptors flat. Ten final public bootstraps pass
+after retirement. Actual native generators and GNU ARM64 builds produce the X11
+bridge and execinfo archive. A five-second timeout fixture allows the V mock guest
+to start under load; production deadlines stay unchanged. The build caller also
+changes Linguist classification from Python to Shell, accounting for another
+169 classified Python bytes beyond the six retired programs. No fresh upstream
+engine build, real Vinix game boot or Venus performance run is claimed. See
+[native OpenGothic qualification](../tests/native-game-tools/README.md).
+
+The runtime-tools stage retires sixteen unchanged Python files. Twenty-four
+fresh program/profile builds pass on ARM, x86 and ASan/UBSan, with all eighteen
+original Vulkan staging cases and seventeen whole mock guest PTY cases per
+profile. Native Debian index/dependency/download/archive controls, kernel
+preparation and demo extraction, benchmark and capture checks, real newc and
+gzip archive extraction, Mesa/QEMU build recipes, cache damage and failed-build
+publication controls, LLVM queries and SDK cwd/descriptor checks pass. Twenty-two
+public compiler bootstraps pass before retirement; eight more pass afterward,
+including the whole staging suite and real native Debian command extraction.
+Actual native generators produce the early-client and mmap32 x86 ELF libraries.
+Darwin rejects invalid UTF-8 filenames, so filesystem surrogateescape and WTF-8
+serialization are tested independently of the real package archives. Upstream
+Mesa/Mako and QEMU configure tooling are external prerequisites; the first-party
+frontends and LLVM helper are V and do not bootstrap an interpreter environment.
+No Python or Meson is executed during qualification, and no fresh upstream
+engine/driver build or real Vinix guest boot is claimed. See
+[native runtime qualification](../tests/native-runtime-tools/README.md).
+
+The validation-tools stage retires six unchanged Python files and replaces their
+maintained host commands and guest image installations with V. Thirty-three
+fresh program/profile builds pass on ARM, x86 and ASan/UBSan. Each profile passes
+all nine original Roblox launcher cases, ten whole mock CLI HTTP cases, eight
+SIGINT/SIGTERM cases covering both host and guest frontend programs, the complete
+67-case GPU C/V comparison, DNS query/retry/Unicode/publication controls, ZIP/PBP
+validation, full-versus-legacy SDK capture bounds and repeated Xlib/descriptor
+ownership checks. Actual ARM and x86 static and dynamic musl ELF builds pass warm
+cache, corrupt-cache rebuild and failed-publication preservation controls. The
+long cache test pins its compiler executable because other sessions can rebuild
+the shared compiler. Both architectures compile the software and EGL presenters
+with the actual staged SDK qualification header. Twenty-two public help/guard
+bootstraps pass before retirement and nine whole command invocations afterward.
+All four V PSP fetchers pass real pinned archive extraction and reread controls,
+including a fresh native curl cube download. Their four original Python files
+remain while the concurrently staged iOS controller still invokes those paths;
+those prepared replacements receive no retirement credit in this stage. No
+Python, real model client or Vinix guest is executed during qualification. See
+[native validation tools](../tests/native-validation-tools/README.md).
+
+The LinuxKPI tooling stage retires thirteen unchanged Python files and translates
+the embedded Python in the host and PCI shell workflows. Thirty cold program
+profiles pass on ARM, x86 and ASan/UBSan, including thirteen real child-process
+VM cases per profile, actual four-case audit-generation tests, frozen original
+build recipe controls, literal golden comparisons, actual atomic exchange and
+unchanged C/V PCI models under GNU99/GNU11 sanitizers. Public native bootstraps
+and argument guards pass, as do the actual CPU-mask and SMP prerequisite callers.
+The full Kbuild audit reports 5/269 units passing on the recorded checkout. A real
+ARM musl host build stops at existing PrintRecord memdup generation; the controlled
+recipe tests claim no native host ELF or workload pass. No kernel source, compiler
+guard or fixture assertion was weakened. No Python or Vinix guest was executed.
+The concurrently edited compile-v-fixture.py remains and receives no retirement
+credit. See [native LinuxKPI tools](../tests/native-linuxkpi-tools/README.md).
+
+The iOS build-tools stage retires three unchanged Python files, totaling 10,889
+bytes and 213 lines. Six cold program/profile builds and native tests pass on
+ARM, x86 and ASan/UBSan. The tests cover original symbol outputs, streaming
+archive validation, ordered compiler diagnostics, checksum publication, four
+workers, source/header-qualified warm and corrupt caches, joined failures and
+old-library preservation. A real LLVM build produces 47 ARM64 objects and
+passes independent original string, mbstate and ctype ABI assertions. Public
+commands also pass real warm and corrupt-object repair controls, and stage all
+40 libraries in the recorded Mesa closure with matching bytes and metadata.
+The original symbol header and linker stub remain byte-identical except for
+the generator provenance comment. No Python or Vinix guest was executed. See
+[native iOS build tools](../build-support/ios/README.md).
+
+The GPU and random-controller stage retires seven unchanged Python files,
+totaling 23,037 bytes and 586 lines. Twelve cold host/unit builds plus six final
+CLI/recipe builds pass on ARM, x86 and ASan/UBSan. Each profile matches all
+71,944 saved original G17 policy results and passes 25 actual child-process
+cases, including QMP, PTY, large output, descendants, timeout, escalation,
+integer overflow, SIGINT/SIGTERM and exact PID/descriptor retirement. Four real
+static G17 executables per profile pass input and native boot-delegation
+checks using a controlled downstream endpoint. Public entrypoints and actual
+ARM/x86 frozen C and unchanged V host oracles also pass. The random CLI retains
+normal and signalled guest exit codes, exclusive state, isolation guards and
+merged compiler logs. No Python or Vinix guest was executed. See
+[native render test tools](../tests/native-render-tools/README.md).
+
+The launcher-helper stage retires four unchanged Python implementations,
+totaling 18,820 bytes and 419 lines, plus the Steam build script's embedded
+package and relative-link code. Fifteen final cold builds pass on ARM, x86 and
+ASan/UBSan, together with 34 exact frozen-C/V VNC traces and 13 Venus probe
+outcomes per profile. Native procfs/archive fixtures cover compressed and
+sparse files, normalized links, fractional timestamps and DEB directory
+metadata. Actual decoder processes pass large-output, failure, descendant,
+closed-stdio and SIGINT/SIGTERM checks with exact PID/descriptor retirement.
+Six real static ARM/x86 helper/model ELFs, default and custom guest-cache
+regressions, cold public entry points and GNU tar delegation also pass. No
+Python or Vinix guest was executed. See
+[native launcher tools](../tests/native-launcher-tools/README.md).
+
+The browser/control/input stage retires four unchanged Python files, totaling
+26,216 bytes and 524 lines. The maintained browser, office, Steam, Activity
+Monitor and pointer-scroll entry points invoke V directly. ARM, Rosetta x86
+and ASan/UBSan pass current cold builds, 1,280 marker combinations checked
+against frozen original profile data, 27 real controlled process cases and
+100 serial-EOF/QMP races per profile with exact PID/descriptor retirement.
+Nine real static guest ELF builds and native initramfs byte/mode checks pass,
+along with existing QMP and archive/decoder regressions and cold public fronts.
+The pointer controller retains failure logs even when final cleanup reports an
+error. No Python or Vinix guest was executed. See
+[native VM tools](../tests/native-vm-tools/README.md).
+
+The Roblox Windows stage retires two unchanged Python files, totaling 12,279
+bytes and 278 lines. `tests/roblox-windows/run` invokes V for the entire host
+workflow. Six cold ARM, Rosetta x86 and ASan/UBSan builds pass frozen original
+package/XML data, Unicode/path/cache/duplicate ZIP and pixel checks, actual
+streamed curl responses, twenty concurrent uploads and unfinished-request
+retirement. Each profile passes twelve PTY/FIFO process cases and three complete
+controlled CLI workflows, including prepared-root refresh and an empty timeout
+with exact PID/descriptor retirement. Existing native archive regressions pass.
+The deployment ZIP reader supports stored/deflated archives up to 2 GiB; other
+methods fail explicitly. Curl uses connection/stall limits in place of urllib
+socket-read timeouts. No Python, proprietary client or Vinix guest was executed.
+See [native Roblox Windows runner](../tests/roblox-windows/README.md).
+
+The stdio stage retires its unchanged 3,995-byte, 126-line Python test.
+Native V preserves all 27 standard-descriptor combinations, nested calls,
+error object identity and EOF, and checks 100 failed spawns, 500 repetitions,
+four concurrent workers with 100 calls each, actual SIGINT and exact PID/FD
+retirement on ARM, Rosetta x86 and ASan/UBSan. Raw JSON numeric tokens retain
+unsigned device/inode identities and arbitrary widths; invalid callback error
+indices are rejected. Cold test/query/value/reader builds, current stress
+requalification, existing streamed archive/reader regressions and the public
+automatic query bootstrap pass. No Python or Vinix guest was executed. See
+[native stdio tests](../tests/native-host/README.md).
+
+The Android closure stage retires two unused bindings whose maintained callers
+already use native V contexts. Twenty-four cold ARM/x86/ASanUBSan builds and
+five native suites pass, including actual PTY/QMP sessions, ten interactive
+cases and ten dispatcher help paths per profile. Fixture socket paths are
+short and canonical; retained cold builds are hash-verified before replay.
+The generic boot transport remains for unported consumers. See
+[native Android runner](../tests/native-android-run/README.md).
+
+The wallpaper stage replaces the maintained image-builder command with V.
+Nine cold ARM/x86/ASanUBSan builds pass. All ten independently captured
+JPEG/VWP pairs match byte for byte: 5,898,330 output bytes per profile. Native
+crop/resample controls, offline and partial caches, exact indexes and source
+text, malformed-cache retention, decoder retirement, streamed download cleanup
+and complete warm CLI/help/guard paths pass. A real x86 libjpeg-turbo 3.2.0
+SDK build is retained. Inputs are the pinned JPEG set; other Pillow image
+formats are outside this command. Curl connection/stall limits replace urllib
+read timeouts. See [native wallpaper tool](../desktop/tools/wallpaperhost/README.md).
+
+The ext2 host stage retires the unchanged 6,852-byte Python generator. Three
+cold host profiles and twelve direct V suite builds/runs pass all 23 unchanged
+production codec, persistence, copy and ACL test functions. Embedded V fixture
+templates match the original bytes, and every generated source hash agrees
+across profiles. Existing-directory and argument guards and the public cold
+front pass. Direct suite compilation preserves argv and avoids rebuilding a
+shared cached test driver. No kernel source or test assertion changes.
+See [native ext2 host tests](../tests/ext2-xattr/README.md).
+
+No Python or Vinix guest is executed during these three qualifications.
+
+The font closure stage retires three unchanged Python files, totaling 21,749
+bytes and 574 lines. Twenty-one cold ARM/x86/ASanUBSan builds pass all 20,672
+original glyph masks and headers across 16 faces in normal, subset-regenerating
+and native-driver workflows. The translated atlas tests retain catalog coverage,
+real source/notdef/fallback identities, line boxes, scale and terminal advances
+and distinct weights. Actual PNG previews pass; labels use baked small Roboto.
+Native ownership, malformed-font/SFNT, Unicode/numeric policy and variable font
+coverage/names/timestamps/weight/checksum controls pass. FreeType 2.13.3 and
+HarfBuzz 14.5.0 static SDKs build on ARM and x86; the public frontend also passes
+a real native cold SDK build, warm hash-qualified reuse and controlled CMake
+failure with old libraries preserved. Regenerated font table packing can differ
+while every captured glyph mask and header remains identical. SDK libraries are
+external dependencies; sanitizers instrument V. No Python or Vinix guest is
+executed. See [native font tools](../desktop/tools/fonthost/README.md).
+
+The iOS UI stage retires three unchanged Python files, totaling 17,035 bytes
+and 373 lines. Twelve cold ARM/x86/ASanUBSan builds pass the retained real
+UIKit and upstream 2048 Mach-O workflows, including all 27 calculator cases,
+resize, keyboard, 1,000 update cycles, swipes, merges and timers. Per-profile
+checks cover every truncated element prefix, Unicode, bounded nesting, 16
+duplex protocol/diagnostic/error/exit/signal cases, 100 EOF/spawn retirement
+cycles and 11 controlled logged-pipe/Unix-QMP desktop exchanges. Actual static
+AArch64 guest init builds and native USTAR byte/mode/link checks pass. Existing
+QMP/archive/reader regressions and cold public commands pass. Private owners
+retain leader identity through group cleanup and sole reap; desktop cleanup
+escalates after ten seconds. No Python or Vinix guest is executed. The retained
+host runner remains an external input; sanitizers instrument the V controller
+and fixtures. See [native iOS UI tests](../tests/native-ios-ui/README.md).
+
+A following native image-tool closure removes the two embedded Python blocks in
+`scripts/build-vinix-guest-disk.sh` and `scripts/deploy-iso.sh`. The guest image
+workflow is now V, including checked payload sizing, private sparse FAT32
+construction, original boot members and atomic publication without overwrite.
+Release sizes retain the original unit transitions and rounding. Nine cold
+ARM/x86/ASanUBSan builds pass two real FAT32 images per profile, exact member
+contents, umask, output races, missing inputs/tools, SDK errors, signal cleanup
+and public commands. No Python, guest boot, release build or publication is
+performed. These scripts were classified as Shell, so this closure receives
+zero Python-file retirement credit and leaves the recorded twelve-file count
+unchanged. See [native image tools](../build-support/imagehost/README.md).
+
+The native ext2 guest controller replaces the maintained command with V while
+preserving the concurrently edited Python source and its remaining legacy
+imports. Fifteen cold ARM/x86/ASanUBSan builds pass original C/prebuilt workflow
+controls, real static guest ELFs and V serial objects, native USTAR, ext2 ACL
+seeding and exact four-byte corruption, independent e2fsck/debugfs checks and
+13 controlled PTY/QMP process cases per profile. The unchanged default V fixture
+hits the existing generated-C `memdup` build failure; no allocator shim, fixture
+change or compiler guard relaxation is supplied. Resource checks found a real
+socket leak in the SDK failed-connect path. QMP now owns a nonblocking socket
+through connection and transfers it only on success; 100 missing/refused/cancel
+cycles and existing QMP cases keep descriptors flat. Public CLI checks pass.
+No Python, real Vinix guest or new kernel allocation result is claimed. This
+caller-preparation stage receives zero Python-file retirement credit. See
+[native ext2 controller](../tests/native-ext2-run/README.md).
+
+The native main iOS VM controller now supplies the maintained `tests/ios/run`
+command and all nine original switches. Fifteen cold ARM/x86/ASanUBSan builds
+pass all 512 option combinations, every missing/duplicated marker, exact
+universal/ARM64e/truncated image bytes, original build plans, native PSP fetches,
+copy/link/directory metadata and hard-link fallback. Each profile compiles the
+unchanged static ARM64 C init and checks eight controlled full workflows, eleven
+failure/output/signal/descendant cases, 100 failed-exec boots, 1,000 fast PTY
+exits and existing VM regressions. Cleanup stress exposed the Darwin gap between
+process-group removal and waitid exit publication; the reserved owner now waits
+within its setup deadline before accepting an exited child. Large serial output
+uses bounded overlapping marker scans without repeated whole-log copies. No
+Python or real Vinix guest is executed; native gzip headers and archive ordering
+can differ while members retain their bytes/modes/links. The independently
+staged Python bridge remains intact, so this controller receives zero
+Python-file retirement credit. See [native iOS VM controller](../tests/native-ios-run/README.md).
+
+The native CPython smoke closure retires one unchanged Python file, totaling
+9,112 bytes and 270 lines. It retains the original filesystem/process/thread/
+socket/event/positioned-I/O/resource checks, all eleven extension imports and
+100-row SQLite transaction through the CPython C API, without evaluation
+strings or first-party adapters. Nine cold ARM/x86/ASanUBSan host builds pass
+owned/borrowed/stolen/error/retired references, signed C results, method layout,
+Unicode/NUL and callback/creation-failure ownership. Six real ARM/x86 guest
+ELFs link against existing shared musl SDKs and verify their interpreter and
+source/compiler/runtime/executable receipts; all 36 required exports in both
+actual CPython libraries are verified as ELF data. Compiler failures preserve
+existing outputs and a cold public ARM build passes. No interpreter, SDK Python
+module or Vinix guest is executed, so this establishes build/ABI/model contracts
+and does not claim a new runtime pass. The original aarch64 uname check remains
+even in amd64 staging. See [native CPython smoke](../tests/native-python-smoke/README.md).
+
+The native macOS installer policy closure retires one unchanged Python adapter,
+8,147 bytes and 203 lines. Its twelve overrides retain allocation/action safety,
+38 GB macOS headroom, unique booted-container selection, aligned resize, sole
+Vinix profile, stub subtraction and compatible firmware choice. The app bundles
+the V executable, and source installations build it before preparing components.
+The verified third-party Asahi v0.9.1 framework and SDK remain external; V
+attaches native method descriptors through the C API without evaluating
+first-party Python. Fifteen cold ARM/x86/ASanUBSan builds pass policy, callback,
+reference, retired-access and existing UI/smoke suites; both actual framework
+slices expose all 40 required symbols as data. The extended shared API also
+passes nine cold smoke host builds and six real guest ELF builds. A signed thin
+app, payload byte comparison and argument guards pass. No SDK initialization,
+Python, authentication, APFS mutation, installation, shutdown or guest execution
+is claimed. Aggregate test.sh stops at existing UI formatter differences under
+this compiler; the same UI binary and policy suites run directly, preserving
+that formatter guard. See [native installer policy](../installer/macos/asahipolicy/README.md).
+
+Supplement `7f6b5f43` replaces nine embedded Python blocks in the Steam
+guest and hosted-launcher tests with V: 4,819 original body bytes and 147 lines.
+Because the containing files were Shell, this receives zero Python-file
+retirement credit. The six guest probes preserve semaphore wake/child alarm,
+eventfd and unfaulted pread, Unix epoll/recvmsg EOF, IPv4 ancillary length, empty
+ppoll timing and large shared mappings. Staging installs the real static V ELF,
+and the launcher retains its 20-second bound and original install/update/CSS
+fixtures. Six cold host builds, twelve actual static guest ELFs and six private
+RAM-only Linux SDK boots pass 360 probe checks, descriptor/path/child retirement
+and immediate mincore checks after munmap. ARM/x86/host-ASanUBSan launcher
+workflows, three real timeouts and the cold public wrapper pass. The native
+qualifier writes newc/gzip initramfs data and retains failure console output.
+No Python, actual Steam client, graphics or Vinix guest executes: these are
+reference Linux SDK behavior/resource checks, not a new Vinix kernel pass. See
+[native Steam probes](../tests/steam/syscall-probes/README.md).
+
+Supplement `7da8032f` replaces seven embedded Python readers in browser,
+LibreOffice and OBS scripts with the native surface-probe command, totaling
+5,967 original body bytes and 152 logical lines. Inline command bodies retain
+their exact bytes, without a synthetic final newline. These Shell files
+receive zero Python-file retirement credit. The V readers preserve shared
+1,000-window RGB sampling and negative slicing, damage sentinel/unsigned
+boundaries, 64-sample CRC with seed zero, XWD paint layout/grid/threshold and
+45-second deadline. OBS capture retains Display 1/MIT-SHM/RandR checks and
+restores its marker on every path, also freeing the returned XImage before
+closing its display and library. Twelve cold ARM/x86/host-ASanUBSan builds
+pass actual mapping updates, eight file sizes, 8,000 signed offset comparisons,
+external-gzip CRC golden, XWD/timed blank cases and thirty native fixture
+capture/error ownership paths. Six real dynamic-musl guest ELFs link, and
+all seven exports in the actual ARM X11 SDK are verified as data. Desktop
+staging invokes that same producer. No Python, graphical app, real X11 server
+or Vinix guest executes; this establishes reader behavior/ABI/build contracts
+without claiming a new graphics runtime pass. See
+[native surface checks](../tests/native-surface-tools/README.md).
+
+Supplement `05348143` replaces four embedded graphics-builder Python bodies
+with native V, totaling 2,037 original body bytes and 46 lines. Venus package
+preparation retains the full Mesa 25.0.5 BLAKE2b hash and all 34 Alpine pins,
+eight-worker downloads, source reuse and private library bytes/link metadata.
+Partial downloads stay private until verified; every worker retires before
+returning a failure. Asahi and Aquamarine checks use streamed native digests.
+Venus and QEMU compiler calls use the maintained native producer, and four
+obsolete staging prerequisites are removed. The Mesa generator SDK is supplied
+separately with its original version pins; the builder no longer creates a
+Python environment or invokes pip. Nine cold ARM/x86/ASanUBSan host builds pass
+27 external OpenSSL digest comparisons and 17 actual curl downloads per profile,
+cache/failure/metadata cases, actual Mesa/34-package extraction and all 145
+private library names. Six real static ARM/x86 Venus probes and three dynamic
+ARM musl VNC viewers link. No Python, Mesa generator, graphics application or
+Vinix guest executes. These Shell blocks receive zero Python-file credit. See
+[native graphics build tools](../build-support/graphics-tools/README.md).
+
+Supplement `44fb696a` closes 20 clean test/documentation callers. Kernel guest
+commands, application sandbox and security MAC wrappers now use run-native;
+execinfo uses the native module generator. Browser, Activity Monitor, desktop
+performance, font and CPython smoke instructions use their committed V entry
+points. Shell arguments and workflows compare exactly after substitution.
+Three syntax checks, both invalid-architecture exits, native runner help and
+actual unchanged execinfo runtime tests pass on ARM, Rosetta x86 and ASanUBSan;
+the execinfo checks use six cold generator-wrapper builds. No Python or new
+Vinix guest verdict is claimed. This caller closure receives zero Python-file
+retirement credit. The four concurrently edited legacy adapters and their
+import dependencies remain preserved pending coordination.
+
+Supplement `b59d1939` replaces eleven embedded Python preparation blocks with
+native V, totaling 5,448 original body bytes and 122 lines across eight shell
+callers. Desktop suites reuse native link materialization and activity/parity
+merge profiles. Clock, EXT2 mapping, private/file/paging source selection and
+the 96-byte M1 deployment fixture preserve the original text and binary
+policies. Native stat headers select the correct Darwin inode ABI under Rosetta.
+A V driver invokes all staged test files directly, retains failures and rejects
+empty selections, avoiding the shared SDK vtest architecture/cache issues.
+The security-policy fixture records current audit hooks and verifies typed
+allowed/denied events; the EXT2 host fixture models only its existing
+non-journaled transaction path and rejects unsupported journals. Fifteen cold
+ARM/x86/ASanUBSan source/test/frozen-reference builds pass exact merge comparison,
+Unicode/newline/marker/ordering/link/ELF cases, actual failed-test continuation,
+clock/security policy, EXT2 mapping, every private/file/paging combination and
+disposable M1 deployment. The committed Luna suite addition remains intact.
+No Python, full desktop UI suite, GUI application, live ESP or Vinix guest
+executes; no kernel implementation or lifetime changes. These Shell blocks
+receive zero Python-file credit. See [native source tools](../build-support/source-tools/README.md).
+
+Supplement `02c1eda7` replaces nine embedded Python helpers, totaling
+3,135 original body bytes and 61 lines across five Shell callers. Four native
+Darwin signal validators retain all thirteen modes, negative exit values, stderr
+markers and labels. The iOS example builders use a native plist/resource merge
+and ZIP encoder with sorted members, file-link bytes, local DOS timestamps,
+Unix modes, CRCs and Unicode names. CPython include/version queries read SDK
+headers, executable links and venv configuration without launching an interpreter;
+Apple system launchers select the active developer SDK. Eighteen final cold V
+builds and twelve native ARM C/C++ reference builds pass across ARM, Rosetta x86
+and ARM ASanUBSan controllers. Original source checks, SDK/error/ambiguity/venv,
+pinned plist/resource and archive policies pass. Actual signed Calculator and
+2048 Mach-O bundles and both IPA archives build and verify on ARM. The x86
+Darwin overflow reference separately raises SIGILL and fails the original
+SIGTRAP oracle; the oracle stays unchanged, and the x86 controller qualifies
+against native ARM reference children. Classic ZIP limits are explicit, with
+no ZIP64 claim. No Python, interpreter initialization, Security/Keychain or
+credential fixture, Blender build, UI app or Vinix guest executes. Pending
+Python/index edits remain untouched; these Shell blocks receive zero Python-file
+credit. See [native host helpers](../build-support/source-tools/README.md).
+
+Supplement `ddb80a66` replaces two embedded Python bodies in the ISO
+boot tester and KekVM CMake helper, totaling 671 bytes and 20 lines. The native
+QMP frontend retains full JSON objects and arbitrary-sized integers, strict UTF-8
+greetings, ignored capability errors, asynchronous events, first terminal replies
+without ID correlation, default/empty/Unicode error output and text/null/bool/
+integer exit policies. It compiles once before any VM or input deadline starts;
+private adjacent staging preserves the old executable on compiler failure. The
+guest helper keeps strict UTF-8/universal newlines and the prefix before the first
+execinfo marker. Its producer builds static AArch64/Linux, verifies ELF machine,
+interpreter absence and 16 KiB segment congruence, and delivers the tool through
+the read-only share. Twenty-seven final cold host builds pass across ARM, Rosetta
+x86 and ARM ASanUBSan, with real Unix-socket/installed-CLI/event/error/UTF-8/EOF/
+deadline/SIGINT/SIGTERM checks, 600 missing-path retirement cases and the existing
+900 failed/cancelled connection cases. Existing typed QMP/source/host regressions,
+CMake marker/newline/error cases, old-output preservation and three static guest
+ELF builds pass. Final fixtures bound accepts and synchronize signals/deadlines
+after protocol checkpoints; production deadlines stay unchanged. Nonstandard
+JSON and other error-description types are outside the native contract.
+No Python, SDK interpreter initialization, target ELF, guest, ISO boot or GUI app
+executes. Pending Python/index edits remain untouched; these Shell blocks receive
+zero Python-file credit. See [native QMP/source helpers](../build-support/source-tools/README.md).
+
+Supplement `84b7ae2e` moves the developer-tools fcntl import probe
+into the native V CPython C-API controller and stages it with the overlay.
+The original success label remains; module/error references retire before
+finalization, with import/interrupt/finalization statuses checked by the native
+model. The 52-byte one-line embedded body receives zero Python-file credit.
+QEMU tomli and VirGL Meson/PyYAML environment/package bootstrap callers now
+use V prerequisite checks for separately provisioned upstream generator SDKs.
+QEMU retains tomli 2.2.1; VirGL retains its unpinned requirements. The V checker
+reads declared metadata and module paths without launching an interpreter.
+Missing SDKs fail before downloading or patching sources. This changes setup
+workflow: external SDK provisioning is required; metadata does not prove
+importability. Eighteen final cold host builds pass across ARM, Rosetta x86
+and ARM ASanUBSan, along with six real musl guest ELF builds, runtime export
+checks and compiler-failure preservation. Native SDK fixtures cover symlinked
+executables, spaces/Unicode, version mismatch, UTF-8, duplicate distributions,
+missing modules, alias directories and ambiguous layouts. No interpreter,
+upstream generator, target ELF or Vinix guest executes. Concurrent legacy
+Python/index edits remain untouched. See [generator SDK prerequisites](../build-support/generatorsdk/README.md).

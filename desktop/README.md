@@ -1,16 +1,18 @@
 # vinix-desktop
 
 A small desktop environment for Vinix, written in V and built on
-[ui2](https://github.com/vlang/ui2)'s declarative element tree.
+[ui](https://github.com/vlang/ui)'s declarative element tree.
 
 ![The desktop running under QEMU](screenshot.png)
 
 It maps `/dev/fb0`, reads the pointer from `/dev/pointer` and the keyboard from
 its controlling terminal, and composes every frame itself without a display
-server or toolkit underneath it. The normal binary is entirely software. An
-M1 image that contains the Asahi Mesa runtime also carries a GPU-enabled binary
-which uses AGX to present that canvas when `/dev/dri/renderD128`
-exists, with an automatic fallback to the static software binary.
+server or toolkit underneath it. It draws and presents through gfx, Vinix's
+own graphics API ([gfx/README.md](../gfx/README.md)), on the GPU of an M1 and on
+the CPU elsewhere: one static executable on every machine, with no Mesa, EGL or
+LLVM in it. An image with Mesa also has `vinix-desktop-mesa`, the same desktop
+drawing through Mesa, which the ordinary one becomes when Settings asks for it
+([Graphics](SETTINGS.md#graphics)).
 
 The app-by-app comparison with macOS, implemented utility improvements and
 the proposed missing utility applications are in [UTILITIES.md](UTILITIES.md).
@@ -20,10 +22,16 @@ or installable integrations.
 The window-management comparison with macOS and Windows, implemented gestures
 and prioritized remaining gaps are in [WINDOW_EXPERIENCE.md](WINDOW_EXPERIENCE.md).
 
+Configurable workspaces, display recovery, session restoration, notifications,
+supervised services, shared dialogs, clipboard exchange and system Settings are
+documented in [SESSION.md](SESSION.md).
+
 What it does:
 
-- a wallpaper, and a taskbar with Start, open windows, the desktop build date
-  and time, and a clock in its bottom-right status area
+- a wallpaper, and a taskbar with Start, open windows and a clock in its
+  bottom-right status area. The default Vinix theme uses a compact 32-pixel bar
+  with app icons beside window titles, a single-line clock with the date on
+  hover, and the desktop build date and time at the wallpaper's top right
 - a **Windows 7-style taskbar**: pinned and running buttons that can be
   dragged into a new order, hover thumbnails with a window picker for grouped
   buttons, Aero Peek, a Show Desktop corner (also Super+D), Jump Lists with
@@ -31,10 +39,20 @@ What it does:
   network, battery, display and Capture icons and an overflow panel, and
   progress bars, badges and attention flashes on buttons
 - windows with a title bar, a close, a maximise/restore and a minimise button
+- a **Windows 7 Aero theme**: glass window frames that blur and tint what is
+  behind them, the caption buttons hanging from the top edge with a red close
+  on the focused window, a glass taskbar and Start menu, and Windows 7's
+  sixteen glass colours
+- a **Windows XP theme**: Luna's blue title bars with round upper corners and
+  white bold titles, three square caption buttons with a red close, a blue
+  frame, the blue taskbar with the green Start button in its corner, Quick
+  Launch icons, raised window buttons and a small plain clock, and Windows
+  XP's Start menu: the user in a blue header, programs in a white column,
+  places in a pale blue one, and the session buttons in a blue foot
 - dragging a window by its title bar, with top-edge maximize, side halves,
   corner quarters and a translucent placement preview; shake the title bar to
   hide other windows on its workspace, and shake again to restore them
-- four workspaces with a taskbar pager, isolated focus/task lists and
+- one to sixteen configurable workspaces with a taskbar pager, isolated focus/task lists and
   Super+1..4 switching (Super+Shift+1..4 moves the focused window)
 - Linux-style Super+Arrow keyboard tiling into halves and quarters, with
   Super+Up/Down maximizing, restoring and minimizing windows
@@ -49,10 +67,11 @@ What it does:
   maximize/restore, arrangement, workspace migration and close
 - a **V Start button** and Windows 7-style two-column Start menu, with pinned
   and recently used programs, their recent items, Recent Items, All Programs,
-  type-to-search, readable paged program/search rows, system links and a
-  session button
-- **shortcuts down the left edge of the wallpaper**, and matching Start-menu
-  entries, for every application the desktop can open
+  type-to-search, readable paged program/search rows, system links and the
+  session buttons: Shut down, Restart and, where the kernel can, Sleep
+- **shortcuts down the left edge of the wallpaper** for installed applications;
+  optional apps appear once installed, without leaving gaps or losing the saved
+  shortcut order. The Start menu also includes the optional application catalog
 - a **file browser** over the real filesystem: directories first, sizes, and a
   way back up
 - an **activity monitor** with searchable process lists, owner/application/
@@ -81,6 +100,10 @@ What it does:
   text/leading-level filtering and matching-row export
 - **System Information**, current hardware, storage and installed-package
   reports with localized search, refresh and export
+- **Software**, signed application catalog search, publisher/license/permission
+  review, transactional install/uninstall, updates, rollback, reviewed offline
+  catalog/deployment-lock export and failure output;
+  see [application distribution and remaining release qualification](../docs/application-distribution.md)
 - **Archive Utility**, TAR browsing, creation and safe whole/selected extraction
   with progress/cancel
 - **Disk Utility**, read-only block-device and mounted-volume inspection
@@ -101,15 +124,28 @@ What it does:
 - optional **OBS Studio** (`pkg install obs-studio`), hosted in a private X11
   window with a second screen that receives the native compositor image
 - a **settings application**: window button side, taskbar style, theme,
-  wallpaper, display, battery, experimental M1 Wi-Fi controls and localized
-  control search
-- **native ui2 applications**: every Files, Calculator, Terminal, Settings and
+  wallpaper, display, battery, power (idle timeouts, lid and performance
+  profile), experimental M1 Wi-Fi controls and localized control search
+- an **idle timer**: the display turns off and the machine sleeps after the
+  times chosen in Settings, and the input that wakes the display is swallowed;
+  both are off until a time is chosen
+- **native ui applications**: every Files, Calculator, Terminal, Settings and
   utility window is backed by its own OS process, PID and memory accounting
 - a **first-run app picker** shown right after the user is created, offering
-  Firefox, Chromium, VOffice and Minecraft; the chosen apps install in a
-  Terminal window through `pkg`
+  browsers, productivity tools, development tools, communication apps, creation,
+  media, games and runtimes on one scrollable page with category headings and three
+  columns (two or one on narrower screens); the chosen apps install in a
+  Terminal window through `pkg`. Every offered app is selectable: when the
+  configured Alpine repositories lack VSCodium, Zed, Discord, Slack, Spotify or
+  Steam, setup downloads the official Linux release on demand, with a private
+  Debian library tree and x86 translation where needed. Stable Alpine images
+  keep their existing repositories. The desktop release ISOs include Steam
+  and its runtime. Steam updates itself from Valve on first launch.
+  **iOS** allows running iOS apps and games;
+  setup installs the optional native ARM64 runner, or builds it from official
+  Vinix sources with the image's V toolchain when the payload is absent
 - optional **VOffice Writer and Calc** (`pkg install voffice`), downloaded from
-  the VOffice releases and running as native ui2 clients inside ordinary Vinix
+  the VOffice releases and running as native ui clients inside ordinary Vinix
   windows
 - a **VT-compatible built-in terminal** with a real PTY, alternate-screen and
   cursor-addressed rendering for editing files in the preinstalled Vim, plus
@@ -124,6 +160,14 @@ What it does:
 - native **Blender**: a Vinix GHOST backend renders with surfaceless EGL and
   publishes directly into a compositor-owned Vinix window, with no Xorg or
   Wayland server in the path
+- **Vendetta** is included in the amd64 and arm64 desktop ISO builds and in the
+  compact arm64 images deployed to M1 Macs. Open it from Start or run
+  `vendetta /path/to/video` in Terminal. Its native window
+  backend sends OpenGL frames and receives input over the Vinix framebuffer
+  protocol. Full local desktop builds include it with `--with-vendetta`.
+- **framebuffer windows for any language**: request a shared XRGB pixel buffer
+  over a Unix socket and wait on that descriptor for input, resize, focus, close,
+  and frame acknowledgements; see [the protocol and client](FRAMEBUFFER.md)
 - **Cmd/Super+Tab and Alt+Tab**, which switch windows on the current workspace
   on a tap and show them in the middle of the screen when held; Shift reverses
 
@@ -150,7 +194,7 @@ typing any word with a q in it drop the user back to the console.
 ## How it fits together
 
     main.v         the event loop: poll input, rebuild, render, present
-    wm.v           the window manager — window list, the ui2 tree, hit routing
+    wm.v           the window manager — window list, the ui tree, hit routing
     window.v       the Window model and the pages windows show
     workspace.v    four virtual desktops, focus and window migration
     window_shortcuts.v  Super-key tiling and workspace shortcuts
@@ -175,7 +219,7 @@ typing any word with a q in it drop the user back to the console.
     calculator_app.v / calculator_programmer*.v / calculator_random.c.v
                       arithmetic modes, memory, history and random operands
     terminal_selection.v  text/word/physical-row/block selection and Copy/Cmd-C handling
-    capture.v      the ui2 capture app, PNG encoder and AVI recorder
+    capture.v      the ui capture app, PNG encoder and AVI recorder
     preview_app*.v  the standalone image viewer and export model
     console_app*.v / console_severity.v
                        bounded log snapshots, text/level filtering and tail following
@@ -201,49 +245,68 @@ typing any word with a q in it drop the user back to the console.
     notification_area.c.v  the tray: network, battery, display and Capture
     settings.v     preferences shared by the desktop and Settings application
     settings_app.v the settings application
+    settings_sidebar.v its scrolling categories and their icons
     settings_wifi.v the Wi-Fi pane: radio control, scan and network list
+    settings_power.v the Power pane: idle timeouts, lid action, profile
+    idle_timer.v   the idle timer's state machine, with no clock of its own
+    idle_wm.v      the compositor's side of it: display off and on, and Sleep
     wallpaper.v    loading and scaling a wallpaper photograph
     backlight_client.v / battery_client.v / wifi_client.v  V device clients
+    power_client.v the kernel's power files in /sys: sleep, lid and profile
     platform.c.v   V POSIX bindings, terminal state, mmap, clocks and directories
-    render.v       a ui2 backend that draws an element tree into a framebuffer
-    canvas.v       the software renderer: spans, rounded rects, clipping, blend
+    render.v       a ui backend that draws an element tree into a framebuffer
+    canvas.v       the renderer: spans, rounded rects, clipping, blend
+    canvas_gfx.v   the gfx command buffer the canvas draws through; scenes recorded for a GPU
+    renderer.v     what draws: gfx on the GPU, Mesa or the CPU, and what to do when one fails
     font.v         text, from the coverage atlases in font_data.v
-    framebuffer.v  /dev/fb0: geometry over ioctl, pixels over mmap
-    gpu_present.v / gpucore/core.v  optional M1 EGL/GLES presenter
+    framebuffer.v  /dev/fb0: geometry over ioctl, pixels over mmap, frames by gfx copy
+    gpu_present.v / gpucore/core.v  console mode switch and startup trace
     execinfocore/core.v  GCC-unwinder API for panic backtraces
     input.v        /dev/pointer, and the terminal in raw mode
     clock.v        CLOCK_REALTIME and the calendar arithmetic on top of it
     theme.v        every colour and measurement in one place
+    glass.v        Aero glass for the Windows 7 theme: blur, tint, caption buttons
+    luna.v         Luna for the Windows XP theme: blue title bars, frame, taskbar
+    start_menu_luna.v  the Start menu as Windows XP lays it out
+    taskbar_luna.v     the taskbar's buttons, Quick Launch and clock as Windows XP has them
 
 The interesting part is the split between `wm.v` and `render.v`. The window
-manager never draws: it describes the whole screen as a `ui2.Element` tree —
+manager never draws: it describes the whole screen as a `ui.Element` tree —
 views, labels and buttons with frames, box styles and text styles — and hands
 that to the renderer. The renderer paints the tree and, in the same walk,
 records every clickable and draggable element's absolute rectangle. Clicks are
 routed by hit-testing those records. So what is on screen and what responds to
 the pointer come from one description and cannot drift apart.
 
-ui2's element tree is platform independent, which is what makes this possible:
-the target has no `gg` or Sokol, so `-d ui2_headless` compiles ui2's
+ui's element tree is platform independent, which is what makes this possible:
+the target has no `gg` or Sokol, so `-d ui_headless` compiles ui's
 declarative core without its renderer, and this program supplies the renderer
-instead. The optional EGL path is a presenter around that renderer rather than
-a replacement for its element-tree rasterizer.
+instead. Its rectangles, image patches, glyphs and window surfaces are recorded
+into gfx command buffers; rounded corners and shadows are still computed a
+pixel at a time, and recorded as small images when a GPU draws.
 
-Two conventions extend ui2 for this backend, both documented at the top of
+Two conventions extend ui for this backend, both documented at the top of
 `render.v`: an `image_path` of `builtin:<name>` draws a vector glyph the
-renderer carries itself, while `asset:<name>` draws one of the bundled,
-official 512px QOI app icons; and a rounded view at the top level of the tree
-is a floating surface, so it gets a drop shadow and a hairline edge. The
-Firefox, Chromium, and Blender sources are recorded in
-[`assets/SOURCES.md`](assets/SOURCES.md).
+renderer carries itself, while `asset:<name>` draws one of the bundled 512px
+QOI app icons; and a rounded view at the top level of the tree is a floating
+surface, so it gets a drop shadow and a hairline edge. The icons' sources are
+recorded in [`assets/SOURCES.md`](assets/SOURCES.md).
 
-## Native ui2 applications
+Vinix's own applications' icons are objects in one style, after the supplied
+Terminal and Files artwork: solid shapes in the desktop's blue, white and steel
+with green, cyan and orange accents, lit from above and resting on a soft
+shadow. Those without supplied artwork are drawn
+in that style by `tools/genicons.v` (`v run desktop/tools/genicons.v`), which
+writes them to `assets/` like the rest. It draws the icons of Settings'
+categories too, as smaller images: they are only shown in Settings.
 
-A ui2 application normally calls `run_vml`, which opens a platform window and
+## Native ui applications
+
+A ui application normally calls `run_vml`, which opens a platform window and
 blocks until it closes. Here the desktop *is* the window system, but the app is
 still a separate process. The compositor starts `vinix-files`,
 `vinix-calculator`, `vinix-terminal`, and the other installed app names with
-two private pipes. The app builds a ui2 element tree and sends the
+two private pipes. The app builds a ui element tree and sends the
 renderer-relevant fields to the compositor; click actions and keyboard input
 travel back over the request pipe. Because the compositor supplies the content
 size, an app re-lays-out when its window is resized or maximised.
@@ -262,11 +325,30 @@ Vinix's own app names are relative symlinks to one static multicall executable.
 Each native app has its own address space, and Vinix records the per-app exec
 path as its process name. Consequently `/dev/processes` reports truthful CPU
 and mapped-memory values for every app. The build uses `VINIX_UI2_SOURCE` when
-set, otherwise a sibling `../ui2` checkout when present, and finally
-`third_party/ui2`.
+set, otherwise a sibling `../ui` checkout when present, and finally
+`third_party/ui`.
+
+The background services are separate static V executables:
+`vinix-session` owns session policy, notifications and service state;
+`vinix-timesync` synchronizes the system clock; and `vinix-service-runner`
+supervises each service and stops its process group when its broker lease closes.
+They share the `sessionipc` and `sessioncore` modules and contain no ui,
+compositor, fonts or application artwork. ARM64 and x86-64 image builds compile
+and install all three. The desktop's older `--session-services` and
+`--time-service` commands exec the corresponding helper for compatibility;
+saved built-in clock service records migrate while preserving their policy.
+The session helper now requires the compositor's private inherited control
+socket; a public `attach` or a PID argument cannot grant administrative access.
+
+Run `V=/path/to/v v run desktop/tools/test-services.v` for the standalone
+authorization, persistence, restart, crash-cleanup and allocation checks.
+`v run desktop/tools/build-services.v --arch=arm64|amd64 --sysroot=DIR --output=DIR`
+cross-builds the helpers independently of the desktop. Native tests can select
+their helper directory with `VINIX_SESSION_BIN_DIR`; installed sessions use
+`/usr/bin`.
 
 VOffice is not built with the image. `../scripts/build-voffice-aarch64.sh` uses
-`tools/build_voffice.py` and `tools/ui2_vinix_backend.v` to cross-compile
+`tools/build_voffice` and `tools/ui2_vinix_backend.v` to cross-compile
 Writer and Calc as static musl applications from `VINIX_OFFICE_SOURCE`, a
 sibling `../office`, or `third_party/office`. It packages both executables with
 VOffice's translations and ribbon PNGs as `VOffice-vinix-aarch64.tar.gz` plus a `.sha256`,
@@ -279,12 +361,15 @@ second window system or image service at runtime.
 The compositor passes standalone apps their protocol pipes as
 `VINIX_REQUEST_FD` and `VINIX_RESPONSE_FD` environment variables, leaving
 their command line free for document paths.
+The hosted ui backend sends the title passed to `ui.run_window` in its
+startup reply. The compositor uses it in window chrome and previews. The
+catalog supplies the launcher identity and the fallback for older clients.
 
 The compositor keeps a content-keyed binary in the persistent
 `build-aarch64-desktop-apps/` cache, outside the disposable compositor and
 initramfs workspace in `build/`. An unchanged deployment reuses it without
 invoking the compiler, even after `build/` has been cleaned. Changes to the
-desktop source, ui2, compiler or sysroot invalidate the binary. It is replaced
+desktop source, ui, compiler or sysroot invalidate the binary. It is replaced
 only after a successful compile and link, so an interrupted rebuild does not
 destroy the last complete cache entry. Set `VINIX_AARCH64_APP_CACHE` when CI or
 an isolated build needs a different cache root.
@@ -296,6 +381,54 @@ both. It is a standalone display client using the same pipe protocol as
 VOffice. See [iOS compatibility](../docs/ios.md) for the supported subset and
 QEMU tests.
 
+First boot offers optional software in Browsers, Productivity, Development,
+Communication, Creation, Media, Games, and Runtimes on one scrollable page.
+Productivity contains VOffice, KeePassXC and LibreOffice.
+Creation contains Blender and OBS Studio; Media contains VLC, mpv and Spotify.
+Choices remain selected when scrolling. Arrows or Tab move between apps, Space
+toggles a choice, and Enter confirms. Existing number shortcuts 1–9 keep their
+catalog identities. Downloads run separately in
+Terminal, so a failed package does not cancel the remaining choices.
+
+The top-right **Show only open source software** checkbox hides apps without an
+open-source license and removes empty categories. Hidden choices are excluded
+from installation while the filter is enabled; turning it off restores their
+previous selections. Tab or Shift-Tab reaches the checkbox and Space toggles it.
+The iOS option refers to Vinix's open-source compatibility runner.
+
+The Alpine choices include LibreOffice, Blender, VLC's `vlc-qt` desktop frontend, `mpv`, Neovim,
+KeePassXC, Telegram's `telegram-desktop`, and `obs-studio`. All offered apps are
+selectable. VSCodium, Zed, Discord, Slack, Spotify and Steam use official Linux
+downloads when absent from the configured Alpine repositories. Their private
+libraries and x86 translation are installed on demand. Setup keeps the existing
+repositories and recognizes apps already supplied by the image. Neovim runs
+in Terminal.
+
+LibreOffice installs the full Alpine suite together with its GTK plugin,
+English resources, document fonts and icon theme for Vinix's existing launcher.
+
+The **iOS runtime** option installs Vinix's own static ARM64 compatibility
+runner. It downloads the prebuilt runner that `scripts/deploy-iso.sh`
+publishes with each release, `vinix-ios-runtime-arm64` with its `.sha256`,
+from the release the image is (`/etc/vinix-release`), or from the newest
+release for an image that names none, and checks its checksum and that it is a
+static ARM64 executable. `scripts/build-ios-aarch64.sh --runner-only` builds
+it. An image can carry the runner instead, so that nothing is downloaded:
+
+```sh
+v run build-support/ios/stage-setup-runtime.v build/ios/staging/usr/bin/run-ios /path/to/image/root
+```
+
+Images that already include `/usr/bin/run-ios` show it as installed.
+The runtime executes compatible, unencrypted ARM64 iOS Mach-O apps directly, without CPU emulation;
+its supported API subset and limitations are documented in [iOS compatibility](../docs/ios.md).
+It is not a general App Store runtime. The optional payload is a Vinix binary,
+and does not contain Apple's frameworks or applications.
+
+Run the isolated V checks with `v run desktop/tools/test-app-selection.v`.
+The runner freezes unrelated desktop files at HEAD and overlays only setup,
+icons and translations, so concurrent application edits stay out of the checks.
+
 `./scripts/build-ios-aarch64.sh --with-ppsspp` also stages the official PPSSPP
 1.20.4 iOS app and its private Mesa/FreeType runtime. After rebuilding the
 desktop, launch **iOS PPSSPP** from Start. Its native main menu and Graphics
@@ -304,8 +437,8 @@ New profiles start with sound disabled; audio is unsupported, and PSP game
 execution has not been verified. Its configuration lives under the active
 user's `.local/share/vinix/ppsspp/Documents` directory.
 
-The Calculator model comes from ui2's own example and is not copied into this
-repository. `tools/stage_app.py` takes it straight from the ui2 checkout at
+The Calculator model comes from ui's own example and is not copied into this
+repository. `tools/stage_app` takes it straight from the ui checkout at
 build time, removes the platform `fn main()` and its now-unused embedded source
 constant, and leaves the model and methods unmodified. Vinix's adapter adds
 memory, history and Scientific mode. The original VML remains compile-checked
@@ -334,18 +467,53 @@ high-level pointer action; non-printable and long app ids are redacted.
 Add a built-in application by adding an `AppFactory` to `available_apps` in
 `app.v`; it then has a wallpaper shortcut and a Start-menu entry.
 
-Firefox is an upstream GTK/X11 application rather than a native ui2 client. It
+Firefox is an upstream GTK/X11 application rather than a native ui client. It
 runs on a private Xvfb display whose live XWD framebuffer is composited into a
 normal movable Vinix window. Pointer and keyboard events cross the same compact
 input bridge used by the other hosted X11 applications, so the native desktop
-and taskbar remain active while Firefox runs. The desktop image builder includes
-Xvfb, the input bridge, the direct `startx` launcher, and Firefox's Vinix policy
-files. A native error window remains as a runtime fallback when the browser or
-X11 layer is missing.
+and taskbar remain active while Firefox runs. Images carry Firefox's Vinix
+policy files but neither the browser nor X11: the first-run app page and `pkg
+install firefox` install the browser, and pkg brings Xvfb, the input bridge and
+the direct `startx` launcher with it (`--with-firefox` builds both into an
+image). A native error window remains as a runtime fallback when the browser or
+X11 is missing.
 The direct launcher writes Firefox's upstream graphics and GTK diagnostics to
 `/var/log/firefox.log`. On an M1 image with the Asahi runtime, direct Xorg can
 enable glamor/DRI3 and Firefox WebRender over X11 EGL. The embedded window uses
 Xvfb's software surface so the native compositor can copy it into the desktop.
+
+The release desktop ISOs and M1 desktop image preinstall Vox. Open it from
+Start or run `vox`. Its CPU renderer publishes shared
+surfaces directly to the Vinix compositor, with browser input over native IPC.
+The browser uses its existing DOM, layout, JavaScript and tab implementation;
+its private runtime needs no X11 libraries or display server. See
+[the Vox workflow](../tests/vox/README.md) for cross-building, staging and
+capturing it on the desktop.
+
+The Vinix ui backend supports `ui.set_window_decorated(false)` before
+`run_window` for applications that draw their own frame. Vox selects this
+option, so its tab strip is the window's top edge. The scoped ui actions
+`window_action_close`, `window_action_minimize`, `window_action_maximize` and
+`window_action_move` control the client's own window. A draggable view can use
+the move action as its `action_id`. Edge resizing and taskbar controls remain
+available. Decorations stay enabled by default; a failed client receives the
+standard recovery frame.
+
+Zed is also a hosted X11 application, with its own Start-menu entry, official
+icon, input and clipboard forwarding. Its native AArch64 Alpine APK runs with a
+private musl/Vulkan dependency tree under `/usr/libexec/vinix-zed/root`; Mesa's
+lavapipe renders into Xvfb. `run-zed` supplies Compose data, fonts and a 60 Hz
+RandR mode without changing the Alpine executable. See
+[the Zed guest workflow](../tests/zed/README.md) for staging, building and capturing
+a real QEMU screenshot. The tested Alpine package is `0.138.4-r5`, retained by
+an Alpine mirror after its removal from the current edge/testing index.
+
+Emacs has a Start-menu entry and uses the same hosted X11 path. Its unchanged
+Alpine ARM64 Emacs 30.1 executable, portable dump, Lisp files and libraries live
+under `/usr/libexec/vinix-emacs/root`. `run-emacs` selects that private runtime;
+Emacs keeps its `C-o` open-line binding and `C-x C-f` file command. See
+[the Emacs guest workflow](../tests/emacs/README.md) for staging, keyboard
+edit/save checks and the real QEMU screenshot.
 
 GIMP uses the same hosted X11 path. `pkg install gimp` installs Alpine's native
 AArch64/musl build and restores the executable modes for its plug-ins; the
@@ -402,6 +570,37 @@ coordinates in its environment; neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
 The on-demand Alpine package continues to supply Blender's shared data and
 runtime libraries.
 
+## Vinix AirDrop
+
+Vinix AirDrop ships with the ARM64 and amd64 desktop images. Open it from
+Start or search for AirDrop. Build and open the Finder-launchable macOS app
+from the repository root.
+
+```sh
+build-support/run-v-tool.sh desktop/tools/build-airdrop.v macos
+open "build/Vinix AirDrop.app"
+```
+
+Connect both devices to the same Wi-Fi network and open Vinix AirDrop on
+both. On the recipient, choose **Receive** and **Turn on Receive**. On the
+sender, choose a file and select the recipient. Verify that the eight-digit
+codes on the two screens match, then choose **Codes match** on the sender
+and **Accept file** on the recipient. Received files go to Downloads by
+default. An existing file keeps its name and the new file gets a numbered suffix.
+Use **Change** under **Receive** to save to another folder.
+
+The recipient is discoverable for up to five minutes and accepts one file
+of up to 32 GiB per session. Discovery uses IPv4 UDP broadcast and encrypted
+transfers use TCP, both on port 43182. If discovery is filtered, enter the
+recipient's IPv4 address manually. On macOS, grant Vinix AirDrop local network
+access when prompted. The two clients use the Vinix AirDrop protocol.
+
+Run the protocol and file-handling tests with the same builder.
+
+```sh
+build-support/run-v-tool.sh desktop/tools/build-airdrop.v test
+```
+
 ## The file browser
 
 `files.v` is Vinix's own application, and it reads a real
@@ -412,8 +611,12 @@ proxy knows nothing about files.
 
 Directories sort before files and both sort by name, because the order a
 directory is read in is whatever the filesystem happens to store. Clicking a
-directory descends, `Up` goes back, and `-`/`+` scroll when there are more
-entries than the window has room for.
+directory descends, and `-`/`+` scroll when there are more entries than the
+window has room for. The toolbar is borderless icons: Back and Forward retrace
+the folders visited and Up opens the parent; on the right, one segmented
+control switches between the commander, list and column views, followed by
+the settings and Get Info. The icons are line glyphs drawn with per-pixel
+coverage (`toolbar_glyphs.v`), so they stay sharp at 100% and 200%.
 
 The image carries the desktop's own source at `/root/desktop`, so there is
 something real to browse and so the machine holds the code it is running.
@@ -430,6 +633,17 @@ writes `/root/.config/user-dirs.dirs`, which is how Firefox and Chromium find
 the Downloads folder.
 
 ## Desktop utilities
+
+The utilities share their controls with Files' toolbar (`controls.v`): push
+buttons have a white face and a hairline edge, with the window's main action in
+blue and a chosen option tinted rather than filled. One choice of several, such
+as Clock's Stopwatch and Timer or Activity Monitor's views, is a segmented
+control, and arrows, zoom and similar actions are borderless line icons from
+`toolbar_glyphs.v`. They ask for `native_style`, so the compositor adds hover
+and press states and the macOS theme draws them as AppKit bezels. An app
+published on its own to an older running desktop, one whose
+`--app-extended=` lacks the controls bit, keeps the filled buttons that
+desktop draws.
 
 The text editor reads and writes real files. Click the path in its toolbar to
 edit it, press Return or **Open** to load it, and click the document to send
@@ -476,18 +690,39 @@ success only after acknowledgement; failed or unavailable copies preserve its
 previous contents.
 The bit editor comparison is [Apple's programmer Calculator guide](https://support.apple.com/en-bh/guide/calculator/calc8990e3ee/mac).
 
-Terminal supports mouse selection of UTF-8 cells across physical output rows,
+The Terminal shortcut opens Witty on the native ui desktop. The amd64 and
+arm64 desktop images include it as `/usr/bin/witty`, including the compact M1
+deployment image. The image builders use a committed revision of the sibling
+`witty` checkout. Set `VINIX_WITTY_SOURCE` to use a different checkout, or
+`VINIX_WITTY_AARCH64_BINARY` or `VINIX_WITTY_X86_64_BINARY` to stage a prebuilt
+static Vinix Witty executable for that architecture. The build uses bundled
+Boehm GC to reclaim Witty's redraw allocations. Set `VINIX_WITTY_V` to reuse a
+V compiler prepared by Witty's `install-v.sh` with support for bundled Boehm
+when cross-compiling to the selected Linux architecture. The default build
+applies `build-support/witty/v-cross-gc.patch` before building V. The builders
+also stage Witty's terminfo, shell integration and themes from its installation
+prefix.
+
+Witty on Vinix defaults to a steady block cursor. The shell integration leaves
+the cursor style to Witty's settings unless `shell-integration-features = cursor`
+is enabled in `~/.config/witty/config.witty`.
+
+The built-in terminal handles first-run installs, desktop rebuild recovery,
+and the Software command console. It also opens on images without Witty.
+It supports mouse selection of UTF-8 cells across physical output rows,
 including scrollback and the alternate screen. Drag to select, then choose
-Copy or Cmd-C. When input is directed to the shell, Ctrl-C continues to the
-PTY for shell/program interrupt handling.
+Copy from the context menu or Cmd-C. Right-click output for Find, Copy,
+Text/Block selection and Clear scrollback. The search bar appears only while
+Find is open. When input is directed to the shell, Ctrl-C continues to the PTY
+for shell/program interrupt handling.
 Copy inserts a newline between physical rows and does not reassemble wrapped
 logical lines. Changed output or window geometry clears selection. Copies
 larger than 64 KiB are refused without truncating or replacing the clipboard.
 Double-click selects a word; triple-click selects a physical row and its
 newline when another row follows. Dragging extends whole words or rows in
-either direction. Choose Block in the toolbar to drag a rectangular selection;
-short/blank rows receive space padding, internal spaces and UTF-8 cells remain
-intact, and no final newline is added. Text restores ordinary and multi-click
+either direction. Choose Text/Block in the context menu to drag a rectangular
+selection; short/blank rows receive space padding, internal spaces and UTF-8
+cells remain intact, and no final newline is added. Text restores ordinary and multi-click
 gestures; switching modes clears selection/copy feedback. Wide and combining
 character cell widths, modifier-key block gestures and logical-line reflow
 remain future work.
@@ -599,13 +834,13 @@ of at least 584×506. ICC/colour-space conversion, image copy and host clipboard
 writing remain separate work; the macOS comparison is
 [Apple's Digital Color Meter guide](https://support.apple.com/en-ca/guide/digital-color-meter/welcome/mac).
 
-The optional `tests/desktop-perf/run.py --scenarios=tools` QEMU scenario opens
+The optional `tests/desktop-perf/run --scenarios=tools` QEMU scenario opens
 Color Meter, Calculator and Notes, installs their aliases in older images,
 and requires the compositor plus all three native clients. It checks startup
 and rendering; utility model/export/ownership tests are documented in
 [UTILITIES.md](UTILITIES.md#validation).
 
-Capture is another pure V/ui2 utility. A screenshot can be immediate or delayed
+Capture is another pure V/ui utility. A screenshot can be immediate or delayed
 by three or five seconds and is written as `/root/Screenshot-<timestamp>.png`.
 Video uses a self-contained, uncompressed AVI writer at either 5 or 10 frames
 per second, scales large desktops to at most 640x480 while preserving their
@@ -625,6 +860,14 @@ presented, so Capture neither opens `/dev/fb0` nor introduces a second display
 owner. Its PNG and AVI encoders are implemented in `capture.v` and require no
 external image or media library.
 
+Run `vinix-screenshot screen.png` from a terminal in the active desktop session
+to save the primary framebuffer as a PNG. The command creates a private file
+and refuses an existing filename. Vinix applies the usual framebuffer access
+rules, which require the active local seat or an authenticated administrator
+running outside a login session.
+Use `vinix-screenshot --surface PATH window.png` to capture a readable Vinix
+window surface file. This also works over SSH for files the account can read.
+
 Utility windows are sized for the logical MacBook desktop rather than the old
 1024×768 QEMU screenshot. Shortcuts fill the available height and flow into a
 second column when needed; open-window taskbar entries share the available
@@ -640,16 +883,26 @@ and child-first process-tree termination, reporting permission or exit errors.
 
 Search by name or PID, filter applications, your processes, active processes or
 root-owned system processes, and switch between a flat list and a parent/child
-tree. Matching tree rows keep their ancestors for context. Columns for CPU,
-resident memory, PID, parent PID, thread count, accumulated CPU time, user and
-state can be selected and sorted. Scrolling and selection follow the PID across
-sampling and sorting. Refresh can be paused or set to 0.5, 1, 2 or 5 seconds.
+tree. Matching tree rows keep their ancestors for context. The default columns
+include CPU Time, Threads, % GPU and GPU Time alongside CPU, resident memory and
+PID. CPU Time and GPU Time show cumulative seconds. Use Columns to select what
+to show and click a heading to sort. Scrolling and selection follow the PID
+across sampling and sorting. Refresh can be paused or set to 0.5, 1, 2 or 5
+seconds.
 
 The inspector shows the executable, full arguments, status, memory maps,
 private/shared memory, open descriptors and socket targets. Its I/O tab shows
 logical file bytes, foreground physical disk bytes and Internet socket payload
 bytes with cumulative totals and rates. Export writes a diagnostic report to
 the user's home directory through a synced temporary file.
+
+**Groups** summarizes the current process snapshot by full cgroup path. Each
+row shows process counts, cumulative CPU and GPU time, and memory usage. A
+verified group can display hierarchical charged memory and physical disk
+totals, plus the current memory pressure level and cumulative CPU and disk
+throttle events. The view reports skipped processes and leaves GPU time
+unavailable when a member lacks a GPU counter.
+[Activity Monitor group verification](../tests/activity-monitor/README.md#groups)
 
 Resources graphs show machine CPU history, per-core CPU history, physical
 memory and kernel memory pressure, disk transfers and Internet socket traffic.
@@ -660,9 +913,24 @@ the process list is a percentage of one CPU, so multithreaded work can exceed
 100 percent. The machine graph is normalized across its cores. Memory in the
 list is resident memory; the inspector separately reports mapped space.
 
-The GPU view records accepted driver command submissions and their rate. It
-labels hardware utilization, dedicated-memory and power sensors unavailable
-until drivers expose them. Energy shows voltage and signed current/power readings
+Select **Keep resource history** in Resources to restore recent aggregate
+charts when reopening Activity Monitor. The archive holds at most 60 samples
+of CPU load, memory use, disk rates and Internet payload rates. It restores
+points at most five minutes old and shows a break between app instances. The
+app collects samples while open and refresh is running. The owner-only
+archive contains numeric measurements and sample times. Process details,
+per-core charts, GPU and energy charts stay out of the archive. **Clear
+history** empties it, and **Stop keeping history** removes the saved record
+and turns off storage to disk.
+
+The process list attributes completed Apple AGX G13 vertex, fragment and compute
+time to the process that submitted the work. GPU Time sums time across engines.
+% GPU uses its change over the refresh interval, capped at 100%. It can jump
+when work spanning several intervals completes. Without a matching previous
+sample or a supported driver, % GPU displays a dash.
+
+The GPU view records accepted driver command submissions and their rate.
+Energy shows voltage and signed current/power readings
 from supported Apple SMC sensors plus battery history; missing sensors and
 per-application energy impact are unavailable. Swap and memory compression are
 also explicitly unsupported rather than inferred from unrelated counters.
@@ -674,22 +942,21 @@ duration. Without a saved configuration, Files and the development Terminal
 retain their default startup behavior. Launch latency is separate from CPU
 impact, which has not been measured.
 
-The fixed version-1 `/dev/processes` ABI remains unchanged: snapshots are taken
-under the process-table lock and contain cumulative CPU nanoseconds and
-resident bytes. Additional counters use `/proc/stat`, `/proc/activity_io`,
-`/proc/activity_gpu` and `/proc/<pid>/io`; full arguments are retained by exec.
-The new counters and job control require booting the rebuilt kernel. Older
-kernels still run the app and show unavailable data where appropriate.
+The app reads `/dev/processes-v2` for GPU counters and process identity, with
+`/dev/processes` as a fallback for older kernels. Both devices take snapshots
+under the process-table lock. Additional counters use `/proc/stat`,
+`/proc/activity_io`, `/proc/activity_gpu` and `/proc/<pid>/io`. Boot the rebuilt
+kernel to see per-process GPU usage on supported hardware.
 
 `desktop/tools/test-activity.sh` checks the application, controls and allocation
-lifetimes. `tests/activity-monitor/run.py` boots architecture-specific syscall,
+lifetimes. `tests/activity-monitor/run` boots architecture-specific syscall,
 resource-accounting and repeated-process-read allocation regressions in QEMU.
 
 ## Disk Usage, the disk inventory
 
 ![Disk Usage measuring a Vinix image under QEMU](../docs/screenshots/vinix-disk-usage-qemu.png)
 
-`disk_usage.v` is a port of the standalone V/ui2 program of the same name — a disk
+`disk_usage.v` is a port of the standalone V/ui program of the same name — a disk
 usage analyzer: four metrics across the top, and below them the largest folders
 and the largest files found so far, each row carrying a bar proportional to the
 largest entry in its panel. Its accounting is the original's. Symbolic links
@@ -728,6 +995,15 @@ ranking holds more than the window has room for.
 
 ## The window switcher
 
+`Cmd-Space` opens a Spotlight-style search box from any application. Type an
+application name to filter the installed apps immediately; matching folders
+and documents arrive in the background after a short typing pause. Applications
+stay above filesystem results, and folders come before documents. Search by
+folder name, an absolute path, or a path beginning with `~/` to find a directory
+to open in Files. Up and Down choose a result, Return opens it, and Escape or
+a click outside the box dismisses it. Releasing Cmd leaves the search box open;
+pressing `Cmd-Space` again closes it.
+
 `Cmd-Tab` moves to the window under the one on top, and pressing it again goes
 back — which is what a tap is for. Holding Cmd down instead asks "what else is
 open?", and after 400 ms the desktop answers: a translucent panel in the middle
@@ -745,6 +1021,7 @@ A terminal has no way to say "Cmd", so the keyboard drivers say it for it and
 the desktop reads these sequences out of the byte stream before applications
 see them:
 
+    \e[32;9u       Cmd-Space
     \e[9;9u        Cmd-Tab
     \e[9;10u       Cmd-Shift-Tab
     \e[57444;1:3u  Cmd let go
@@ -780,12 +1057,72 @@ as Windows does, left as macOS does, with the inner two swapping order to match
 each convention — and switches the taskbar between one entry per window, as
 Windows XP had, and one per application with a count, as Windows 7 had.
 
-**Theme** chooses between the desktop's own look and *macOS*, matched to a
+**Theme** chooses between the desktop's own look, *macOS*, *Windows 7* and
+*Windows XP*. macOS is matched to a
 native 1x AppKit window from macOS Catalina 10.15.7 (19H2): a 22-pixel light
 grey title bar, centred title, 12-pixel traffic lights on 20-pixel centres, and
 a dock — a rounded panel sized to its contents and centred clear of the bottom
 edge — in place of the full-width taskbar. The QEMU captures and measurements
 used as the reference live in `docs/catalina-reference/`.
+
+*Windows 7* is Aero. A window's frame is glass: 8 pixels around the body and
+30 above it, with the 16-pixel icon and the title in black over a white glow,
+and the three caption buttons as one group hanging from the top edge — 28, 27
+and 48 pixels wide, six in from the frame's edge, the close button red while
+its window is focused. The frame shows what is behind it, blurred, through
+Windows 7's colourisation (for its own Sky: 8% colour, 43% afterglow that
+follows the backdrop's brightness, 49% blur), under the diagonal reflection
+bands. The taskbar and the Start menu's shell are the same glass under a
+shade, the Start button is a standalone V with a rectangular hover highlight,
+and a maximized window keeps only the glass along its top. **Glass colour**
+offers the sixteen colours of Windows 7's Window Color page.
+
+Glass is painted by `glass.v` from the canvas itself. When a surface is
+reached the pixels under it are what is behind it; they are averaged into
+4-pixel cells, blurred, and kept. A partial frame refreshes only the cells
+that lie inside its clip, so a ticking clock or one redrawing application
+costs the glass around it and nothing else, and when a change behind glass
+shows through past the damaged area the next frame repaints that fringe.
+
+*Windows XP* is Luna in its blue. A window's title bar is the blue gradient
+with its bright band under the top edge and its dark foot, 30 pixels tall
+with round upper corners; the title is white and bold on a dark blue shadow,
+after the window's icon. The three caption buttons are 21-pixel squares two
+pixels apart, six in from the edge and five down, lit from the upper left
+inside a white line: blue for minimise and maximise, red for close. The frame
+is four pixels of blue, brighter on the left than on the right and the
+bottom, and a window casts no shadow. An unfocused window keeps every shape
+and loses the colour. The taskbar is the blue bar (`taskbar_luna.v`). A
+window's button is its icon and then its title in plain white type: a raised
+blue button nearly the height of the bar, lighter toward its top and darker
+toward its bottom, lighter still under the pointer, pressed in and dark for
+the window in front, and orange when it asks for attention. What is beside
+the Start button and is not a window is an icon or a number alone until the
+pointer is over it, as Quick Launch is: the overview, the workspaces that are
+not on show, and every pinned program that is not running, which takes a
+narrow slot rather than a button's. The notification area and the clock are
+in a lighter panel. The hidden icons come out of a round blue button at its
+head, and the clock is small, plain and white: the time alone in the middle
+of the bar, or over the date when Date & Time has the date on show. The
+build stamp beside it is set the same way, paler. The Start button is green
+and the whole height of the bar, square in the screen's corner and round at
+its other end, with the V and the word *start* in white; it is brighter under
+the pointer and darker while its menu is open. `luna.v` paints all of it from
+gradients given as stops.
+
+The Start menu under this theme follows the supplied XP reference
+(`start_menu_luna.v`): equal white and pale blue columns, without a user banner,
+rising directly from the Start button. Programs have 32-pixel icons; pinned
+programs are bold above a rule, followed by recent programs and *All Programs*
+with a beveled green arrow. Internet has Firefox's name beneath it. The right
+column has XP's My Documents, recent documents, pictures, music, computer and
+network links, followed by Control Panel, program access, connections, printers,
+help, search and Run. `luna_menu_icons.v` draws their shaded artwork. These
+destinations open Vinix folders, Settings, Software and Quick Launch. Log Off
+ends the desktop session; Turn Off Computer opens shutdown/restart choices,
+plus Sleep when supported. Hovered rows are blue with white text. Search only
+shows a field after typing or choosing Search. Other themes keep their original
+Settings, Documents, Terminal, Activity Monitor and session buttons.
 
 The discs are grey until a window is focused and show their glyphs only while
 the pointer is over the set, as macOS does. They also keep red-yellow-green
@@ -797,7 +1134,11 @@ instead put close outermost, which is what both conventions do.
 **Wallpaper** offers six colours and ten photographs.
 
 **Display** reports and controls the experimental Apple panel backlight, while
-**Battery** reports the Apple SMC battery device. **Wi-Fi** reads the optional
+**Battery** reports the battery: a power supply in `/sys` where the kernel
+lists one, with its status and estimates, and the Apple SMC battery device
+otherwise. **Power** sets when the display turns off and the machine sleeps
+for want of input, what closing the lid does and the CPU performance profile;
+see `SETTINGS.md` for what each needs of the kernel. **Wi-Fi** reads the optional
 BCM4378 driver, controls its firmware radio, starts scans and lists the networks
 found. Firmware loading and network credentials remain in `wifi-ctl`, and the
 raw Ethernet device is not an IP stack. See `SETTINGS.md` for the exact device
@@ -870,10 +1211,23 @@ it over another shortcut changes the desktop order and writes that order to
 process names, so adding another application does not renumber an existing
 layout.
 
+## Phone layout
+
+On tall, narrow displays the desktop opens to a portrait home screen with a
+clock, a centered grid of installed apps and a bottom bar with Start, Show
+Desktop and Windows. Start opens to the app catalog in a single column. New
+windows fit above the bar, and the default theme gives their title-bar buttons
+larger hit targets.
+
+The portrait layout uses the framebuffer dimensions. At the Pixel 6a's
+1080 × 2400 pixels, automatic scaling selects 200%. The Display scale setting
+can also be set explicitly. See the [Bluejay QEMU capture](../apple-boot/README.md#desktop-capture)
+for the framebuffer test.
+
 ## Wallpapers
 
 Vinix has no JPEG or PNG decoder, and writing one to show a backdrop would be a
-strange place to spend the effort. So `tools/fetch_wallpapers.py` downloads the
+strange place to spend the effort. So the V `tools/fetch_wallpapers` downloads the
 photographs at build time, decodes them, and writes each as a `.vwp`: a nine
 byte header and packed RGB, stored at half the display's resolution and scaled
 up when drawn. A photograph survives that at the size a wallpaper is looked at,
@@ -888,6 +1242,12 @@ the setting does. Rescaling three quarters of a million pixels every frame to
 paint a backdrop that has not moved would cost more than everything else the
 compositor does put together.
 
+The colours are vertical gradients, listed in `settings_model.v`. The default
+is Black, black to charcoal; Ink, Carbon and Eclipse are other dark ones,
+and Midnight is the blue that was the default before them. A dark gradient has
+far fewer shades than a screen has rows, so neighbouring rows alternate between
+two shades in proportion, which keeps it from showing as bands.
+
 The photographs come from [Lorem Picsum](https://picsum.photos), which serves
 them from Unsplash under the [Unsplash License](https://unsplash.com/license).
 The ids are pinned so a build is reproducible, and each image's source URL is
@@ -896,10 +1256,14 @@ recorded in `SOURCES.txt` beside it on the image.
 ## Fonts
 
 Vinix has no font files and no rasteriser, so the glyphs travel inside the
-binary. `tools/genfont.py` rasterises several Roboto faces with Noto Sans CJK
+binary. `tools/genfont` rasterises several Roboto faces with Noto Sans CJK
 SC and Noto Sans JP fallback into 8-bit coverage atlases and writes them to
-`font_data.v` as base64; `font.v` decodes them at startup and blends the
-coverage, which is the same antialiasing a desktop toolkit would give.
+`font_data.v` as base64 of zlib-compressed atlases. Each face is one string,
+so unused faces require no heap-allocated string tables. `font.v` loads only
+the metrics for the current display scale and inflates a face directly into
+its final coverage buffer when first drawn, using the existing image decoder.
+Unused title sizes need no coverage buffers. It blends that coverage,
+which is the same antialiasing a desktop toolkit would give.
 All three fonts use the SIL Open Font License 1.1; see
 `FONT-LICENSE.txt` and `FONT-SOURCES.md` for licensing and pinned sources.
 
@@ -920,14 +1284,14 @@ with no real glyph is dropped and reported. Anything not baked draws as a space.
 Regenerate after changing a size, a face, or translation characters. The first
 run downloads and verifies the pinned Noto source fonts into a host cache:
 
-    python3 desktop/tools/genfont.py
+    desktop/tools/genfont
 
 When adding Japanese characters, update the bundled subsets as described in
 `fonts/README.md` before regenerating.
 
 Check every catalog character and both raster scales against the baked data:
 
-    python3 desktop/tools/tests/test_font_data.py
+    desktop/tools/tests/test_font_data
 
 ## Memory
 
@@ -938,13 +1302,24 @@ reused, and `free_tree` releases each frame's child arrays after it has been
 presented. An idle desktop is not recomposed until input or application state
 changes.
 
+Cursor motion restores its old backing pixels and draws only the new pointer.
+Partial app, clock and hover updates compose their own damage with the cursor
+removed, then draw it once; cursor movement does not expand the repaint area.
+Software presentation clips those changes to each display's viewport.
+`--stats` includes cursor-only frames as well as composed frames.
+
+Run the cursor, framebuffer, resize and glass regressions with
+`v run desktop/tools/test-cursor-rendering.v`. The runner stages a source
+snapshot in a temporary directory and also reports a cursor-plus-clock
+microbenchmark. Those host timings do not measure physical framebuffer writes.
+
 ## Building and running
 
-ui2 is not vendored; check out its current VML version beside the sources,
+ui is not vendored; check out its current VML version beside the sources,
 where the build points V's module path. Compile-time `$vml` also requires a
 current V3 compiler; set `V=/path/to/current/v3` when it is not your default:
 
-    git clone https://github.com/vlang/ui2 third_party/ui2
+    git clone https://github.com/vlang/ui third_party/ui
 
     V=/path/to/current/v3 ./scripts/run-desktop-aarch64.sh
 
@@ -978,6 +1353,15 @@ The host runner builds the kernel and packaged desktop with `-prod` and uses
 Clang for cross compilation. A warm run reuses cached build outputs. For quick
 desktop edits inside the running VM, use `vinix-desktop-build` below.
 
+In Files' column view, a horizontal trackpad swipe over the columns scrolls
+the whole strip; vertical scrolling still moves the rows in the column under
+the pointer. The macOS runner builds and caches a private QEMU with the
+horizontal VirtIO wheel mapping that stock QEMU lacks. This first host build
+uses Ninja, pkg-config and QEMU's GLib, Pixman and libslirp dependencies;
+`scripts/build-qemu-input.sh` can prepare it ahead of a launch. An explicit
+`VINIX_QEMU_BIN` continues to select your own emulator. Restart the VM after
+updating this input path so the kernel and compositor receive the new axis.
+
 For Files, Activity Monitor and Settings changes,
 `./scripts/cross-compile-app.sh files activity settings` (or `./scripts/cross-compile-files.sh`,
 `./scripts/cross-compile-activity.sh`, `./scripts/cross-compile-settings.sh`) builds the
@@ -1009,7 +1393,7 @@ every image:
 
 That image supports the complete edit-build-reload loop from its own Terminal.
 The files in `/root/desktop` are an editable copy of the exact staged source
-set used for the host build, and `/root/vmodules` contains the matching ui2
+set used for the host build, and `/root/vmodules` contains the matching ui
 overlay. A matching system copy under `/usr/share/vinix/desktop-dev` lets the
 build helper recover when an older persistent home lacks either tree:
 
@@ -1024,9 +1408,8 @@ leaves the current session running. During that teardown its visible rows and
 scrollback are saved, so the replacement Terminal restores the command and
 build output before reporting the total build and relaunch time in seconds.
 
-On a `gpu+` QEMU boot, the same command reloads into the native TCC-built
-software presenter. The `gpu+` indicator returns on the next GPU boot, which
-starts the image's GPU-linked desktop again.
+A `gpu+` QEMU boot runs the same desktop executable as any other boot, so
+the reload there is the same too.
 
 The in-guest build uses V3 and native TCC without `-prod`. Compilation stops if
 V or TCC fails, without trying the V1 compiler or another C compiler.
@@ -1111,12 +1494,31 @@ keyboard:
 
     ./scripts/run-desktop-aarch64.sh --monitor
 
-    python3 desktop/tools/input.py drag 200 90 620 480
-    python3 desktop/tools/input.py click 344 412
+    desktop/tools/input drag 200 90 620 480
+    desktop/tools/input click 344 412
     ./desktop/tools/screenshot.sh /tmp/shot.png
 
-`input.py` speaks QMP to the virtio tablet, which takes absolute coordinates,
+`input` speaks QMP to the virtio tablet, which takes absolute coordinates,
 so a click lands where it is aimed regardless of where the cursor was.
+
+## Screenshots without a VM
+
+`desktop/tools/screenshot-gallery.sh` builds the desktop for this host and
+renders the desktop, the Start menu and each native application to PNG files,
+at 200% on a 1280x800 desktop with a fixed clock. The apps run in-process
+against a fixture home and account (`-d vinix_gallery`), so nothing they save
+reaches the host user's files, and Activity Monitor is given a fixed process
+list. To review a design change, render a worktree of the old revision and
+the current one, then put them side by side:
+
+    git worktree add --detach /tmp/before <old-revision>
+    /tmp/before/desktop/tools/screenshot-gallery.sh ~/design/before
+    desktop/tools/screenshot-gallery.sh ~/design/after
+    desktop/tools/screenshot-gallery.sh --compare ~/design/before ~/design/after
+
+The last command writes `~/design/compare.html`. Names after the output
+directory (`desktop`, `start-menu`, `files`, `text-editor`...) render only
+those shots.
 
 First-run setup has its own boot. It types a new user into the registration
 screen through the compositor's standard input, chooses apps in the picker that
@@ -1127,7 +1529,7 @@ disk:
 
     VINIX_DESKTOP_INITRAMFS=$PWD/build/first-run.tar \
         ./scripts/build-desktop-aarch64.sh --compact-initramfs
-    python3 tests/browsers/run_vm.py --first-run --initramfs build/first-run.tar
+    tests/browsers/run_vm --first-run --initramfs build/first-run.tar
 
 Setting `VOFFICE_BUNDLE_URL` at the top of `tests/desktop/first-run-apps-init.sh`
 installs a real VOffice bundle instead, for example one served from the host at
@@ -1156,15 +1558,45 @@ tells the supervised child it owns the system session. `reboot`, `poweroff` and
 than powering the machine down themselves; init forwards that request to the
 compositor. The compositor takes it at a frame boundary, closes its applications,
 restores the console and only then calls `reboot(2)`, which does not return. The Start menu's
-**Shut down** button is the same path. Started from a shell instead of from
+**Shut down** and **Restart** buttons are the same path, with the power-off
+and the restart command. Started from a shell instead of from
 init, the desktop is an ordinary process: both then only end the session and
 give the console back to that shell, as they always have.
 
+On Apple Silicon, **Restart** opens **Restart into macOS** and **Restart into
+Vinix**. In the Windows XP theme both choices are listed under **Turn Off
+Computer**. The choice applies to the next boot only.
+
+Startup disk selection currently uses the M1 m1n1/U-Boot handoff with a
+firmware-provided SPI NVRAM partition and an NVRAM v3 store. In macOS,
+use `diskutil apfs listVolumeGroups` to identify each installation's APFS
+physical store and volume group UUID. Use `diskutil info <physical-store>`
+to find the store's **Disk / Partition UUID**. In the Vinix Limine entry,
+append both options to its `cmdline:`, substituting the matching UUIDs
+from each installation:
+
+```text
+vinix.boot_macos=MACOS-PARTITION-UUID:MACOS-VOLUME-GROUP-UUID vinix.boot_vinix=VINIX-PARTITION-UUID:VINIX-VOLUME-GROUP-UUID
+```
+
+Use the APFS store and group for the Vinix boot entry that launches m1n1,
+even when Vinix's root filesystem lives on a separate partition. The kernel
+reports availability in `/sys/power/restart_targets`. If either target is
+unconfigured or the firmware store lacks room for a one-time selection, a
+notice appears and the session remains open.
+
+**Sleep**, the third button, does not end the session. It is shown only when
+`/sys/power/state` offers `mem`. Between two frames the compositor presents
+a black frame and writes `mem` there; the write returns when the machine
+wakes, and the compositor repaints the whole screen, reads the battery again
+and drops the input that woke the machine. The kernel darkens the screen for
+a sleep too, but only a boot framebuffer; the compositor's own black frame
+and dimmed backlight are for a panel with a driver of its own, which the
+kernel leaves as it was. A refused write raises a notice and changes nothing.
+The idle timer described in `SETTINGS.md` sleeps the same way.
+
 SIGHUP has a distinct meaning: `vinix-desktop-reload` uses it to ask PID 1 for
-an orderly compositor replacement. It never reaches `reboot(2)`. On a GPU
-system the reload marker deliberately keeps the newly built framebuffer binary
-selected for the rest of that boot instead of reverting to the immutable GPU
-variant on the next supervisor iteration.
+an orderly compositor replacement. It never reaches `reboot(2)`.
 
 ## Native V platform and device code
 
@@ -1178,7 +1610,7 @@ Wi-Fi ioctl client. Device parsers, percentage conversion, retry policies,
 state and mocks are ordinary V.
 
 Run `V=/path/to/v sh desktop/tools/test-settings.sh` with the existing
-`third_party/ui2` checkout. All client, POSIX and UI tests run; missing V/ui2
+`third_party/ui` checkout. All client, POSIX and UI tests run; missing V/ui
 is an error, not a silent C-only success. `CLIENTS_ONLY=1` explicitly selects
-the portable client/POSIX suite without ui2. See `SETTINGS.md`, `BATTERY.md` and
+the portable client/POSIX suite without ui. See `SETTINGS.md`, `BATTERY.md` and
 `../tools/apple-backlight/README.md` for behavior and hardware limitations.

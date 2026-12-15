@@ -121,7 +121,10 @@ fn current_task() voidptr {
 @[export: 'vinix_linuxkpi_task_signal_pending']
 fn task_signal_pending(owner voidptr, fatal bool) bool {
 	t := unsafe { &proc.Thread(owner) }
-	pending := katomic.load(&t.pending_signals)
+	// The current task owns its Process through this driver call. A retained
+	// non-current task only pins Thread storage, so do not borrow its Process.
+	pending := if voidptr(t) == voidptr(proc.current_thread()) { proc.pending_signals(t) }
+		else { katomic.load(&t.pending_signals) }
 	if katomic.load(&t.must_exit) || pending & (u64(1) << 8) != 0 {
 		return true
 	}
@@ -341,7 +344,17 @@ fn tick_deadlines() {
 
 @[export: 'vinix_linuxkpi_cpu_has']
 fn cpu_has(feature u32) bool {
+	if feature == 9 * 32 {
+		// X86_FEATURE_FSGSBASE requires the kernel's CR4 enable, not only CPUID.
+		return cpu.read_cr4() & (u64(1) << 16) != 0
+	}
+	if feature == feature_hw_shstk || feature == feature_active_la57 {
+		return cpu_infrastructure_has(feature)
+	}
 	if feature / 32 == 16 { return directstore_has(feature) }
+	if feature / 32 != 0 && feature / 32 != 4 {
+		lib.kpanic(unsafe { nil }, c'linuxkpi: unsupported CPU feature word')
+	}
 	// Linux's feature word 0 is leaf 1 EDX; word 4 is leaf 1 ECX.
 	ok, _, _, ecx, edx := cpu.cpuid(1, 0)
 	if !ok {
@@ -460,6 +473,8 @@ fn selftest_free_baseline() u64 {
 pub fn initialise() {
 	$if linuxkpi ? {
 		initialise_cpu_features()
+		initialise_cpu_infrastructure_features()
+		initialise_cpu_bugs()
 		initialise_cpu_masks()
 		if !cpu_features_native_selftest() {
 			lib.kpanic(unsafe { nil }, c'Linux CPU feature policy self-test failed')
@@ -474,6 +489,7 @@ pub fn initialise() {
 		if C.vinix_linuxkpi_percpu_bootstrap(u32(cpu_locals.len)) != 0 {
 			lib.kpanic(unsafe { nil }, c'Linux compatibility per-CPU initialization failed')
 		}
+		initialise_smp_calls()
 		C.i915_memcpy_init_early(unsafe { nil })
 		tick_deadlines()
 		if !time.register_tick_hook(tick_deadlines) {
@@ -485,6 +501,8 @@ pub fn initialise() {
 		if C.vinix_linuxkpi_workqueue_bootstrap() != 0 {
 			lib.kpanic(unsafe { nil }, c'Linux compatibility system queue initialization failed')
 		}
+		initialise_ordinary_rcu()
+		initialise_irq_work()
 		C.srcu_init()
 		C.wait_bit_init()
 		printk_bootstrap_result := C.vinix_linuxkpi_printk_bootstrap_native_selftest()
@@ -510,6 +528,14 @@ pub fn initialise() {
 		C.kprintf(c'linuxkpi: Linux string matching, sysfs newlines and replacement passed; no pages retained\n')
 		C.kprintf(c'linuxkpi: kernel integer and Boolean parsing, range errors and result ownership passed; no pages retained\n')
 		C.kprintf(c'linuxkpi: borrowed string tokens, character search and whitespace trimming passed; no pages retained\n')
+		if !const_string_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native constant string ownership self-test failed')
+		}
+		C.kprintf(c'linuxkpi: constant string ownership, native rodata bounds and checked duplication passed; no pages or heap objects retained\n')
+		if !kasprintf_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native formatted allocation self-test failed')
+		}
+		C.kprintf(c'linuxkpi: formatted allocation, native variadic cursors and constant ownership passed; no pages or heap objects retained\n')
 		C.kprintf(c'linuxkpi: original i915 timeout and DSC table helpers, Linux device encodings passed; no pages retained\n')
 		if !uaccess_native_selftest() {
 			lib.kpanic(unsafe { nil }, c'Linux user-copy remaining-count self-test failed')
@@ -535,6 +561,54 @@ pub fn initialise() {
 			lib.kpanic(unsafe { nil }, c'Native maskable IRQ context self-test failed')
 		}
 		C.kprintf(c'linuxkpi: native maskable IRQ nesting, hardware deferral and task context passed; no pages or heap objects retained\n')
+		if !smp_calls_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native SMP call self-test failed')
+		}
+		C.kprintf(c'linuxkpi: native SMP callbacks, hardware IRQ deferral, self-free and overlapping CSD reuse passed; no pages or heap objects retained\n')
+		if !worker_irq_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native worker IRQ rejection self-test failed')
+		}
+		C.kprintf(c'linuxkpi: native worker binding rejects IRQ-enabled handlers and preserves borrowed task state; no pages or heap objects retained\n')
+		if !rcu_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native ordinary RCU self-test failed')
+		}
+		C.kprintf(c'linuxkpi: ordinary RCU implicit readers, native IRQ returns, callback barriers and cookies passed; no pages or heap objects retained\n')
+		if !rcufree_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native deferred RCU free self-test failed')
+		}
+		C.kprintf(c'linuxkpi: page-backed deferred RCU frees, mixed callback barriers and headless grace periods passed; no pages or heap objects retained\n')
+		if !irq_work_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native IRQ work self-test failed')
+		}
+		C.kprintf(c'linuxkpi: native IRQ work, target interrupts, lazy ticks and concurrent callback synchronization passed; no pages or heap objects retained\n')
+		if !dma_fence_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native DMA fence self-test failed')
+		}
+		C.kprintf(c'linuxkpi: DMA fence synchronization, callbacks, waits and deferred release passed; no pages or heap objects retained\n')
+		if !fence_containers_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native DMA fence container self-test failed')
+		}
+		C.kprintf(c'linuxkpi: DMA fence arrays, chains, IRQ union reuse and deferred container release passed; no pages or heap objects retained\n')
+		if !dma_resv_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native DMA reservation self-test failed')
+		}
+		C.kprintf(c'linuxkpi: DMA reservation ownership, tagged fences, RCU iteration and native waits passed; no pages or heap objects retained\n')
+		if !i915_sw_fence_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native i915 software fence self-test failed')
+		}
+		C.kprintf(c'linuxkpi: unchanged i915 software fences, dependency graphs, DMA timeouts and reservation waits passed; no pages or heap objects retained\n')
+		if !cpu_bugs_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native CPU bug query self-test failed')
+		}
+		C.kprintf(c'linuxkpi: original boot CPU L1TF classification, actual CPU samples and query lifetimes passed; no pages or heap objects retained\n')
+		if !migration_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native migration pin self-test failed')
+		}
+		C.kprintf(c'linuxkpi: task-owned migration pins, sleeping affinity overrides and deferred release passed; no pages or heap objects retained\n')
+		if !work_irq_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native workqueue IRQ identity self-test failed')
+		}
+		C.kprintf(c'linuxkpi: real IRQ work identity, drain rejection and ordinary callback chaining passed; no pages or heap objects retained\n')
 		for _ in 0 .. 3 {
 			if C.vinix_linuxkpi_bitmap_runtime_selftest() != 0 {
 				lib.kpanic(unsafe { nil }, c'Linux multiword bitmap self-test failed')
@@ -612,6 +686,10 @@ pub fn initialise() {
 			lib.kpanic(unsafe { nil }, c'Linux synchronization self-test retained native pages')
 		}
 		C.kprintf(c'linuxkpi: sleeping mutexes, wait queues and completions passed on 4 workers; no pages retained\n')
+		if !rwsem_native_selftest() {
+			lib.kpanic(unsafe { nil }, c'Native reader/writer semaphore self-test failed')
+		}
+		C.kprintf(c'linuxkpi: sleeping reader/writer semaphores, reader phases, signal cancellation and native handoff lifetimes passed; no pages or heap objects retained\n')
 		for _ in 0 .. 3 {
 			if C.vinix_linuxkpi_time_native_selftest() != 0 {
 				lib.kpanic(unsafe { nil }, c'Linux timed-wait self-test failed')
@@ -921,6 +999,7 @@ pub fn initialise() {
 		cpu.interrupt_toggle(false)
 		deferred := preempt_deferrals[index] > deferred_before
 		preempt_enable_no_resched()
+		fold_reschedule()
 		no_resched_balanced := preempt_depth[index] == 0 && preempt_pending[index]
 		if !no_resched_balanced {
 			lib.kpanic(unsafe { nil }, c'Linux compatibility no-resched lost pending preemption')

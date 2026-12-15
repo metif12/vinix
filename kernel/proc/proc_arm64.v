@@ -26,16 +26,35 @@ pub mut:
 	user_stack   u64
 	syscall_num  u64
 	// Movable members
+	// During an openat2(RESOLVE_IN_ROOT) by this thread: the directory its
+	// walk treats as the root, and that directory's mount context (on the
+	// syscall's stack). Nil otherwise. See fs.syscall_openat_resolved.
+	resolve_root       voidptr
+	resolve_root_mount voidptr
+	// Linux task-local, sticky across clone/fork/exec. Atomic for procfs readers.
+	no_new_privs u32
+	// Linux task-local securebits, including the KEEP_CAPS behavior/lock pair.
+	securebits u32
+	// Task-owned immutable filter head; publication and refs use seccomp_lock.
+	seccomp_mode u32
+	seccomp &SeccompFilter = unsafe { nil }
 	user_page_fault bool
 	tid int
 	// The tid as the thread's pid namespace numbers it; see Process.ns_pid.
 	ns_tid      int
+	inspection_id u64
+	perf_clock &TaskPerfClock = unsafe { nil }
+	perf_dispatch_cpu_plus_one u64
+	perf_cpu_migrations u64
+	perf_page_faults u64
+	syscall_sample SyscallSample
 	// Correlates a selected seccomp action with this syscall's result.
 	audit_sequence u64
 	// Only the synchronous executable loader consults the staged domain.
 	mac_loading bool
-	// AT_EMPTY_PATH owns this FD until failure or the loader commits.
+	// execveat owns this image/directory FD until failure or loader commit.
 	exec_descriptor voidptr
+	exec_descriptor_number int
 	is_in_queue bool
 	// A filesystem change this thread made during its syscall that is not on
 	// the device yet. It is flushed on the way back to userspace, or once an
@@ -72,22 +91,38 @@ pub mut:
 	pending_signal_codes    [64]int
 	pending_signal_values   [64]u64
 	pending_signal_overruns [64]int
-	// The name PR_SET_NAME gave the thread, which a new thread takes from the
-	// one that made it; empty for one never named, which goes by its
-	// process's.
+	// Senders of the pending thread-directed signals whose bits are set in
+	// pending_signal_sent; valid only while the signal is pending.
+	pending_signal_sent    u64
+	pending_signal_sources [64]SignalSource
+	// The information of the signal this thread last claimed, taken with the
+	// claim under the signal-information lock; see posixtimer.take_signal_info.
+	claimed_signal  int
+	claimed_timer   bool
+	claimed_sent    bool
+	claimed_source  SignalSource
+	claimed_overrun int
+	// Names, including explicit empty names, inherit from the creating task.
 	comm              string
+	comm_named        bool
 	attached_events   [max_events]&eventstruct.Event
 	attached_events_i u64
+	// Valid only while this thread owns an ordinary futex wait frame. The
+	// event lock publishes it to selective wakers; detach precedes clearing.
+	futex_bitset u32
 	// Linux thread bookkeeping
 	clear_child_tid  u64  // set_tid_address()/CLONE_CHILD_CLEARTID futex word
 	robust_list_head u64  // set_robust_list() head, walked on thread exit
 	is_dead          bool // torn down; must never be enqueued again
+	// Attached for identity/TID setup, but forbidden to run until clone publishes.
+	not_started      bool
 	// Physical bases of the pages backing this thread, so that they can be
 	// reclaimed once nothing is executing on them any more.
 	fpu_storage_phys u64
 	// sigaltstack(2): where SA_ONSTACK handlers run.
 	sigaltstack_sp   u64
 	sigaltstack_size u64
+	sigaltstack_flags u32
 	on_sigaltstack   bool
 	// A mask sigsuspend(2) installed temporarily. The next handler frame has to
 	// carry the mask from before the call, not the one that let it through, so
@@ -101,6 +136,13 @@ pub mut:
 	scheduled_at_ns u64
 	usage UsageCounters
 	cpu_time_ns     u64
+	// The context the last timer tick interrupted. gpr_state is written only when
+	// the thread leaves its CPU or takes a signal, so for a thread that keeps its
+	// CPU it is old; this is not.
+	tick_pc     u64
+	tick_lr     u64
+	tick_sp     u64
+	tick_pstate u64
 	cpu_user_ns     u64
 	cpu_system_ns   u64
 	cpu_in_kernel   bool
@@ -113,12 +155,28 @@ pub mut:
 	// throttled cgroup, so the scheduler treats it as stopped in userspace.
 	at_user_boundary bool
 	affinity_mask    u64 = u64(-1)
+	queue_membership_lock klock.Lock
+	queue_cpu u32
+	queue_previous &Thread = unsafe { nil }
+	queue_next &Thread = unsafe { nil }
+	pi_rank int
+	pi_closed bool
+	timer_slack_ns u64 = 50000
+	// The I/O priority ioprio_set(2) recorded, in the 16 bits Linux's I/O
+	// context keeps, and whether this thread has such a context. See ioprio.v.
+	ioprio_value   u16
+	ioprio_context bool
+	// personality(2), inherited by new threads and processes. See personality.v.
+	personality u32
+	// Default NUMA placement belongs to the thread making the allocation.
+	numa_policy NumaPolicy
+	numa_interleave NumaInterleaveCursor
 	// Scheduling policy, priority and, under SCHED_DEADLINE, the budget left
 	// in this period. Inherited by fork and by every thread a process clones,
 	// and kept across exec, so `chrt -f 50 ./program` gives the program the
 	// priority and not just the shell that asked for it.
 	sched SchedParams
-	// Per-thread kernel-worker weight; userspace retains Process.nice.
+	// Per-task nice weight, including userspace threads and kernel workers.
 	sched_nice_override      int
 	sched_has_nice_override  bool
 	kernel_thread_fail_stage int
@@ -145,11 +203,15 @@ pub mut:
 	syscall_x3 u64
 	// What the syscall a seccomp filter turned away returns: an errno, or 0.
 	seccomp_errno u64
+	seccomp_return u64
+	seccomp_signal SeccompSignal
 	// The promises a call this thread is making broke, with pledge_set, or
 	// 0; the thread is killed on its way back to userspace. And the call's
 	// number, for the report. See proc/pledge.v.
 	pledge_violation u64
 	pledge_syscall   i64
+	// Its second argument, which names the request for ioctl and fcntl.
+	pledge_argument  u64
 	// Set on the way out of a syscall that is being rewound to run again, for
 	// the signal dispatched next to take back if its handler wants EINTR.
 	restarting_syscall bool
@@ -191,6 +253,9 @@ pub mut:
  memory_until_ns u64
  io_context &cgcontrol.Group = unsafe { nil }
  io_context_active bool
+	// Shared scheduler representation; the x86 LinuxKPI API is opt-in.
+	// Zero is unpinned, with no inherited or separately allocated owner.
+	linuxkpi_migration_pin u64
 }
 
 pub fn (t &Thread) current_syscall() (i64, u64) {
@@ -199,7 +264,30 @@ pub fn (t &Thread) current_syscall() (i64, u64) {
 
 // The caller frees the text.
 pub fn (t &Thread) syscall_args_text() string {
-	mut text := lib.new_text(160)
+	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
+	unsafe { *text = lib.new_text(160) }
+	// tick: what the last timer tick on its CPU interrupted, which is where a
+	// running thread is. saved: gpr_state, from when it last left its CPU or a
+	// signal was set up, which for a thread that keeps its CPU is old.
+	text.add('el=')
+	text.add_unsigned(cpu.read_currentel())
+	text.add(' tick_pc=0x')
+	text.add_radix(t.tick_pc, 16, 0)
+	text.add(' tick_lr=0x')
+	text.add_radix(t.tick_lr, 16, 0)
+	text.add(' tick_sp=0x')
+	text.add_radix(t.tick_sp, 16, 0)
+	text.add(' tick_pstate=0x')
+	text.add_radix(t.tick_pstate, 16, 0)
+	text.add(' saved_pc=0x')
+	text.add_radix(t.gpr_state.pc, 16, 0)
+	text.add(' lr=0x')
+	text.add_radix(t.gpr_state.x30, 16, 0)
+	text.add(' sp=0x')
+	text.add_radix(t.gpr_state.sp, 16, 0)
+	text.add(' pstate=0x')
+	text.add_radix(t.gpr_state.pstate, 16, 0)
+	text.add(' ')
 	text.add('x1=0x')
 	text.add_radix(t.syscall_x1, 16, 0)
 	text.add(' x2=0x')
@@ -231,8 +319,13 @@ pub fn (t &Thread) syscall_args_text() string {
 pub const interrupted_errno = 512
 
 pub fn current_thread() &Thread {
+	// A timer may migrate us after reading the CPU number. Keep the slot
+	// lookup on that CPU, then restore the caller's complete interrupt mask.
+	saved := cpu.interrupt_save()
 	cpu_num := cpu.read_tpidr_el1()
-	return unsafe { &Thread(per_cpu_current_thread[cpu_num]) }
+	thrd := unsafe { &Thread(per_cpu_current_thread[cpu_num]) }
+	cpu.interrupt_restore(saved)
+	return thrd
 }
 
 pub fn set_current_thread(cpu_num u64, thrd &Thread) {

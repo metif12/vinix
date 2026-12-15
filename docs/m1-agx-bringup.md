@@ -2,7 +2,7 @@
 
 This pins the one boot handoff the native AGX driver supports on a base M1, so
 that a failed bring-up is a driver bug rather than an unpinned input. Everything
-below is what `kernel/modules/gpu/agx/driver/driver.v` actually reads; it is not
+below is what `kernel/gpu/agx/driver/driver.v` actually reads; it is not
 a wish list.
 
 Scope is base M1 only. `hw.get_config()` recognises exactly two chip IDs,
@@ -14,8 +14,8 @@ Scope is base M1 only. `hw.get_config()` recognises exactly two chip IDs,
 | --- | --- |
 | Bootloader | m1n1 in its Linux/FDT hand-off mode. Vinix consumes a flattened device tree, not the Apple DeviceTree. |
 | GPU node `compatible` | `apple,agx-g13g` (preferred) or the older `apple,agx-t8103`. |
-| Firmware ABI | 12.3.0, published as `apple,firmware-abi = <12 3 0>`. |
-| Firmware image | The macOS 12.3-era G13 firmware. The ABI tuple is checked, the image is not: a newer image behind a 12.3 tuple will be accepted and will then disagree with every structure in `gpu/agx/fw`. |
+| Firmware ABI | 12.3.0 or 13.5.0, published as `apple,firmware-abi` or `apple,firmware-compat`. |
+| Firmware image | The image matching the declared ABI. Vinix checks the tuple, not the image. InitData, work commands, microsequences and queue objects select their layouts from this ABI. |
 
 `gpu,t8103` selects the native Apple DeviceTree path instead. That path is not
 supported yet, but the gap is now a short named list rather than an open
@@ -186,13 +186,15 @@ Everything before the last two lines is bring-up working on hardware:
 * **All thirteen G13 ABI self-checks pass.** They print only on failure, and the
   fragment command layout that failed the previous boot was the last one wrong.
 
-### The firmware ABI is the live blocker
+### Firmware ABI evidence and current implementation
 
-`apple,firmware-compat 13.5.0`. This machine's installed GPU firmware speaks the
-**13.5** ABI; `gpu/agx/fw` implements **12.3** and nothing else — its HwDataB is
-explicitly the pre-13.0b4 layout. The probe refuses and touches no power domain
-or ASC register, which is correct: the structures it would publish describe a
-different firmware.
+The boot log above records an earlier implementation that refused 13.5. The
+current driver accepts both 12.3 and 13.5 and constructs versioned InitData,
+HwData, work commands, queue objects and microsequences. The enum spelling
+`v13_5_partial` is retained in code; it no longer means that probe rejects this
+ABI. `tests/agx-g13-abi` and `tests/agx-g13-layouts` check the two layouts on
+the host. Successful firmware execution still needs the acceptance sequence
+below.
 
 Note the spelling. An M1 Air carries `apple,firmware-compat` and no
 `apple,firmware-abi` at all, so the fallback name is the one that turns up on
@@ -207,33 +209,154 @@ $ cat "/Volumes/EFI - FEDOR/asahi/SystemVersion.plist"
         ProductBuildVersion     22G74
 ```
 
-So the GPU firmware is macOS 13.5's, which is also the ABI Asahi's own driver
-targets for G13. Reaching a first accepted command on this machine means meeting
-13.5 somewhere.
+The installed m1n1 firmware bundle and the currently running macOS driver are
+separate inputs. macOS 26.3.1 on this Air does not make its m1n1 firmware bundle
+speak the macOS 26 ABI. Preserve that distinction when recovering layouts.
 
-There are two honest ways past this, and only two:
+### Live M1 failure protocol recovery (2026-10-18)
 
-1. **Boot firmware that speaks 12.3.** The tuple is not a setting — it reports
-   what m1n1 found installed — so this means installing a 12.3-era AGX firmware
-   bundle on the machine. It matches what this tree already implements and is
-   the shortest route to a first accepted command.
-2. **Implement the 13.5 ABI.** The 12.3 structures here are complete and
-   byte-validated; 13.0b4 moved HwDataB and the InitData graph, so this is a
-   real port, not a version bump.
+Connected to the MacBookAir10,1 through the host named in `deploy-to-m1.sh` and
+read its SGX/accelerator properties and active Preboot kernel cache. The
+`/System/Library/KernelCollections/BootKernelExtensions.kc` file on this machine
+is an x86 image; the running ARM collection is selected by `boot/active` under
+Preboot and lives at `System/Library/Caches/com.apple.kernelcaches/kernelcache`.
 
-Editing the accepted tuple is not a third option. It would publish 12.3
-structures to firmware expecting 13.5 — the exact failure the check exists to
-prevent, moved from a refusal at boot to undefined behaviour after power-up.
+The extracted `AGXG13G` has UUID `AE55928C-9E24-3571-B472-8ECEEB2E5EA1` and
+SHA-256 `7a7044d6ce4c9599683b94453e2ea5af0d85a64cce9eebb53e724d3eaca36428`.
+`tools/agx-re/check_g13_failure.v` pins these observations to its instructions:
 
-One more thing worth knowing before trying to finish it:
+* `AGXFirmware::drainFirmwareEventRing` checks both read and write indices
+  against capacity with unsigned comparisons before testing for an empty ring
+  or fetching entries. Equal out-of-range pointers are still invalid.
+* Event tag 8 has a separate channel-error dispatch; it is not an unknown event
+  that the host can just ignore.
+* `AGXArmFirmware::isFirmwareStoppedForHostRecovery` tests a shared halt word.
+  Its current native runtime offset is `0x4a20`. This is **not** a 13.5 wire
+  offset: m1n1's version-independent `InitData_FWStatus` places `halt_count`,
+  `halted` and `resume` at `0x10`, `0x20` and `0x30`. The reference-contract
+  checker validates this older layout separately.
 
-* `AGXAccelerator::applyLeakageEquation` is a double-precision, `pow()`-based
-  *thermal* model. It is not the per-pstate table, and it could not be used in
-  this kernel anyway — the AArch64 build is `-mgeneral-regs-only`, which is why
-  every coefficient here is carried as a raw IEEE-754 word.
+Vinix now rejects corrupt TX/RX indices before accessing ring memory, retains
+a sticky channel error, handles tag 8 as fatal, and polls the G13 halt word even
+without an event. Fatal events stop the drain immediately. The worker stops
+firmware CPUs before failure callbacks release job resources; it does not
+resume queues that have not been repaired. Firmware-control waits also stop
+when the worker reports a failure.
 
-So the remaining work is reproducing a fuse read and finding a source for a
-maximum power, not reconstructing a power model.
+Compute batches and paired render submissions write their rings directly,
+bypassing `TxChannel.enqueue`. Those paths now check outer channel indices and
+inner workqueue write/done indices before publishing anything. They also issue
+the full-system publication barrier before advancing each inner and outer
+write pointer. Without these barriers firmware could observe a new pointer
+before the commands it names were visible. The reference-contract checker
+checks the ordering in both publishers as well as the ordinary TX helper.
+
+```sh
+v run tests/agx-g13-failure/run.v --sanitize
+v run tools/agx-re/check_g13_failure.v path/to/AGXG13G.macho
+```
+
+The host fixture executes the production publishers, channel, event,
+health-check, worker and shutdown functions with hardware services replaced.
+It covers both G13 ABIs, ring wrap/full/empty, malformed indices including equal invalid indices,
+all six log subchannels, fatal-event ordering, and shutdown before failure
+callbacks. The native fixture also passes on the M1 Air over SSH. These are
+protocol checks, not a Vinix boot or a GPU-rendering result. Apple binaries and
+live captures remain untracked under `tools/agx-re/build`.
+
+### Verified GPU test deployment (2026-10-18)
+
+Built an isolated snapshot of `f53bb378d`, including the G13 publication and
+failure-handling fixes in `a5b3be959`. The AArch64 kernel uses `LIMINE_MP=1`;
+the compact desktop image includes the static and GPU desktops, Mesa 25.0.5
+Asahi, Firefox, and `run-m1-agx-smoke`. The complete desktop image preflight
+passes, including comparison of the archived triangle C source against the
+snapshot's V source. The compressed image is 280935554 bytes.
+
+The installed boot profile selects `vinix.apple_gpu=1 vinix.apple_dcp=0
+vinix.apple_speakers=0` so this kernel skips speaker initialization entirely.
+It retains the Air's existing persistent-partition configuration and inherited
+framebuffer.
+
+| Input | SHA-256 |
+| --- | --- |
+| Kernel | `e983bd8a4f179fbb307edb3df4e5ceeb6dde1bdc6299bdbbe63d4626974073dc` |
+| Compressed desktop image | `7c0b8f2b4fb7346e47289b8f806dc83675d1c1f1f057427809a6b5ba247201ae` |
+| Limine 12.9.3 EFI loader | `3a23c79b75dd78fbacb6430472ce4aa5e90ef89089a4970459a0282cf44ccb4f` |
+
+Deployed over SSH to the MacBookAir10,1 host named in `deploy-to-m1.sh`.
+The exact transferred image passed the desktop GPU preflight on the Air, and
+`e2fsck -p` reported its configured Vinix data filesystem clean. The installed
+kernel, image, and loader on `disk0s4` match the SHA-256 values above; all four
+Limine configuration copies match and include the GPU-on and speakers-off
+flags. The existing `m1n1/boot.bin` and `vendorfw/u-boot` boot chain was retained.
+The installer synced and unmounted the EFI partition, then reported
+`VINIX M1 GPU DEPLOY: VERIFIED (GPU enabled, speakers disabled)`.
+
+The successful installation log is `logs/m1-deploy-install-verified-20261018.log`.
+The isolated build and native V deployment helpers remain under
+`logs/m1-gpu-deploy-20261018` and `logs/m1-{push,install}-20261018.v`.
+The Air was left running macOS for the user to reboot into Vinix. Hardware
+boot, compute, and render acceptance remain untested; after boot, run
+`run-m1-agx-smoke --rebuild` to exercise the installed native GPU test.
+
+Booted on 2026-11-30 with the GPU off, that kernel panicked in the SSD driver,
+which lacks `09edc5419` there. It is not a working baseline.
+
+### Render on the M1 (2026-11-30)
+
+`55b9abb08` was booted on the MacBookAir10,1 with
+`vinix.apple_gpu=1 vinix.hang_dump=1 vinix.apple_speakers=0`: the GPU on, and
+the SSD, speaker, DCP and Wi-Fi drivers off, so `/root` was in RAM. The kernel
+was built with `LIMINE_MP=1` by V `c23cc1e`; Mesa is 25.0.5 Asahi.
+
+| Input | SHA-256 |
+| --- | --- |
+| Kernel | `02eca11c545160fab3758f05715afb7df115a8d6f17755d580ee72d91874d8f0` |
+| Compressed desktop image | `764c9ba95a67f75af7a9b6520ca02d01747e150749a32594083bdcd1777cd7c0` |
+| Limine 12.9.3 EFI loader | `3a23c79b75dd78fbacb6430472ce4aa5e90ef89089a4970459a0282cf44ccb4f` |
+
+It reached the desktop, and in a Terminal there:
+
+- `/dev/dri/renderD128` was present;
+- `gfx-agxcheck` passed: GPU buffer objects, their addresses, and drawing into
+  them, which this API still does on the CPU;
+- `run-m1-agx-smoke` printed `VINIX M1 AGX RENDER TEST: PASS`, which it does
+  only for the `Apple M1` renderer after checking rendered pixels.
+
+The triangle showed for an instant and the machine kept running: that build
+copied its one frame to `/dev/fb0` without the compositor, which then painted
+over it. Photographed afterwards, the part of it that no window covered was still
+there, and the Terminal showed a second pass and `Apple M1 (G13G B1)`. Later
+builds show the frame in a window of its own (`gl-triangle/showframe`).
+
+`cb6968408` was booted next with the SSD driver on as well, its ext2 volume mounted
+read-write at `/root` (`vinix.apple_ans=1 vinix.persist=`). It reached the desktop,
+and the triangle stayed in a window of its own. The account registered there was
+on the disk after a restart and could sign in. The report of `gpucheck` was not
+saved: run by the registered user, it could not write to `/root`.
+
+The results were read off the screen and reported by the person at the
+machine; no boot log, fault line or telemetry was captured. Of the acceptance
+sequence below this covers the render node and one triangle. The clear, compute,
+lifecycle, telemetry and recovery steps remain untested.
+
+The builds of November 29 and 30 before `f63c5ae0d` had hung before the desktop,
+with the GPU on or off: their timer FIQ had a NULL handler. With that commit the
+Air also reaches the desktop with the GPU off.
+
+### The gfx kernel on an M1's GPU (2026-11-30)
+
+gfx now executes on the G13 with a compute kernel it assembles itself
+(`gfx/agx_kernel.v`). The same machine code was run on the MacBookAir10,1's GPU
+under macOS 26.3.1, through a Metal binary archive
+(`gfx/agx_metal_test.v`): 120 random pictures, up to 1200x800 and 60 commands
+each, came out with every pixel as `gfx/cpu.v` defines it, and deliberately broken
+kernels did not. That checks the instructions. The pipeline words and the command
+stream gfx writes, and Vinix's compute path under them, have not run on hardware:
+they have been through the kernel's DRM driver with the fake G17 in QEMU
+(`gfx/tools/agx_vm.v`). `gfx-gpucheck` is the check to run on the M1; it and the
+desktop refuse the GPU and draw on the CPU if any of it is wrong.
 
 ## Acceptance sequence
 
@@ -246,20 +369,93 @@ executed anything. In order:
    node appears.
 2. **Compute.** Submit one small compute job that writes a known pattern, wait
    on a firmware-backed fence, and read the result back from the CPU.
+   `gfx-gpucheck` does this with gfx's own kernel and `gfx-gpucheck-mesa`
+   with Mesa's compiler; each ends in `GFX GPU CHECK: PASS` or says what failed.
 3. **Render.** Render an offscreen clear and a triangle, then compare pixels.
    Do not make display-controller takeover a prerequisite: `kernel/main_arm64.v`
    has independent GPU and DCP switches, so keep the inherited framebuffer and
    read back offscreen.
 4. **Lifecycle.** Repeat across allocate/free, mapping reuse, process exit and
    several contexts. Check for leaked objects, stale mappings and stuck fences.
+5. **Telemetry.** Before and after `run-m1-agx-smoke`, read
+   `/sys/class/drm/renderD128/device/agx_stats` and `gpu_memory`
+   ([G13 statistics](m1-agx-stats.md)). `jobs` should grow by the submissions
+   the test made and `busy_ns` should grow; `pstate` and `util1`..`util4` should
+   rise while it renders. `readlink /sys/dev/char/226:128/device/subsystem`
+   should end in `bus/platform`, and that device's `uevent` should name
+   `OF_FULLNAME=/soc/gpu@206400000` ([DRM sysfs](m1-agx-drm-sysfs.md)). As
+   root, `/sys/kernel/debug/dri/0/asahi_stats` should show `messages` and the
+   per-kind counts growing between two reads, with `captured_ns` near `now_ns`
+   ([raw statistics](m1-agx-stats.md#raw-statistics-in-debugfs)). While a
+   GL client runs, `grep -H drm- /proc/<pid>/fdinfo/*` should show
+   `drm-driver: asahi` and its memory ([fdinfo](m1-agx-fdinfo.md)).
+6. **Recovery.** Keep the serial log. These lines are logged and the GPU keeps
+   running, as on Asahi: `agx: Fault addr=...`, `agx: fault event without a
+   valid G13 fault register`, `agx: GPU firmware did not halt ...; cannot
+   recover`, `agx: channel error names pipe ...; nothing to recover`,
+   `agx: no workqueue for channel error slot ...`, `agx: RecoverChannel
+   doorbell send failed` and `agx: timed out waiting for RecoverChannel; its
+   queue stays pinned`. The last means later device-control commands will also
+   time out until the firmware catches up ([RecoverChannel](m1-agx-recover-channel.md)).
+
+The GPU driver initialises before the display and framebuffer drivers
+(`kernel/main_arm64.v`), so it is `card0` and `renderD128`. Vinix numbers a
+render node 128 plus the card number, where Linux numbers render nodes on their
+own; `run-m1-agx-smoke` and Vinix's Mesa patch name `renderD128` directly. If a
+boot log shows the GPU as a later card, they will not find it.
+
+### One boot, one report
+
+`gpucheck` collects this evidence in one run, so that one boot of the M1
+yields all of it. The M1 GPU image ships it; `v run tools/gpucheck/build.v
+gpucheck` builds it alone. For Omarchy's Mesa, copy a root staged with
+`tests/omarchy-mesa/stage.v` to `/root/omarchy-mesa`. Then, in a Terminal on the
+M1:
+
+```sh
+gpucheck                  # report here and in ~/gpucheck-<seconds>.md
+vinix-auth run gpu-check  # as root: also asahi_stats and Omarchy's Mesa;
+                          # report here and in /root/gpucheck-<seconds>.md
+```
+
+Nobody logs in as root. `gpu-check` is an authorised action
+([accounts](accounts.md)) that runs exactly `gpucheck`, with no arguments, for an
+administrator who gives their password. It runs outside the desktop's session, so
+there the triangle goes to `/dev/fb0`.
+
+It does the following, and marks each problem it finds:
+
+- **Boot evidence:** lists every `agx:` line from `/proc/bootlog` except the
+  firmware log, which it counts.
+- **Identity:** checks the asahi render node's `subsystem` link and its
+  `uevent` compatibles.
+- **Telemetry:** reads `agx_stats`, `gpu_memory` and `asahi_stats`.
+- **Vinix's Mesa:** runs `run-m1-agx-smoke`.
+- **Omarchy's Mesa:** chroots into its root and runs `vulkaninfo --summary`,
+  `eglinfo -B` and `peglgears`. The renderer must be the Apple M1, and
+  `peglgears` must hold memory on the asahi device in its fdinfo while it
+  runs.
+- **After rendering:** reads the telemetry again and requires completed jobs
+  to have grown.
+- **Recovery:** counts the lines listed in step 6.
+
+With `/root` on the Vinix disk the report survives reboots, in the home too: homes
+are kept in `/root/home`. `tests/gpucheck` runs it in QEMU,
+where there is no Apple GPU, and checks that it reports each missing piece.
+`--no-render` only reads; it runs nothing.
 
 ## Known unproven
 
-* No step of the sequence above has been run on hardware from this tree.
+* Of the sequence above, the render node and one triangle have passed on
+  hardware ([Render on the M1](#render-on-the-m1-2026-11-30)); the other steps
+  have not been run there.
 * The native Apple DeviceTree path is still gated; see above for the four
   inputs it is short of.
-* The 12.3.0 gate checks the device tree's claim, not the firmware image.
+* The ABI check validates the device tree's claim, not the firmware image.
 * Userspace is a separate acceptance criterion. The submission interface is
   pinned to a particular Mesa-era UAPI (`drm_ioctl.validate_asahi_25_layouts()`),
   and whether userspace selects the native driver and emits commands and shaders
-  this kernel accepts is not covered here.
+  this kernel accepts is covered only as far as Vinix's Mesa drawing that one
+  triangle. Omarchy's prebuilt Mesa 26.3 runs
+  on Vinix in QEMU from a staged glibc root, but QEMU has no Apple GPU
+  ([running it on Vinix](m1-agx-mesa-interface.md#running-it-on-vinix)).

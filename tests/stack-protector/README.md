@@ -1,6 +1,6 @@
 # V stack protector
 
-`python3 run.py` links the actual V guard and failure handler to independent V
+`tests/stack-protector/run` links the actual V guard and failure handler to independent V
 callers built with global `-fstack-protector-strong`. It checks the guard's static
 placeholder, 1,000 successful replacements and protected-frame returns, then
 requires the V panic path when a child's guard is deliberately changed under
@@ -17,14 +17,14 @@ guest boots; host tests cannot access ARM privileged identification registers.
 compiler on an ARM host. The original 57-line C caller is recoverable at
 `27aaf760fd4cc92fd3641984718e43d9e923404f:tests/stack-protector/host.c`.
 
-`python3 diagnostic.py` tests both real V serial adapters through mocked byte
+`./diagnostic` tests both real V serial adapters through mocked byte
 outputs under ASan/UBSan. Independent V callers check borrowed NUL-terminated
 messages and 2,003 hexadecimal fault records against `snprintf`, including
 zero, all-one and high-bit values. Allocator imports are rejected. The actual
 fault probes and recovery labels live in architecture assembly files and are
 exercised by the opt-in kernel-stack-guards QEMU fixtures.
 
-`python3 run_diagnostic.py --arch aarch64 --kernel-dir /path/to/kernel
+`./run-diagnostic --arch aarch64 --kernel-dir /path/to/kernel
 --state-dir /path/to/new/guest` runs the same oracle with the unchanged V
 diagnostic policy on a native guest. Use `--arch x86_64` and `CC_AMD64` for
 the other architecture. The original 55-line C oracle is recoverable at

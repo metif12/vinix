@@ -33,10 +33,10 @@ echo "VINIX DESKTOP FIREFOX TEST: START"
 mkdir -p /tmp /run/user/0 /dev/shm /var/log /tmp/.X11-unix /var/lib/xkb
 chmod 1777 /tmp /dev/shm /tmp/.X11-unix
 
-if [ -x /usr/share/vinix/x-window-check.py ]; then
-	x_window_check=/usr/share/vinix/x-window-check.py
+if [ -x /usr/share/vinix/x-window-check ]; then
+	x_window_check=/usr/share/vinix/x-window-check
 else
-	x_window_check=/root/x-window-check.py
+	x_window_check=/root/x-window-check
 fi
 
 /usr/bin/vinix-desktop --open=Firefox &
@@ -79,7 +79,7 @@ while [ "$j" -lt 300 ]; do
 	if ! kill -0 "$desktop_pid" 2>/dev/null; then
 		fail "the compositor exited after ${j}s"
 	fi
-	if /usr/bin/python3 "$x_window_check" "$display" 'Firefox' 2>/dev/null; then
+	if "$x_window_check" "$display" 'Firefox' 2>/dev/null; then
 		mapped=true
 		break
 	fi
@@ -98,25 +98,7 @@ fi
 painted=false
 k=0
 while [ "$k" -lt 300 ]; do
-	sample=$(/usr/bin/python3 -c '
-import mmap, os, sys
-# Look at the surface the way the compositor does — through a shared mapping.
-# Reading the file instead did not reflect what the compositor was showing.
-# Sampling rather than scanning keeps this cheap enough to run once a second
-# beside the browser it is watching.
-#
-# The size is reported with the count so that a check which silently sampled
-# the wrong span cannot pass for the wrong reason.
-f = open(sys.argv[1], "rb")
-size = os.fstat(f.fileno()).st_size
-view = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-seen = set()
-for i in range(1000):
-    at = 4096 + (size - 8192) * i // 1000
-    block = view[at:at + 64]
-    for offset in range(0, len(block) - 3, 4):
-        seen.add(block[offset:offset + 3])
-print(size, len(seen))' "$surface/Xvfb_screen0" 2>/dev/null)
+	sample=$(/usr/share/vinix/surface-probe colors-with-size "$surface/Xvfb_screen0" 2>/dev/null)
 	set -- $sample
 	surface_bytes=${1:-0}
 	colours=${2:-0}

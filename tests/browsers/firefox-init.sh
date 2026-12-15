@@ -32,14 +32,17 @@ mkdir -p /tmp /run/user/0 /dev/shm /var/log /tmp/.X11-unix /var/lib/xkb
 chmod 1777 /tmp /dev/shm /tmp/.X11-unix
 
 # A persistent /root can shadow the copy the image ships there.
-if [ -x /usr/share/vinix/x-window-check.py ]; then
-	x_window_check=/usr/share/vinix/x-window-check.py
+if [ -x /usr/share/vinix/x-window-check ]; then
+	x_window_check=/usr/share/vinix/x-window-check
 else
-	x_window_check=/root/x-window-check.py
+	x_window_check=/root/x-window-check
 fi
 
 display=:99
-surface=/tmp/vinix-firefox
+surface=/run/vinix-hosted-x11/firefox-$$
+# The bridge creates this surface and its X11 cookie. The independent window
+# probe must use the same authority to connect to the private display.
+export XAUTHORITY="$surface/Xauthority"
 # The bridge treats end of file on stdin as "the window closed", so its input
 # pipe has to stay open for as long as the test runs.
 sleep 3600 | /usr/bin/vinix-wine-host "$display" "$surface" 1280x900x24 \
@@ -61,7 +64,7 @@ while [ "$i" -lt 300 ]; do
 		surfaced=true
 		echo "VINIX FIREFOX PASS: the hosted display has a framebuffer"
 	fi
-	if /usr/bin/python3 "$x_window_check" "$display" 'Mozilla Firefox' 2>/dev/null; then
+	if "$x_window_check" "$display" 'Mozilla Firefox' 2>/dev/null; then
 		mapped=true
 		break
 	fi
@@ -82,23 +85,7 @@ if [ "$mapped" = true ]; then
 	painted=false
 	k=0
 	while [ "$k" -lt 240 ]; do
-		colours=$(/usr/bin/python3 -c '
-import mmap, sys
-# Look at the surface the way the compositor does — through a shared mapping.
-# Reading the file instead returns what is on the disk behind it, which is not
-# what the X server has drawn. Sampling rather than scanning keeps this cheap
-# enough to run once a second beside the browser it is watching.
-f = open(sys.argv[1], "rb")
-f.seek(0, 2)
-size = f.tell()
-view = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-seen = set()
-for i in range(1000):
-    at = 4096 + (size - 8192) * i // 1000
-    block = view[at:at + 64]
-    for offset in range(0, len(block) - 3, 4):
-        seen.add(block[offset:offset + 3])
-print(len(seen))' "$surface/Xvfb_screen0" 2>/dev/null)
+		colours=$(/usr/share/vinix/surface-probe colors "$surface/Xvfb_screen0" 2>/dev/null)
 		[ -n "$colours" ] || colours=0
 		if [ "$colours" -gt 8 ]; then
 			painted=true

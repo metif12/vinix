@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
 
 import time
@@ -52,7 +53,10 @@ fn C.strrchr(&char, i32) &char
 fn C.strstr(&char, &char) &char
 fn C.strpbrk(&char, &char) &char
 fn C.strspn(&char, &char) usize
+fn C.strcspn(&char, &char) usize
 fn C.strcat(&char, &char) &char
+fn C.strncat(&char, &char, usize) &char
+fn C.strtok_r(&char, &char, &&char) &char
 fn C.strcoll(&char, &char) i32
 fn C.strncmp(&char, &char, usize) i32
 fn C.strncasecmp(&char, &char, usize) i32
@@ -62,6 +66,7 @@ fn C.strtoll(&char, &&char, i32) i64
 fn C.strtoul(&char, &&char, i32) u64
 fn C.strtoull(&char, &&char, i32) u64
 fn C.strtof(&char, &&char) f32
+fn C.strtod(&char, &&char) f64
 fn C.getpid() i32
 fn C.getenv(&char) &char
 fn C.setenv(&char, &char, i32) i32
@@ -136,24 +141,19 @@ fn C.lrint(f64) i64
 fn C.lrintf(f32) i64
 fn C.llrint(f64) i64
 fn C.llrintf(f32) i64
-fn C.ios_signal(i32, voidptr) voidptr
-fn darwin_signal(number i32, handler voidptr) voidptr {
-    if number !in [i32(2), 4, 6, 8, 9, 11, 13, 15] { darwin_set_errno(22); return unsafe { voidptr(-1) } }
-    return C.ios_signal(number, handler)
+fn C.clock_gettime_nsec_np(i32) u64
+fn darwin_mach_absolute_time() u64 {
+	$if macos {
+		// V's Darwin monotonic helper subtracts process start. Mach time and
+		// Core Animation instead share the system's absolute uptime origin.
+		return C.clock_gettime_nsec_np(C.CLOCK_UPTIME_RAW)
+	}
+	return u64(time.sys_mono_now())
 }
-fn darwin_mach_absolute_time() u64 { return u64(time.sys_mono_now()) }
 fn darwin_timebase_info(info &u32) i32 {
     if info == unsafe { nil } { return 4 }
     unsafe { info[0] = 1; info[1] = 1 }
     return 0
-}
-fn darwin_memcpy_checked(destination voidptr, source voidptr, size usize, capacity usize) voidptr {
-    if size > capacity { panic('iOS: fortified memcpy exceeds destination') }
-    return C.memcpy(destination, source, size)
-}
-fn darwin_memset_checked(destination voidptr, value i32, size usize, capacity usize) voidptr {
-    if size > capacity { panic('iOS: fortified memset exceeds destination') }
-    return C.memset(destination, value, size)
 }
 fn darwin_stack_fail() { panic('iOS: native stack protector detected corruption') }
 fn darwin_memset_pattern(destination voidptr, pattern voidptr, length usize, width usize) {
@@ -171,6 +171,7 @@ fn darwin_memset_pattern4(destination voidptr, pattern voidptr, length usize) { 
 fn darwin_memset_pattern8(destination voidptr, pattern voidptr, length usize) { darwin_memset_pattern(destination, pattern, length, 8) }
 fn darwin_memset_pattern16(destination voidptr, pattern voidptr, length usize) { darwin_memset_pattern(destination, pattern, length, 16) }
 fn fixed_symbol(symbol string) ?u64 {
+	if symbol == '_memset_s' { return u64(unsafe { voidptr(darwin_memset_s) }) }
     return match symbol {
 		// wchar_t is signed 32-bit in both Darwin ARM64 and the native libc.
 		'_wmemchr' { u64(unsafe { voidptr(C.wmemchr) }) }
@@ -195,6 +196,8 @@ fn fixed_symbol(symbol string) ?u64 {
 		'___sincos_stret' { u64(unsafe { voidptr(darwin_sincos_double) }) }
 		'_ldexp' { u64(unsafe { voidptr(C.ldexp) }) }
 		'_ldexpf' { u64(unsafe { voidptr(C.ldexpf) }) }
+		'_logbf' { u64(unsafe { voidptr(darwin_logbf) }) }
+		'_nextafterf' { u64(unsafe { voidptr(darwin_nextafterf) }) }
 		'_frexp' { u64(unsafe { voidptr(C.frexp) }) }
 		'_modf' { u64(unsafe { voidptr(C.modf) }) }
 		'_modff' { u64(unsafe { voidptr(C.modff) }) }
@@ -207,16 +210,19 @@ fn fixed_symbol(symbol string) ?u64 {
 		'_llrint' { u64(unsafe { voidptr(C.llrint) }) }
 		'_llrintf' { u64(unsafe { voidptr(C.llrintf) }) }
 		'_setlocale' { u64(unsafe { voidptr(darwin_setlocale) }) }
-        '_realloc' { u64(unsafe { voidptr(C.realloc) }) }
+        '_realloc' { u64(unsafe { voidptr(darwin_realloc) }) }
         '_strcpy' { u64(unsafe { voidptr(C.strcpy) }) }
         '_strncpy' { u64(unsafe { voidptr(C.strncpy) }) }
-        '_strdup' { u64(unsafe { voidptr(C.strdup) }) }
+        '_strdup' { u64(unsafe { voidptr(darwin_strdup) }) }
         '_strchr' { u64(unsafe { voidptr(C.strchr) }) }
         '_strrchr' { u64(unsafe { voidptr(C.strrchr) }) }
         '_strstr' { u64(unsafe { voidptr(C.strstr) }) }
         '_strpbrk' { u64(unsafe { voidptr(C.strpbrk) }) }
         '_strspn' { u64(unsafe { voidptr(C.strspn) }) }
+        '_strcspn' { u64(unsafe { voidptr(C.strcspn) }) }
         '_strcat' { u64(unsafe { voidptr(C.strcat) }) }
+        '_strncat' { u64(unsafe { voidptr(C.strncat) }) }
+        '_strtok_r' { u64(unsafe { voidptr(C.strtok_r) }) }
         '_strcoll' { u64(unsafe { voidptr(C.strcoll) }) }
         '_strncmp' { u64(unsafe { voidptr(C.strncmp) }) }
         '_strncasecmp' { u64(unsafe { voidptr(C.strncasecmp) }) }
@@ -226,6 +232,10 @@ fn fixed_symbol(symbol string) ?u64 {
         '_strtoul' { u64(unsafe { voidptr(C.strtoul) }) }
         '_strtoull' { u64(unsafe { voidptr(C.strtoull) }) }
         '_strtof' { u64(unsafe { voidptr(C.strtof) }) }
+        '_atof' { u64(unsafe { voidptr(darwin_atof) }) }
+        '_atoll' { u64(unsafe { voidptr(darwin_atoll) }) }
+        '_nan' { u64(unsafe { voidptr(darwin_nan) }) }
+        '_nanf' { u64(unsafe { voidptr(darwin_nanf) }) }
         '_getpid' { u64(unsafe { voidptr(C.getpid) }) }
         '_getenv' { u64(unsafe { voidptr(C.getenv) }) }
         '_setenv' { u64(unsafe { voidptr(C.setenv) }) }
@@ -275,13 +285,17 @@ fn fixed_symbol(symbol string) ?u64 {
         '_fmodf' { u64(unsafe { voidptr(C.fmodf) }) }
         '_atan2' { u64(unsafe { voidptr(C.atan2) }) }
         '_atan2f' { u64(unsafe { voidptr(C.atan2f) }) }
-        '_calloc' { u64(unsafe { voidptr(C.calloc) }) }
+        '_calloc' { u64(unsafe { voidptr(darwin_calloc) }) }
         '_floor' { u64(unsafe { voidptr(C.floor) }) }
         '_signal' { u64(unsafe { voidptr(darwin_signal) }) }
         '_mach_absolute_time' { u64(unsafe { voidptr(darwin_mach_absolute_time) }) }
         '_mach_timebase_info' { u64(unsafe { voidptr(darwin_timebase_info) }) }
         '___memcpy_chk' { u64(unsafe { voidptr(darwin_memcpy_checked) }) }
+        '___memmove_chk' { u64(unsafe { voidptr(darwin_memmove_checked) }) }
         '___memset_chk' { u64(unsafe { voidptr(darwin_memset_checked) }) }
+        '___strcat_chk' { u64(unsafe { voidptr(darwin_strcat_checked) }) }
+        '___strncpy_chk' { u64(unsafe { voidptr(darwin_strncpy_checked) }) }
+        '___darwin_check_fd_set_overflow' { u64(unsafe { voidptr(darwin_check_fd_set_overflow) }) }
         '___stack_chk_fail' { u64(unsafe { voidptr(darwin_stack_fail) }) }
         else { return none }
     }

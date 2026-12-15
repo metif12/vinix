@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module cachekey
 
 import crypto.sha256
-import os
+import tools.packages.imageinputs
 
 pub struct DesktopTool {
 pub:
@@ -34,14 +35,17 @@ pub fn desktop_prepare(root_path string, compiler_path string, env map[string]st
 	// resolved among these defaults even though its recursive generation is kept
 	// separate from the large layers' root-only generations.
 	for name in desktop_layer_order { layers << selected[name] }
+	if (env['VINIX_CODEX_STAGING'] or { '' }) != '' {
+		layers << env_path(env, 'VINIX_CODEX_STAGING', '')!
+	}
 	x11 := selected['VINIX_X11_STAGING']
 	doom := selected['VINIX_DOOM_STAGING']
 	gpu := env_path(env, 'VINIX_GPU_SYSROOT', join_path(root, 'build-aarch64-x11/sysroot'))!
-	sibling := join_path(parent_path(root), 'ui2')
+	sibling := join_path(parent_path(root), 'ui')
 	ui_default := if path_is_file(sibling + '/v.mod')! {
 		sibling
 	} else {
-		join_path(root, 'third_party/ui2')
+		join_path(root, 'third_party/ui')
 	}
 	ui := env_path(env, 'VINIX_UI2_SOURCE', ui_default)!
 	mut sources := []string{}
@@ -54,8 +58,8 @@ pub fn desktop_prepare(root_path string, compiler_path string, env map[string]st
 	}
 	// Native helper changes must invalidate an existing image just as edits to
 	// the former Python producers did. This is an explicit cache format upgrade.
-	for item in ['build-support/cachekey', 'build-support/cache_query.v',
-		'build-support/_cache_native.py'] {
+	for item in ['build-support/cachekey', 'build-support/cachecli',
+		'build-support/content-key', 'build-support/content-key.v', 'build-support/staging-cache', 'build-support/staging-cache.v', 'build-support/desktop-build-key', 'build-support/desktop-build-key.v', 'tools/packages'] {
 		sources << join_path(root, item)
 	}
 	wifi := env['VINIX_WIFI_BUNDLE'] or { '' }
@@ -63,6 +67,12 @@ pub fn desktop_prepare(root_path string, compiler_path string, env map[string]st
 		if wifi.contains('\x00') { return error('embedded null byte') }
 		sources << resolve_path(expand_user(wifi)!)!
 	}
+	firmware := env['VINIX_N1_FIRMWARE'] or { '' }
+	if firmware != '' {
+		if firmware.contains('\x00') { return error('embedded null byte') }
+		sources << resolve_path(expand_user(firmware)!)!
+	}
+	sources << package_image_paths('aarch64', env)!
 	llvm_input := env['LLVM_BIN'] or { '/opt/homebrew/opt/llvm/bin' }
 	mut llvm := expand_user(llvm_input)!
 	if !path_is_file(join_path(llvm, 'clang'))! {
@@ -85,11 +95,21 @@ fn add_text(mut digest sha256.Digest, name string, value string) {
 }
 
 pub fn desktop_complete(input DesktopInputs, env map[string]string, platform string, python_version string, pillow_version string, musl_path string, musl_version string) !string {
+	return desktop_finish(input, env, platform, python_version, pillow_version, musl_path, musl_version, false)
+}
+
+pub fn desktop_native_complete(input DesktopInputs, env map[string]string, platform string, musl_path string, musl_version string) !string {
+	return desktop_finish(input, env, platform, '', '', musl_path, musl_version, true)
+}
+
+fn desktop_finish(input DesktopInputs, env map[string]string, platform string, python_version string, pillow_version string, musl_path string, musl_version string, native bool) !string {
 	mut digest := sha256.new()
-	add_field(mut digest, 'vinix-desktop-run-build-key-v2')
+	add_field(mut digest, if native { 'vinix-desktop-run-build-key-v3-native' } else { 'vinix-desktop-run-build-key-v2' })
 	add_text(mut digest, 'platform', platform)
-	add_text(mut digest, 'python-version', python_version)
-	add_text(mut digest, 'pillow-version', pillow_version)
+	if !native {
+		add_text(mut digest, 'python-version', python_version)
+		add_text(mut digest, 'pillow-version', pillow_version)
+	}
 	for item in [DesktopEnv{'optimized-musl', 'VINIX_OPTIMIZED_MUSL', '1'},
 		DesktopEnv{'musl-retain', 'VINIX_MUSL_RETAIN', '1'},
 		DesktopEnv{'musl-compiler', 'VINIX_MUSL_CC_AARCH64', 'aarch64-linux-musl-gcc'}] {
@@ -98,10 +118,18 @@ pub fn desktop_complete(input DesktopInputs, env map[string]string, platform str
 	add_text(mut digest, 'musl-compiler-version', musl_version)
 	add_text(mut digest, 'with-asahi', env['VINIX_WITH_ASAHI_GPU'] or { '0' })
 	add_text(mut digest, 'macho-linker', env['VINIX_MACHO_LINKER'] or { 'auto' })
+	for name in ['CODEX_VERSION', 'CODEX_URL', 'CODEX_SHA256', 'ALPINE_MIRROR', 'ALPINE_BRANCH'] {
+		add_text(mut digest, name, env[name] or { '' })
+	}
+	add_text(mut digest, 'package-image-config', imageinputs.environment_path(env, imageinputs.configuration, 'aarch64'))
+	add_text(mut digest, 'package-image-repositories', imageinputs.environment_path(env, imageinputs.repositories, 'aarch64'))
+	add_text(mut digest, 'package-image-applications', imageinputs.environment_path(env, imageinputs.applications, 'aarch64'))
+	add_text(mut digest, 'package-image-indexes', imageinputs.environment_path(env, imageinputs.indexes, 'aarch64'))
 	add_text(mut digest, 'sources', tree_key(input.sources, false, 'vinix-desktop-build-content-v1')!)
 	add_text(mut digest, 'inplace-layer-generation', tree_key(input.in_place, true, 'vinix-desktop-build-metadata-v1')!)
 	for path in input.layers { add_text(mut digest, 'layer:' + path, root_generation(path)!) }
 	mut tools := input.tools.clone()
+	if native { tools = tools.filter(it.name != 'python') }
 	if musl_path != '' { tools << DesktopTool{'musl-cc', musl_path} }
 	for tool in tools {
 		add_text(mut digest, 'tool:' + tool.name + ':' + if tool.path != '' {

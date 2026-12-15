@@ -96,6 +96,17 @@ pub mut:
 	// Boot LinuxKPI intersects these immutable scalars across every online CPU;
 	// an instruction test must remain valid after a task migrates.
 	directstore_ecx u32
+	// Opt-in compatibility policy samples, written before online publication.
+	// Hardware SHSTK is distinct from configured shadow-stack services; LA57
+	// records this CPU's installed CR4 mode rather than a capability bit.
+	linuxkpi_shstk_supported bool
+	linuxkpi_la57_active     bool
+	// Zero is unresolved, one observed unaffected, two observed affected.
+	// Only the owning CPU writes this, before its online acknowledgement.
+	linuxkpi_l1tf_sample u32
+	// Set by the owning CPU after it finds no eligible thread. A dispatch
+	// consumes the marker exactly once, even if no hardware wait occurred.
+	idle_dispatch_pending bool
 }
 
 __global (

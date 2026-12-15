@@ -40,6 +40,7 @@ __global (
 	console_bigbuf    [console_bigbuf_size]u8
 	console_bigbuf_i  = u64(0)
 	console_decckm    = false
+	console_key_events = false
 )
 
 struct Console {
@@ -72,8 +73,8 @@ fn setup_console() {
 	console_res.stat.size = 0
 	console_res.stat.blocks = 0
 	console_res.stat.blksize = 512
-	console_res.stat.rdev = resource.create_dev_id()
-	console_res.stat.mode = 0o644 | stat.ifchr
+	console_res.stat.rdev = resource.linux_dev_console
+	console_res.stat.mode = 0o600 | stat.ifchr
 
 	// Initialise termios
 	console_res.termios.c_iflag = termios.brkint | termios.icrnl | termios.ixon | termios.imaxbel
@@ -203,6 +204,13 @@ fn add_to_buf(ptr &u8, count u64, echo bool) {
 	console_res.l.release()
 	mut signals := u64(0)
 	console_read_lock.acquire()
+	// In physical mode discard a whole batch on overflow; a truncated record
+	// could otherwise turn a release into ordinary serial text at the reader.
+	if console_key_events && count > console_bigbuf_size - console_bigbuf_i {
+		console_read_lock.release()
+		proc.release_job_identity(group, session)
+		return
+	}
 	for i := u64(0); i < count; i++ {
 		c := unsafe { ptr[i] }
 		krandom.add_event(u64(c))
@@ -422,7 +430,7 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 	mut process := proc.current_thread().process
 	if request == ioctl.tcsets || request == ioctl.tcsetsw || request == ioctl.tcsetsf
 		|| request == ioctl.tcflsh || request == ioctl.tcsbrk || request == ioctl.tcxonc
-		|| request == ioctl.tiocspgrp {
+		|| request == ioctl.tiocspgrp || request == 0x564b0001 {
 		permission := this.job_check(userland.sigttou, false)
 		if permission != 0 { errno.set(permission); return none }
 	}
@@ -430,12 +438,17 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 	mut resize_session := 0
 	mut detach_group := 0
 	mut detach_session := 0
+	mut line_released := false
 	this.l.acquire()
 	old_group := this.foreground_pgid
 	old_session := this.session
 	proc.retain_job_identity(old_group, old_session)
 	defer {
 		this.l.release()
+		if line_released {
+			event.trigger(mut console_res.event, false)
+			event.trigger(mut console_event, false)
+		}
 		if resize_group != 0 { userland.signal_group(resize_group, resize_session, userland.sigwinch) }
 		if detach_session != 0 {
 			userland.signal_group(detach_group, detach_session, userland.sighup)
@@ -445,12 +458,23 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 	}
 
 	match request {
+		// Vinix physical-key input mode; immediate argument 0/1. Foreground
+		// terminal owners only. Canonical mode/text-mode restoration resets it.
+		0x564b0001 {
+			if u64(argp) > 1 || this.termios.c_lflag & termios.icanon != 0 {
+				errno.set(errno.einval)
+				return none
+			}
+			console_key_events = u64(argp) == 1
+			return 0
+		}
 		// KDSETMODE's argument is the mode itself, not a pointer to it.
 		ioctl.kdsetmode {
 			mode := int(u64(argp) & 0xff)
 			if mode == ioctl.kd_graphics {
 				term.enter_graphics_mode(process.pid)
 			} else if mode == ioctl.kd_text {
+				console_key_events = false
 				term.leave_graphics_mode()
 			} else {
 				errno.set(errno.einval)
@@ -467,7 +491,7 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 			return 0
 		}
 		ioctl.kdgetled {
-			leds := u8(if caps_lock_on() { ioctl.led_cap } else { 0 })
+			leds := u8(if caps_lock_on() { ioctl.led_cap } else { 0 }) | u8(if num_lock_on() { ioctl.led_num } else { 0 })
 			if !usercopy.copy_to_user(u64(argp), voidptr(&leds), 1) {
 				errno.set(errno.efault)
 				return none
@@ -482,10 +506,11 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 				size.ws_xpixel = this.winsize_xpixel
 				size.ws_ypixel = this.winsize_ypixel
 			} else {
-				size.ws_row = u16(terminal_rows)
-				size.ws_col = u16(terminal_cols)
-				size.ws_xpixel = u16(framebuffer_width)
-				size.ws_ypixel = u16(framebuffer_height)
+				rows, cols, width, height := term.console_geometry()
+				size.ws_row = rows
+				size.ws_col = cols
+				size.ws_xpixel = width
+				size.ws_ypixel = height
 			}
 			if !usercopy.copy_to_user(u64(argp), voidptr(&size), sizeof(ioctl.WinSize)) {
 				errno.set(errno.efault)
@@ -529,7 +554,13 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 				errno.set(errno.efault)
 				return none
 			}
+			line := this.termios.c_lflag & termios.icanon != 0
 			this.termios = settings
+			if settings.c_lflag & termios.icanon != 0 {
+				console_key_events = false
+			} else if line {
+				line_released = release_line()
+			}
 			if request == ioctl.tcsetsf {
 				discard_console_input()
 			}
@@ -634,6 +665,24 @@ fn (mut this Console) ioctl(handle voidptr, request u64, argp voidptr) ?int {
 			return resource.default_ioctl(handle, request, argp)
 		}
 	}
+}
+
+// A line that was begun is read as it is from now on, as in Linux: what was typed while
+// a command ran is there when the shell takes the terminal back. Whether there is any.
+fn release_line() bool {
+	console_read_lock.acquire()
+	mut moved := u64(0)
+	for moved < console_buffer_i && console_bigbuf_i < console_bigbuf_size {
+		console_bigbuf[console_bigbuf_i] = console_buffer[moved]
+		console_bigbuf_i++
+		moved++
+	}
+	console_buffer_i = 0
+	if moved != 0 {
+		console_res.status |= file.pollin
+	}
+	console_read_lock.release()
+	return moved != 0
 }
 
 // Throw away anything typed but not yet read.

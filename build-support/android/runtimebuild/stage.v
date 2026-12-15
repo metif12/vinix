@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+
 module runtimebuild
 
 import androidhost as ah
@@ -63,8 +66,12 @@ fn (e Engine) sources() ![]ah.Value {
 		'musl-mallinfo.patch', 'musl-statistics.h'] {
 		paths << e.support_path(name)!
 	}
-	for name in ['build-support/musl/stage.py', 'build-support/musl/malloc-retain.patch',
-		'build-support/musl/alpine-1.2.6/manifest.json', 'build-support/java-cacerts.py'] {
+	for name in ['build-support/musl/stage', 'build-support/musl/stage.v', 'build-support/muslnative', 'build-support/musl/malloc-retain.patch',
+		'build-support/cachecli', 'build-support/cachekey', 'tools/sourcecommand',
+		'tests/linuxkpi/hosttest', 'build-support/tarstream',
+		'build-support/musl/alpine-1.2.6/manifest.json', 'build-support/java-cacerts',
+		'build-support/java-cacerts.v', 'build-support/javacacerts/core.v',
+		'build-support/run-v-tool.sh', 'build-support/find-v.sh'] {
 		paths << e.root_path(name)!
 	}
 	for name in ['_native.py', 'host-query.v'] { paths << e.support_path(name)! }
@@ -230,7 +237,7 @@ fn (e Engine) stage(args ah.Value, package_lock ah.Value, downloads ah.Value) !a
 		'VINIX_OPTIMIZED_MUSL': ah.Value('1')
 		'VINIX_MUSL_RETAIN':    ah.Value('1')
 	})!
-	run(['python3', str(e.root_path('build-support/musl/stage.py')!)!, '--arch', 'aarch64', '--staging',
+	run([str(e.root_path('build-support/musl/stage')!)!, '--arch', 'aarch64', '--staging',
 		str(runtime)!, '--build-dir', str(join(build_dir, 'musl-build')!)!, '--cc', str(compiler)!,
 		'--extra-patch', str(e.support_path('musl-mallinfo.patch')!)!, '--max-page-size', '65536',
 		'--require-export', '__vinix_malloc_stats'], env)!
@@ -249,7 +256,7 @@ fn (e Engine) stage(args ah.Value, package_lock ah.Value, downloads ah.Value) !a
 	run(['python3', str(e.support_path('compile-v-runtime.py')!)!,
 		str(join(runtime, 'usr/lib/libvinix-android-compat.so')!)!, '--cc', str(compiler)!,
 		'--generated-dir', str(join(build_dir, 'runtime-generated')!)!], null())!
-	run(['python3', str(e.root_path('build-support/java-cacerts.py')!)!,
+	run([str(e.root_path('build-support/java-cacerts')!)!,
 		str(join(runtime, 'usr/share/ca-certificates/mozilla')!)!,
 		str(join(runtime, 'etc/ssl/certs/java/cacerts')!)!], null())!
 	resources := join(runtime, 'usr/share/atl')!

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+module main
+import emulatorbuild
+import os
+fn main() { exit(emulatorbuild.command("ps2-homebrew", os.args[1..])) }

@@ -9,7 +9,9 @@ Vinix uses a small part of [SBP's selector-based design](https://github.com/okTu
 | `system/hostname/set` | `sethostname` | Effective UID 0 and `CAP_SYS_ADMIN` |
 | `system/domainname/set` | `setdomainname` | Effective UID 0 and `CAP_SYS_ADMIN` |
 | `system/reboot` | `reboot` | Effective UID 0 and `CAP_SYS_BOOT` |
+| `system/clock/set` | `settimeofday`, `clock_settime`, `adjtimex` | Effective UID 0 and `CAP_SYS_TIME` |
 | `system/securelevel/set` | `/proc/sys/kernel/securelevel` writes | Effective UID 0 and `CAP_SYS_ADMIN` in the initial user namespace; cannot lower the boot floor |
+| `system/seat/set` | `/proc/sys/kernel/seat_session` writes | Effective UID 0 and `CAP_SYS_ADMIN` in the initial user namespace |
 
 Host selectors also require trusted mandatory domain 0. The rule applies to
 both architecture ABIs where those operations exist. A denied call returns `EPERM`. The AArch64 syscall smoke test checks full and effective-only privilege drops, invalid userspace pointers, authorized calls with a nonzero real UID, and unchanged host and domain names after denials.
@@ -22,7 +24,16 @@ Both architectures map mount and unmount directly to the shared VFS syscall hand
 
 For an authorized caller, `umount2` detaches the mount at its target, and returns `EINVAL` when nothing is mounted there.
 
-This policy is a starting point for more specific permissions, not an isolation boundary between processes that still run as root. Vinix currently starts processes with UID 0 and every capability; the capability sets are what let a container runtime take some of them away. There are no per-process selector grants. Applications that drop their credentials cannot perform the listed operations. The policy does not install or use the JavaScript SBP runtime in the kernel.
+This policy is a starting point for more specific permissions, not an isolation boundary between processes that still run as root. Init and what it starts run with UID 0 and every capability; the capability sets are what let a container runtime take some of them away, and a [session](accounts.md#sessions) gives all of them up. There are no per-process selector grants. Applications that drop their credentials cannot perform the listed operations. The policy does not install or use the JavaScript SBP runtime in the kernel.
+
+Every decision on a selector, allowed or refused, is [recorded](#security-decisions) with who asked.
+
+## Accounts and sessions
+
+[`docs/accounts.md`](accounts.md) describes users and groups, the
+authentication service through which an account gets something done as
+root, sessions that are not root's, logins the kernel knows, and the seat:
+which login session the display and the input devices belong to.
 
 ## Desktop selector worlds
 
@@ -30,9 +41,76 @@ The desktop compositor has a separate selector boundary for pointer actions. It 
 
 The compositor has narrow, explicit bridges to the Files context menu and Capture service. Other application selectors do not trigger desktop commands. This boundary applies to desktop UI actions; it does not mediate arbitrary system calls or provide per-process capabilities.
 
+## Session selector filters
+
+The session broker uses a pure V [constant selector registry](../desktop/sessioncore/selectors.v),
+adapting SBP's domain locks and layered deny filters. Its application and
+compositor domains are fixed at compilation: requests cannot register, replace,
+unregister or retrieve handlers. Unknown names, wildcard names and invalid
+argument counts are rejected. Existing wire command names remain compatible;
+canonical `application/...` and `compositor/...` names identify domain and
+clipboard policy denials in broker diagnostics without logging arguments.
+
+An exact-key map finds the authorization rule. After authorization and bounded
+decoding, a private fixed table maps the operation directly to its typed handler;
+there is no second chain of operation comparisons. Tests check that every
+operation has exactly one rule and one handler at its corresponding table index.
+
+Every request passes the global same-account peer identity check, the domain's
+compositor requirement when applicable, and current selector-specific privacy
+checks before argument values are decoded or handlers run. A more specific
+filter cannot override a denial. The broker supplies caller identity from kernel
+peer credentials; UID 0 has no special bypass. Compositor authority comes only
+from the private socket pair created before the compositor launches the broker.
+Public requests never receive that authority, even when their PID and UID equal
+the compositor's. This includes `attach`, which only confirms private access,
+and clipboard offers, which require the private connection to publish directly.
+Queued application actions still require the compositor's existing gesture and
+Settings ownership checks when consumed.
+
+At startup the broker validates the inherited stream's same-account parent peer
+and sets close-on-exec before launching services. The compositor's endpoint is
+also close-on-exec and is never published in the environment or filesystem.
+Only the broker's descriptor number crosses its startup arguments; no secret is
+passed on a command line. The private startup-ready frame keeps initialization
+asynchronous without timing out a request before the broker is listening.
+Public attachment cannot race for ownership, and PID reuse does not recreate
+possession of the connection. EOF, transport failure or
+a partial-frame timeout retires the connection and starts orderly broker/service
+shutdown. A new compositor must launch a new broker with a fresh socket pair;
+there is no public reconnect or takeover operation. The capability assumes the
+OS protects process memory and file descriptors from other applications.
+
+Disabling application clipboard access blocks offers, requests, grant retrieval,
+grant creation, promotion and reads, including reads using an already issued
+token. A successful `policy.set` also clears offers, clipboard contents, history
+and grants when access is disabled; enabling it again does not restore old
+tokens. Disabling history alone clears retained history while preserving the
+current copy. These checks protect the broker API; they do not add general IPC
+mediation or isolate arbitrary code running inside the broker process.
+
+Run `V=/path/to/v v run desktop/tools/test-session-selectors.v` for the selector
+rules and allocation checks. The latter measures 1,000 iterations through
+successful lookup and every denial layer with `-gc none -manualfree` and heap
+tracking. The session integration suite also checks denial before decoding and
+clipboard token revocation through the real broker socket.
+
+The service integration suite also checks public denials before and after a
+trusted attach with identical PID/UID credentials, application exec isolation,
+connection-loss shutdown, and fresh-capability restart. PID-based owner tags
+still identify application clipboard offers and dialog requests; they no longer
+grant the compositor domain.
+
+`V=/path/to/v v run desktop/tools/test-services.v` additionally measures the
+production receive/authorize/decode/log/reply path over Unix socket pairs. The
+rejection regression sends 1,200 requests, including malformed encoded arguments,
+and requires zero retained bytes with `-gc none -manualfree -d track_heap`.
+Logging prints error messages directly, releases owned errors after use, and
+preserves shared selector denials; interpolating an error would allocate again.
+
 ## Authenticated UEFI images
 
-[`tools/verified-boot`](../tools/verified-boot/README.md) builds a Limine 12.8
+[`tools/verified-boot`](../tools/verified-boot/README.md) builds a Limine 12.9
 UEFI boot tree using an administrator-supplied signing key and certificate.
 The configuration hash is embedded in the loader before its PE signature is
 made. That configuration pins the command line, kernel, initramfs overlays and
@@ -128,9 +206,28 @@ Logs survive reboot when `/var/log` is backed by
 persistent storage. An initramfs-only root has volatile logs.
 
 The ring can overwrite events before collection; persistence does not make it
-lossless. Privileged software can alter the local log. Login/session attribution,
-Linux's audit ABI, remote tamper-resistant collection and coverage of all
-security decisions remain separate work.
+lossless. Privileged software can alter the local log. Linux's audit ABI and
+remote tamper-resistant collection remain separate work.
+
+## Security decisions
+
+A second ring holds what the kernel itself decided, not what a filter asked
+to have recorded: every privileged operation above, a mandatory domain
+refused an object, a device of the seat refused, a login beginning, the seat
+changing hands, and refused identity changes, signals to other accounts'
+processes, low ports and hard links -- and what trusted services report of
+their own decisions, which the authentication service does for every one.
+Each record names the process, its ids, and the login it belongs to, which
+no later change of ids alters.
+
+[`vinix-security-events`](../tools/security-events/README.md) keeps the
+stream in an append log synced before a record counts as kept, writes a gap
+as a gap with its exact numbers, and sets logs aside and deletes them by
+three settings an administrator can read. The same page lists what is not
+recorded -- ordinary permission failures, pledge and unveil violations and
+what a confined domain was allowed. Administrators can inspect collection
+progress and flush the latest snapshot through `vinix-admin services`.
+Desktop boot starts continuous collection on the packaged image.
 
 ## x86 speculation controls
 
@@ -151,6 +248,30 @@ VMX/idle/NMI windows, lifecycle re-evaluation and physical hardware effects
 remain unverified or unimplemented. See [Intel's enumeration](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/cpuid-enumeration-and-architectural-msrs.html)
 and [Linux's mitigation guidance](https://docs.kernel.org/admin-guide/hw-vuln/spectre.html)
 for the hardware distinctions.
+
+## ARM pointer authentication and branch target identification
+
+Neither is used. The AArch64 kernel is built without
+`-mbranch-protection`, does not turn on the pointer authentication keys or
+BTI for itself, and does not offer them to programs: the hardware
+capability bits for both are never set, an EL0 read of the ID registers
+does not show them, there are no per-process keys, and `mmap` has no
+`PROT_BTI`. A program built with pointer authentication still runs -- its
+instructions are in the space that does nothing on a processor without the
+feature enabled -- and is exactly as protected as one built without.
+
+What that leaves: on AArch64 a corrupted return address or function pointer
+is not caught by the processor, in the kernel or in a program. What stands
+in the way is what is there on both architectures -- the kernel's stack
+protector, kernel text and read-only data that cannot be written, signed
+signal frames, address-space randomisation, and for programs whatever they
+were built with ([`docs/openbsd-security.md`](openbsd-security.md)). The M1
+has pointer authentication and not BTI; nothing here has been tried on it.
+
+Turning them on needs keys made at exec and switched with the thread, the
+capability bits, `PROT_BTI` and the guarded-page attribute, a kernel built
+with branch protection, and a decision about Apple's processors under a
+hypervisor. None of it is started.
 
 [`tests/verified-root`](../tools/verified-root/README.md#validation-and-limits)
 checks the authenticated root and read-only mapping lifetimes;

@@ -113,7 +113,7 @@ app_selection.install.done
 Выбранные приложения установлены. Открывайте их с рабочего стола или из меню «Пуск».
 -----
 app_selection.install.failed
-Не установлены:{0}. Чтобы повторить попытку, выполните pkg install{0}.
+Не установлены:{0}. Чтобы повторить попытку, выполните vinix-desktop --install-setup-app{0}.
 -----
 app_selection.install.started
 Установка приложений, выбранных при настройке: {0}
@@ -138,6 +138,9 @@ app_selection.intro
 -----
 app_selection.minecraft.detail
 Java Edition, с учётной записью Microsoft
+-----
+app_selection.open_source_only
+Показывать только открытое ПО
 -----
 app_selection.note
 Другие приложения можно установить позже командой pkg install в Терминале.
@@ -658,6 +661,21 @@ files.new_folder
 files.quicklook.cannot_preview
 Не удалось просмотреть этот файл.
 -----
+files.quicklook.items
+{0} объект|{0} объекта|{0} объектов
+-----
+files.quicklook.mono
+Моно
+-----
+files.quicklook.open
+Открыть
+-----
+files.quicklook.open_preview
+Открыть в Просмотре
+-----
+files.quicklook.stereo
+Стерео
+-----
 files.quicklook.truncated
 Показано начало файла
 -----
@@ -824,10 +842,13 @@ jump.unpin
 Открепить от панели задач
 -----
 quick_launch.empty
-Приложения не найдены
+Приложения, папки и документы не найдены
 -----
 quick_launch.search
-Поиск приложений
+Поиск приложений, папок и документов
+-----
+quick_launch.searching
+Поиск папок и документов…
 -----
 registration.button.create
 Создать пользователя
@@ -892,6 +913,12 @@ settings.appearance.standard
 settings.appearance.standard_note
 Как в Windows XP: одна кнопка на окно.
 -----
+settings.appearance.overview
+Кнопка обзора окон
+-----
+settings.appearance.workspaces
+Кнопки рабочих столов
+-----
 settings.appearance.taskbar
 Панель задач
 -----
@@ -943,11 +970,17 @@ settings.category.date_time
 settings.category.display
 Дисплей
 -----
+settings.category.graphics
+Графика
+-----
 settings.category.keyboard
 Клавиатура
 -----
 settings.category.language
 Язык
+-----
+settings.category.taskbar
+Панель задач
 -----
 settings.category.theme
 Тема
@@ -1025,7 +1058,7 @@ settings.display.built_in
 Встроенный дисплей
 -----
 settings.display.dcp_required
-Ещё требуется интеграция с бэкендом DCP.
+Встроенный экран M1: включите Apple DCP при загрузке.
 -----
 settings.display.enlarge
 Увеличьте окно, чтобы увидеть настройки.
@@ -1043,7 +1076,7 @@ settings.display.error.permission
 Доступ запрещён. Для управления яркостью нужны права на запись.
 -----
 settings.display.error.unavailable
-Драйвер яркости недоступен.
+Регулировка яркости недоступна.
 -----
 settings.display.pending
 Запрос яркости ожидает обработки драйвером дисплея.
@@ -1080,6 +1113,60 @@ settings.display.unavailable
 -----
 settings.display.unknown
 Неизвестно
+-----
+settings.graphics.heading
+Чем рисуется рабочий стол
+-----
+settings.graphics.note
+Одним из этих способов рисуются рабочий стол, окна и текст.
+-----
+settings.graphics.automatic
+Автоматически
+-----
+settings.graphics.automatic_note
+Видеокарта, если работает, иначе процессор
+-----
+settings.graphics.gfx
+Vinix gfx
+-----
+settings.graphics.gfx_note
+Графический API Vinix на видеокарте, без Mesa
+-----
+settings.graphics.mesa
+Mesa (OpenGL ES)
+-----
+settings.graphics.mesa_note
+Драйвер Mesa, больше памяти
+-----
+settings.graphics.software
+Программно
+-----
+settings.graphics.software_note
+Всё рисует процессор
+-----
+settings.graphics.restart_desktop
+Перезапустите рабочий стол, чтобы выбрать.
+-----
+settings.graphics.unknown
+Рабочий стол не сообщил, чем он рисует.
+-----
+settings.graphics.now
+Сейчас рисует
+-----
+settings.graphics.device
+Устройство
+-----
+settings.graphics.cpu
+Процессор
+-----
+settings.graphics.mesa_restart
+Mesa начнёт рисовать после перезапуска рабочего стола. Окна закроются.
+-----
+settings.graphics.restart
+Перезапустить
+-----
+settings.graphics.problem
+Выбранный способ не используется:
 -----
 settings.keyboard.layout.french
 Французская
@@ -1135,6 +1222,12 @@ settings.theme.default_note_1
 settings.theme.default_note_2
 и панель задач вдоль нижнего края.
 -----
+settings.theme.glass_color
+Цвет стекла
+-----
+settings.theme.glass_color_note
+Цвет рамок окон и панели задач.
+-----
 settings.theme.heading
 Тема
 -----
@@ -1145,10 +1238,28 @@ settings.theme.macos_note_1
 Светло-серые окна с заголовком по центру, три
 -----
 settings.theme.macos_note_2
-цветных кружка у переднего края и док.
+цветных кружка у переднего края.
 -----
 settings.theme.note
 Как выглядят окна и панель задач.
+-----
+settings.theme.windows7
+Windows 7
+-----
+settings.theme.windows7_note_1
+Стеклянные рамки окон с размытием фона,
+-----
+settings.theme.windows7_note_2
+кнопки у верхнего края и стеклянная панель задач.
+-----
+settings.theme.windowsxp
+Windows XP
+-----
+settings.theme.windowsxp_note_1
+Синий заголовок со скруглёнными углами и белым текстом,
+-----
+settings.theme.windowsxp_note_2
+квадратные кнопки и синяя панель задач с зелёной кнопкой «Пуск».
 -----
 settings.wallpaper.colour
 Цвет
@@ -1172,7 +1283,7 @@ settings.wifi.enlarge
 Увеличьте окно, чтобы увидеть настройки.
 -----
 settings.wifi.error.disabled
-Включите Wi-Fi перед поиском сетей.
+Сначала включите Wi-Fi.
 -----
 settings.wifi.error.invalid
 Недопустимый ответ драйвера Wi-Fi.
@@ -1191,6 +1302,36 @@ settings.wifi.error.unavailable
 -----
 settings.wifi.hidden_network
 <Скрытая сеть>
+-----
+settings.wifi.join.button
+Подключить
+-----
+settings.wifi.join.cancel
+Отмена
+-----
+settings.wifi.join.password
+Пароль Wi-Fi
+-----
+settings.wifi.join.password_hint
+Используйте от 8 до 63 печатных символов ASCII.
+-----
+settings.wifi.join.unavailable
+Подключение по Wi-Fi недоступно.
+-----
+settings.wifi.join.gone
+Эта сеть недоступна. Повторите поиск.
+-----
+settings.wifi.join.failed
+Не удалось подключиться к этой сети.
+-----
+settings.wifi.join.save_failed
+Подключение установлено, но сеть не удалось сохранить.
+-----
+settings.wifi.join.unsupported
+Этому адаптеру нужна защищённая сеть.
+-----
+settings.wifi.join.unsupported_short
+Не поддерж.
 -----
 settings.wifi.list.driver_error
 Wi-Fi остановлен из-за ошибки драйвера; перезагрузите систему.
@@ -1247,7 +1388,7 @@ settings.wifi.signal
 {0} дБм
 -----
 settings.wifi.state.authenticated
-Соединение Wi-Fi аутентифицировано.
+Wi-Fi подключён.
 -----
 settings.wifi.state.connecting
 Подключение к сети Wi-Fi...
@@ -1285,6 +1426,9 @@ start.all_programs
 start.back
 <  Назад
 -----
+start.button
+пуск
+-----
 start.context.forget
 Удалить из этого списка
 -----
@@ -1305,6 +1449,9 @@ start.context.unpin_taskbar
 -----
 start.documents
 Документы
+-----
+start.find
+Поиск
 -----
 start.help
 Справка
@@ -1401,6 +1548,9 @@ Ethernet: проверка
 -----
 tray.ethernet.connected
 Ethernet: подключено
+-----
+tray.ethernet.disconnected
+Ethernet: нет соединения
 -----
 tray.ethernet.no_adapter
 Ethernet: нет адаптера
@@ -1574,7 +1724,7 @@ window.notes.line_3
 Раскладка и попадания курсора берутся
 -----
 window.notes.line_4
-из дерева ui2, которое строится каждый кадр.
+из дерева ui, которое строится каждый кадр.
 -----
 window.outdated
 Обновление Vinix
@@ -1787,7 +1937,7 @@ wine.word.starting
 Запуск Microsoft Word 2013…
 -----
 wine.xvfb_missing
-Xvfb не установлен. Пересоберите слой X11.
+X11 не установлен. Установите его командой: pkg install x11
 -----
 wm.app_failed
 Приложению не удалось отрисовать окно:
@@ -1843,6 +1993,12 @@ android.exited
 -----
 activity.column.cpu_time
 Время ЦП (с)
+-----
+activity.column.gpu
+% ГП
+-----
+activity.column.gpu_time
+Время ГП
 -----
 activity.column.ppid
 PID родителя
@@ -1901,6 +2057,9 @@ activity.energy.battery
 activity.energy.current
 Ток: {0} А
 -----
+activity.energy.package_power
+Мощность процессорного пакета (RAPL): {0}
+-----
 activity.energy.power
 Мощность батареи: {0} Вт
 -----
@@ -1952,6 +2111,9 @@ activity.inspector.executable
 activity.inspector.export
 Сохранить отчёт
 -----
+activity.inspector.export_rates
+Сохранить скорости
+-----
 activity.inspector.export_failed
 Не удалось сохранить отчёт.
 -----
@@ -1964,6 +2126,24 @@ activity.inspector.fd_unavailable
 activity.inspector.files
 Файлы / Сокеты
 -----
+activity.inspector.files.soft_limit
+Мягкий лимит открытых файлов: {0}
+-----
+activity.inspector.files.hard_limit
+Жёсткий лимит открытых файлов: {0}
+-----
+activity.inspector.files.filesystem_uid
+UID файловой системы: {0}
+-----
+activity.inspector.files.filesystem_gid
+GID файловой системы: {0}
+-----
+activity.inspector.files.umask
+Маска создания файлов: {0}
+-----
+activity.inspector.files.unlimited
+Без лимита
+-----
 activity.inspector.files_unavailable
 Открытые файлы недоступны (процесс завершён или нет доступа).
 -----
@@ -1972,6 +2152,27 @@ activity.inspector.maps
 -----
 activity.inspector.memory
 Память
+-----
+activity.inspector.memory.locked
+Закреплённая память: {0}
+-----
+activity.inspector.memory.locked_soft
+Мягкий лимит закреплённой памяти: {0}
+-----
+activity.inspector.memory.locked_hard
+Жёсткий лимит закреплённой памяти: {0}
+-----
+activity.inspector.memory.address_soft
+Мягкий лимит адресного пространства: {0}
+-----
+activity.inspector.memory.address_hard
+Жёсткий лимит адресного пространства: {0}
+-----
+activity.inspector.memory.minor_faults
+Малые страничные ошибки: {0}
+-----
+activity.inspector.memory.major_faults
+Большие страничные ошибки: {0}
 -----
 activity.inspector.memory_unavailable
 Карта памяти недоступна (процесс завершён или нет доступа).
@@ -2102,6 +2303,12 @@ activity.search
 activity.sort_by.cpu_time
 Сортировать по времени ЦП
 -----
+activity.sort_by.gpu
+Сортировать по загрузке ГП
+-----
+activity.sort_by.gpu_time
+Сортировать по времени ГП
+-----
 activity.sort_by.ppid
 Сортировать по PID родителя
 -----
@@ -2162,6 +2369,222 @@ activity.view.resources
 activity.view.startup
 Автозапуск
 -----
+activity.view.groups
+Группы
+-----
+activity.groups.scope
+Время ГП по выборке процессов
+-----
+activity.groups.skipped
+Пропущено процессов: {0}
+-----
+activity.groups.live_count
+Группа / дерево
+-----
+activity.groups.sampled_count
+В выборке
+-----
+activity.groups.rss
+RSS по выборке
+-----
+activity.groups.live_memory
+Учтённая память
+-----
+activity.groups.memory_peak
+Пик учтённой памяти
+-----
+activity.groups.memory_anonymous
+Анонимная память
+-----
+activity.groups.memory_kernel
+Резервы ядра
+-----
+activity.groups.memory_anonymous_paged
+Выгруженная анонимная память
+-----
+activity.groups.live_cpu
+ЦП группы
+-----
+activity.groups.cpu_utilization
+ЦП группы, %
+-----
+activity.groups.sampled_cpu
+ЦП по выборке
+-----
+activity.groups.memory_pressure
+Давление на память
+-----
+activity.groups.cpu_throttles
+Ограничения ЦП
+-----
+activity.groups.cpu_user_time
+Время ЦП в режиме пользователя
+-----
+activity.groups.cpu_system_time
+Время ЦП в режиме ядра
+-----
+activity.groups.cpu_throttle_time
+Запланированное время ограничения ЦП
+-----
+activity.groups.descendants
+Вложенные группы
+-----
+activity.groups.descendant_limit
+Лимит вложенных групп
+-----
+activity.groups.depth_limit
+Лимит глубины
+-----
+activity.groups.local_freeze
+Локальная пауза
+-----
+activity.groups.effective_freeze
+Фактическая пауза
+-----
+activity.groups.population
+Заполнение
+-----
+activity.groups.populated
+Есть процессы
+-----
+activity.groups.empty
+Пусто
+-----
+activity.groups.available_controllers
+Доступные контроллеры
+-----
+activity.groups.enabled_controllers
+Включены для дочерних групп
+-----
+activity.groups.configured_cpus
+Заданный набор ЦП
+-----
+activity.groups.configured_memory_nodes
+Заданные узлы памяти
+-----
+activity.groups.inherited
+Наследуется
+-----
+activity.groups.effective_cpus
+Итоговый набор ЦП
+-----
+activity.groups.effective_memory_nodes
+Итоговый набор узлов памяти
+-----
+activity.groups.freeze_on
+Включено
+-----
+activity.groups.freeze_off
+Выключено
+-----
+activity.groups.cpu_quota
+Квота ЦП
+-----
+activity.groups.cpu_period
+Период ЦП
+-----
+activity.groups.cpu_periods_elapsed
+Прошедшие периоды ЦП
+-----
+activity.groups.disk_read_ops
+Операции чтения диска
+-----
+activity.groups.disk_write_ops
+Операции записи диска
+-----
+activity.groups.disk_read_rate
+Скорость чтения диска
+-----
+activity.groups.disk_write_rate
+Скорость записи диска
+-----
+activity.groups.disk_read_ops_rate
+Чтения диска/с
+-----
+activity.groups.disk_write_ops_rate
+Записи диска/с
+-----
+activity.groups.disk_read_device
+Диск с максимумом чтения
+-----
+activity.groups.disk_write_device
+Диск с максимумом записи
+-----
+activity.rate.small_count
+<0,1
+-----
+activity.groups.disk_limit_devices
+Диски с локальными лимитами
+-----
+activity.groups.disk_limit_types
+Типы локальных лимитов диска
+-----
+activity.groups.disk_limit_byte_rate
+Скорость в байтах
+-----
+activity.groups.disk_limit_operation_rate
+Частота операций
+-----
+activity.groups.disk_limit_both_rates
+Байты и операции
+-----
+activity.groups.disk_limit_none
+Нет
+-----
+activity.groups.io_throttles
+Ограничения диска
+-----
+activity.groups.memory_high
+Порог памяти
+-----
+activity.groups.memory_limit
+Лимит памяти
+-----
+activity.groups.memory_high_events
+События порога
+-----
+activity.groups.memory_limit_events
+События лимита
+-----
+activity.groups.memory_oom_events
+События нехватки памяти
+-----
+activity.groups.memory_oom_targets
+Цели завершения (OOM)
+-----
+activity.groups.memory_oom_policy
+Политика OOM
+-----
+activity.groups.memory_oom_largest_process
+Крупнейший процесс
+-----
+activity.groups.memory_oom_whole_group
+Вся группа
+-----
+activity.groups.swap
+Использование подкачки
+-----
+activity.groups.swap_limit
+Лимит подкачки
+-----
+activity.groups.swap_limit_events
+Отказы по лимиту подкачки
+-----
+activity.groups.tasks
+Задачи в поддереве
+-----
+activity.groups.task_limit
+Лимит задач группы
+-----
+activity.groups.task_peak
+Пик задач
+-----
+activity.groups.task_denials
+Отказы по лимиту
+-----
+activity.groups.unlimited
+Без лимита
+-----
 activity.startup.launch_ms
 {0} мс
 -----
@@ -2216,6 +2639,111 @@ activity.inspector.io.unavailable
 activity.inspector.io.unknown
 Неизвестно
 -----
+activity.inspector.diagnostics
+История
+-----
+activity.inspector.resource_group
+Группа ресурсов: {0}
+-----
+activity.inspector.cpu_affinity
+Привязка к ЦП (главный поток): {0}
+-----
+activity.inspector.scheduling.policy
+Политика планирования (главный поток): {0}
+-----
+activity.inspector.scheduling.nice
+Значение nice (главный поток): {0}
+-----
+activity.inspector.scheduling.realtime_priority
+Приоритет реального времени (главный поток): {0}
+-----
+activity.inspector.security.no_new_privs
+Запрет новых привилегий: {0}
+-----
+activity.inspector.security.seccomp
+Режим seccomp: {0}
+-----
+activity.inspector.security.filters
+Фильтры seccomp: {0}
+-----
+activity.inspector.security.on
+Вкл.
+-----
+activity.inspector.security.off
+Выкл.
+-----
+activity.inspector.security.strict
+Строгий
+-----
+activity.inspector.security.filter
+Фильтр
+-----
+activity.inspector.capabilities.inheritable
+Наследуемые полномочия: {0}
+-----
+activity.inspector.capabilities.permitted
+Разрешённые полномочия: {0}
+-----
+activity.inspector.capabilities.effective
+Действующие полномочия: {0}
+-----
+activity.inspector.capabilities.bounding
+Предел полномочий: {0}
+-----
+activity.inspector.capabilities.ambient
+Фоновые полномочия: {0}
+-----
+activity.inspector.oom_adjustment
+Поправка OOM: {0}
+-----
+activity.inspector.exited
+Процесс завершён. Показаны данные, сохранённые в «Мониторинге системы».
+-----
+activity.inspector.history
+Последние замеры активности
+-----
+activity.inspector.history_time
+{0} с начала наблюдения
+-----
+activity.inspector.history_usage
+Время ЦП {0} · Время ГП {1} · Память {2}
+-----
+activity.inspector.history_resident_change
+Изменение резидентной памяти {0}
+-----
+activity.inspector.history_cpu_times
+ЦП пользователя {0} с · ЦП системы {1} с
+-----
+activity.inspector.history_cpu_rates
+Загрузка ЦП в режиме пользователя {0} · Загрузка ЦП в режиме ядра {1}
+-----
+activity.inspector.history_cpu_percent
+{0} %
+-----
+activity.inspector.history_gpu_percent
+Загрузка движков GPU {0} % (100 % = один движок)
+-----
+activity.inspector.final_usage
+При завершении · Время ЦП {0} · Время ГП {1} · Пик памяти {2}
+-----
+activity.inspector.history_counters
+Получено {0} Б · Отправлено {1} Б · Пробуждения {2}
+-----
+activity.inspector.idle_dispatches
+Запуски после простоя {0}
+-----
+activity.inspector.history_rates
+Пробуждения {0} · Запуски после простоя {1}
+-----
+activity.inspector.history_disk_rates
+Чтение диска {0} · Запись на диск {1}
+-----
+activity.inspector.history_network_rates
+Приём по сети {0} · Отправка по сети {1}
+-----
+activity.inspector.history_page_fault_rates
+Малые страничные ошибки {0} · Большие страничные ошибки {1}
+-----
 activity.search.done
 Закрыть поиск
 -----
@@ -2242,6 +2770,15 @@ activity.history.clear
 -----
 activity.history.cleared
 История ресурсов очищена
+-----
+activity.history.keep
+Сохранять историю
+-----
+activity.history.stop
+Не сохранять историю
+-----
+activity.history.unavailable
+Личная история ресурсов недоступна
 -----
 activity.filter.inactive
 Неактивные процессы
@@ -4663,3 +5200,473 @@ notes.import_durability
 notes.import_enlarge
 Увеличьте окно для импорта. Escape — отмена.
 -----
+battery.state.on_battery
+От аккумулятора
+-----
+battery.state.not_charging
+Не заряжается
+-----
+battery.state.plugged_in
+Подключён адаптер питания
+-----
+battery.until_full.about_hours
+Около {0} часа до полной зарядки|Около {0} часов до полной зарядки|Около {0} часов до полной зарядки
+-----
+battery.until_full.less_than_hour
+Меньше часа до полной зарядки
+-----
+settings.battery.time_to_full
+До полной зарядки
+-----
+settings.battery.footer_supply
+Только чтение · /sys/class/power_supply · каждые 5 с.
+-----
+tray.battery.tip_full
+Аккумулятор: {0}, полностью заряжен
+-----
+tray.battery.tip_plugged_in
+Аккумулятор: {0}, питание от сети
+-----
+start.sleep
+Сон
+-----
+start.restart
+Перезагрузка
+-----
+start.restart_macos
+Перезагрузиться в macOS
+-----
+start.restart_vinix
+Перезагрузиться в Vinix
+-----
+power.restart_targets_unavailable
+Выбор загрузочного диска недоступен.
+-----
+power.sleep_failed
+Компьютер не смог перейти в режим сна.
+-----
+settings.category.power
+Питание
+-----
+settings.power.display_off
+Выключать дисплей через
+-----
+settings.power.sleep
+Переходить в режим сна через
+-----
+settings.power.never
+Никогда
+-----
+settings.power.minutes
+{0} мин
+-----
+settings.power.idle_note
+Отсчёт идёт от последнего нажатия клавиши или движения указателя.
+-----
+settings.power.video_note
+Воспроизведение видео пока не удерживает дисплей включённым.
+-----
+settings.power.no_sleep
+Этот компьютер не поддерживает режим сна, настройка не используется.
+-----
+settings.power.lid
+При закрытии крышки
+-----
+settings.power.lid.sleep
+Сон
+-----
+settings.power.lid.nothing
+Ничего не делать
+-----
+settings.power.performance
+Производительность
+-----
+settings.power.profile.automatic
+Авто
+-----
+settings.power.profile.performance
+Быстродействие
+-----
+settings.power.profile.balanced
+Баланс
+-----
+settings.power.profile.power_saver
+Экономия
+-----
+settings.power.profile_note
+Авто: баланс от сети, экономия от аккумулятора.
+-----
+settings.power.profile_refused
+Частотой процессора здесь управлять нельзя, поэтому профиль не меняется.
+-----
+settings.power.write_failed
+Ядро отклонило изменение.
+-----
+app_selection.blender.detail
+3D-моделирование, анимация и рендеринг
+-----
+app_selection.category.browsers
+Браузеры
+-----
+app_selection.category.communication
+Общение
+-----
+app_selection.category.development
+Разработка
+-----
+app_selection.category.games
+Игры
+-----
+app_selection.category.creation
+Творчество
+-----
+app_selection.category.media
+Медиа
+-----
+app_selection.category.productivity
+Работа
+-----
+app_selection.category.runtimes
+Среды выполнения
+-----
+app_selection.discord.detail
+Чаты сообществ и голосовые звонки
+-----
+app_selection.install_many
+Установить выбранные приложения
+-----
+app_selection.ios.detail
+Позволяет запускать приложения и игры iOS
+-----
+app_selection.keepassxc.detail
+Менеджер паролей с локальной базой
+-----
+app_selection.mpv.detail
+Видео- и аудиоплеер
+-----
+app_selection.neovim.detail
+Текстовый редактор в Терминале
+-----
+app_selection.obs.detail
+Запись и прямые трансляции
+-----
+app_selection.requires.external
+В образе нет совместимого пакета Alpine
+-----
+app_selection.requires.ios
+Требуется нативная среда iOS ARM64 в образе
+-----
+app_selection.requires.steam
+Требуется отдельная среда Steam
+-----
+app_selection.requires.testing
+Требуется Alpine edge с testing
+-----
+app_selection.slack.detail
+Общение и совместная работа
+-----
+app_selection.spotify.detail
+Музыка и подкасты
+-----
+app_selection.steam.detail
+Библиотека игр и магазин
+-----
+app_selection.telegram.detail
+Сообщения и групповые чаты
+-----
+app_selection.vlc.detail
+Видео- и аудиоплеер
+-----
+app_selection.vscodium.detail
+Редактор кода без телеметрии Microsoft
+-----
+app_selection.zed.detail
+Совместный редактор кода
+-----
+wine.zed.starting
+Запуск Zed…
+-----
+wine.zed.missing
+Zed не установлен.
+-----
+wine.zed.exited
+Zed завершил работу.
+-----
+start.xp.documents
+Мои документы
+-----
+start.xp.recent
+Недавние документы
+-----
+start.xp.pictures
+Мои рисунки
+-----
+start.xp.music
+Моя музыка
+-----
+start.xp.computer
+Мой компьютер
+-----
+start.xp.network
+Сетевое окружение
+-----
+start.xp.control_panel
+Панель управления
+-----
+start.xp.defaults
+Выбор программ по умолчанию
+-----
+start.xp.connect
+Подключение
+-----
+start.xp.printers
+Принтеры и факсы
+-----
+start.xp.help
+Справка и поддержка
+-----
+start.xp.run
+Выполнить...
+-----
+start.xp.turn_off
+Выключение
+-----
+start.xp.log_off
+Выход из системы
+-----
+start.xp.internet
+Интернет
+-----
+app_selection.release.heading
+Приложения выпуска
+-----
+app_selection.release.intro
+Просмотрите полный набор приложений этого выпуска.
+-----
+app_selection.release.removals
+Предложение может удалить другие установленные пакеты.
+-----
+app_selection.release.confirm
+Изменения требуют подтверждения в программе «Приложения».
+-----
+app_selection.release.review
+Просмотреть приложения выпуска
+-----
+app_selection.release.skip
+Пока пропустить
+-----
+app_selection.release.save_failed
+Не удалось сохранить выбор. Проверьте домашнюю папку и повторите.
+-----
+wine.package.starting
+Запуск приложения…
+-----
+wine.package.missing
+Средство запуска подписанных пакетов недоступно.
+-----
+wine.package.exited
+Приложение закрыто. Диагностика доступна в личном журнале запуска.
+-----
+wine.package.back
+Назад к программам
+-----
+settings.category.pointer
+Мышь и трекпад
+-----
+settings.pointer.speed
+Скорость указателя
+-----
+settings.pointer.speed_note
+Насколько сдвигается указатель при том же движении. По умолчанию 100%.
+-----
+settings.pointer.tablet_note
+Только трекпады и мыши: в виртуальной машине указатель следует за хостом.
+-----
+settings.pointer.unavailable
+Эта система не может менять скорость указателя.
+-----
+settings.pointer.failed
+Не удалось изменить скорость указателя.
+-----
+settings.pointer.restart
+Перезапустите рабочий стол, чтобы менять скорость указателя.
+-----
+tray.share.title
+Показ экрана
+-----
+tray.share.active_short
+Показ экрана
+-----
+tray.share.description
+Разрешите одному зрителю видеть экран.
+-----
+tray.share.invite
+Пригласить зрителя по SSH
+-----
+tray.share.waiting
+Ожидание зрителя по SSH.
+-----
+tray.share.waiting_remaining
+Ожидание SSH. Осталось {0}.
+-----
+tray.share.cancel
+Отменить приглашение
+-----
+tray.share.viewer
+Зритель вошёл под вашей учётной записью.
+-----
+tray.share.confirm
+Показать экран этому зрителю?
+-----
+tray.share.confirm_remaining
+Показать экран? Осталось {0}.
+-----
+tray.share.approve
+Показать экран
+-----
+tray.share.approve_timed
+Показать экран на 15 мин
+-----
+tray.share.limit_view
+Завершить через 15 мин
+-----
+tray.share.shorten_view
+Завершить через 5 мин
+-----
+tray.share.transfers.cancel
+Отменить все передачи
+-----
+tray.share.timed_active
+Показ по таймеру. Без управления.
+-----
+tray.share.timed_remaining
+Только просмотр. Осталось {0}.
+-----
+tray.share.video.pause
+Пауза видео
+-----
+tray.share.video.resume
+Включить видео
+-----
+tray.share.video.paused
+Видео на паузе
+-----
+tray.share.video.paused_remaining
+Видео на паузе. Осталось {0}.
+-----
+tray.share.deny
+Отклонить
+-----
+tray.share.active
+Зритель видит экран без управления.
+-----
+tray.share.stop
+Остановить показ
+-----
+tray.share.failed
+Не удалось открыть сокет показа экрана.
+-----
+tray.share.control
+Управление на 5 мин
+-----
+tray.share.control_active
+Зритель управляет мышью и клавиатурой.
+-----
+tray.share.control_revoked
+Управление у вас. Показ идёт.
+-----
+tray.share.control_short
+Контроль
+-----
+tray.share.text.send
+Отправить текст из буфера
+-----
+tray.share.text.cancel_send
+Отменить отправку текста
+-----
+tray.share.text.receive
+Принять текст зрителя
+-----
+tray.share.text.cancel_receive
+Отменить приём текста
+-----
+tray.share.text.discard
+Отбросить текст зрителя
+-----
+tray.share.text.copy
+Копировать текст зрителя
+-----
+tray.share.text.waiting
+Ожидание текста зрителя.
+-----
+tray.share.text.failed
+Не удалось передать текст.
+-----
+tray.share.file.offer
+Предложить файл
+-----
+tray.share.file.cancel
+Отменить отправку
+-----
+tray.share.file.waiting
+Ожидание загрузки.
+-----
+tray.share.file.sending
+Отправка файла…
+-----
+tray.share.file.complete
+Файл отправлен.
+-----
+tray.share.file.failed
+Не удалось передать файл.
+-----
+tray.share.file.invalid
+Выберите обычный файл размером до 8 МиБ.
+-----
+tray.share.upload.receive
+Принять файл
+-----
+tray.share.upload.cancel
+Отменить приём файла
+-----
+tray.share.upload.waiting
+Ожидание файла от зрителя.
+-----
+tray.share.upload.ready
+Файл готов к сохранению.
+-----
+tray.share.upload.save
+Сохранить полученный файл
+-----
+tray.share.upload.invalid
+Выберите новое имя в своей папке.
+-----
+tray.share.upload.failed
+Не удалось принять файл или истекло время.
+-----
+tray.share.upload.saved
+Полученный файл сохранён.
+-----
+tray.share.audio.allow
+Разрешить один аудиофрагмент
+-----
+tray.share.audio.cancel
+Отменить звук от зрителя
+-----
+tray.share.audio.waiting
+Ожидание звука от зрителя.
+-----
+tray.share.audio.waiting_remaining
+Ожидание аудио (ещё {0}).
+-----
+tray.share.audio.playing
+Воспроизводится звук от зрителя.
+-----
+tray.share.audio.complete
+Аудиофрагмент воспроизведён.
+-----
+tray.share.audio.failed
+Ошибка передачи звука.
+-----
+tray.share.audio.expired
+Время приёма звука истекло.

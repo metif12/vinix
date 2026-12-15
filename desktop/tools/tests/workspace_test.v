@@ -5,18 +5,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 module main
 
-import ui2
+import ui
 
 fn workspace_fixture() Desktop {
 	return Desktop{
+		settings: Settings{ taskbar_show_workspaces: true }
 		canvas: Canvas{
 			width:  801
-			height: 647
+			height: 601 + taskbar_height
 		}
 	}
 }
 
-fn workspace_element_named(root ui2.Element, id string) ?ui2.Element {
+fn workspace_element_named(root ui.Element, id string) ?ui.Element {
 	if root.id == id {
 		return root
 	}

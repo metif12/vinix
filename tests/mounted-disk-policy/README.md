@@ -33,18 +33,18 @@ issued DMA.
 Build tracked production kernels on both architectures, then run:
 
 ```sh
-V=/path/to/v python3 tests/mounted-disk-policy/host.py
-python3 tests/mounted-disk-policy/check-generated.py --arch=aarch64 kernel/obj/blob.c
-python3 tests/mounted-disk-policy/check-generated.py --arch=amd64 build-amd64-kernel/obj/blob.c
+V=/path/to/v tests/mounted-disk-policy/host
+tests/mounted-disk-policy/check-generated --arch=aarch64 kernel/obj/blob.c
+tests/mounted-disk-policy/check-generated --arch=amd64 build-amd64-kernel/obj/blob.c
 VINIX_VM_RUNNER_ROOT=/path/to/vinix \
 VINIX_KERNEL_DIR="$PWD/kernel" \
 VINIX_AARCH64_SYSROOT=/path/to/vinix/build-aarch64-userland/sysroot \
 VINIX_QEMU_RT_NO_BUILD=1 VINIX_QEMU_AUDIO=off \
-python3 tests/mounted-disk-policy/run.py
+tests/mounted-disk-policy/run
 VINIX_VM_RUNNER_ROOT=/path/to/vinix \
 VINIX_AMD64_KERNEL="$PWD/build-amd64-kernel/bin/vinix" \
 VINIX_QEMU_RT_NO_BUILD=1 \
-python3 tests/mounted-disk-policy/run.py --arch=amd64
+tests/mounted-disk-policy/run --arch=amd64
 ```
 
 The maintained native guest is V in `diskfixture/core.v`. Its declaration-only
@@ -56,8 +56,9 @@ that Git blob's contents with `--source=/absolute/original-guest.c`.
 `--state-dir=/absolute/new-state` retains the actual guest ELF, disk images,
 compiler inputs, EXT2-tool logs and complete payload. The state must be fresh.
 `--kernel-dir=/absolute/worktree/kernel` copies an existing matching kernel
-immutably and disables rebuilding it during the guest run. Without this option,
-the existing environment and build behavior apply.
+immutably. The native controller always uses an already-built kernel, including
+when selected through the existing environment. See the
+[native controller qualification](../native-disk-tools/README.md).
 
 V retains all 72 original source checks: 70 compile on ARM and 64 on AMD.
 Failure messages preserve each native line number and C expression. The native
@@ -67,7 +68,7 @@ synchronous libc calls. The permanent 512-byte buffers use static storage.
 No V allocator is imported by the native fixture object. The 50 warmup batches,
 6,000 measured denials, `after <= old + 16` slab assertion, all source-consumption
 and offset checks, 128 writeback operations and original 300-second guest
-allowance remain unchanged. `host.py` and `check-generated.py` remain independent
+allowance remain unchanged. Native `host` and `check-generated` remain independent
 production-policy checks; their embedded C fixtures are a separate migration
 scope.
 

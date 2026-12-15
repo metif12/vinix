@@ -224,6 +224,11 @@ fn set_backlight_percent_with(mut io DeviceIO, percent int) BacklightResult {
 		return .permission
 	}
 	nits := backlight_percent_to_nits(&state, percent) or { return .invalid }
+	return write_backlight_nits(mut io, fd, nits)
+}
+
+// One whole decimal nit command on a descriptor whose state was just read.
+fn write_backlight_nits(mut io DeviceIO, fd int, nits int) BacklightResult {
 	text := '${nits}\n'
 	defer { unsafe { text.free() }
 	 }
@@ -240,24 +245,103 @@ fn set_backlight_percent_with(mut io DeviceIO, percent int) BacklightResult {
 	return .io
 }
 
+// set_backlight_nits_with asks for an exact level, to put back one that was
+// read earlier: a percentage would round it. It is held to the bounds the
+// device reports now, like every other command.
+fn set_backlight_nits_with(mut io DeviceIO, nits int) BacklightResult {
+	state, fd, result := open_backlight_state(mut io)
+	if result != .ok {
+		return result
+	}
+	defer { io.close(fd) }
+	if !state.online {
+		return .offline
+	}
+	if !state.writable {
+		return .permission
+	}
+	if nits < state.min_nits || nits > state.max_nits {
+		return .invalid
+	}
+	return write_backlight_nits(mut io, fd, nits)
+}
+
+// dim_backlight_with takes the panel down to its minimum for a display that
+// is off, and returns the level to put back when it comes on again, or -1
+// when nothing was changed: no backlight, one that cannot be written, or a
+// level nobody knows and so nobody could restore. The minimum is not off;
+// the panel still glows behind the black frame.
+fn dim_backlight_with(mut io DeviceIO) int {
+	mut state := BacklightState{}
+	if read_backlight_with(mut io, mut state) != .ok || !state.online || !state.writable {
+		return -1
+	}
+	level := if state.requested_nits >= 0 { state.requested_nits } else { state.actual_nits }
+	if level < state.min_nits || level > state.max_nits {
+		return -1
+	}
+	if set_backlight_percent_with(mut io, 0) != .ok {
+		return -1
+	}
+	return level
+}
+
 fn read_backlight(mut out BacklightState) BacklightResult {
-	mut io := PosixDeviceIO{}
-	return read_backlight_with(mut io, mut out)
+	return read_backlight_with(mut posix_device_io, mut out)
 }
 
 fn set_backlight_percent(percent int) BacklightResult {
-	mut io := PosixDeviceIO{}
-	return set_backlight_percent_with(mut io, percent)
+	return set_backlight_percent_with(mut posix_device_io, percent)
+}
+
+fn set_backlight_nits(nits int) BacklightResult {
+	return set_backlight_nits_with(mut posix_device_io, nits)
+}
+
+fn dim_backlight() int {
+	return dim_backlight_with(mut posix_device_io)
 }
 
 // One step of the bar in Settings, so the two agree.
 const brightness_step = 5
+const key_brightness_down = 224
+const key_brightness_up = 225
+
+fn brightness_key_delta(key int, value int) int {
+	if value != 1 && value != 2 {
+		return 0
+	}
+	return match key {
+		key_brightness_down { -brightness_step }
+		key_brightness_up { brightness_step }
+		else { 0 }
+	}
+}
+
+fn handle_brightness_key(key int, value int) bool {
+	if key != key_brightness_down && key != key_brightness_up {
+		return false
+	}
+	delta := brightness_key_delta(key, value)
+	if delta != 0 {
+		adjust_brightness(delta)
+	}
+	return true
+}
 
 // adjust_brightness moves the panel by one step, reading first so that a
 // change made in Settings, or by the other key, is where it starts from.
 fn adjust_brightness(delta int) {
-	mut state := BacklightState{}
-	if read_backlight(mut state) != .ok || !state.online || !state.writable {
+	adjust_brightness_with(mut posix_device_io, delta)
+}
+
+fn adjust_brightness_with(mut io DeviceIO, delta int) {
+	state, fd, result := open_backlight_state(mut io)
+	if result != .ok {
+		return
+	}
+	defer { io.close(fd) }
+	if !state.online || !state.writable {
 		return
 	}
 	current := backlight_percent(&state)
@@ -272,6 +356,7 @@ fn adjust_brightness(delta int) {
 		target = 100
 	}
 	if target != current {
-		set_backlight_percent(target)
+		nits := backlight_percent_to_nits(&state, target) or { return }
+		write_backlight_nits(mut io, fd, nits)
 	}
 }

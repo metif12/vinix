@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module perfreport
 
 import os
@@ -117,7 +118,8 @@ fn test_workflows_require_four_native_clients_and_cached_image_aliases() {
 }
 
 fn test_partial_ops_timeout_keeps_json_but_fails() {
-	path := os.join_path(os.temp_dir(), 'vinix-perf-report-' + os.getpid().str())
+	base := if os.getenv('TMPDIR') != '' { os.getenv('TMPDIR') } else { os.temp_dir() }
+	path := os.join_path(base, 'vinix-perf-report-' + os.getpid().str())
 	os.mkdir(path)!
 	defer { os.rmdir_all(path) or { panic(err) } }
 	report_path := os.join_path(path, 'report.json')
@@ -259,8 +261,9 @@ fn test_expected_ops_match_actual_guest_workload() {
 	}
 	shell := os.read_file(os.join_path(os.dir(@FILE), '../perf-init.sh'))!
 	for program in churn_programs {
-		assert shell.contains(program)
+		assert source.contains(program)
 	}
+	assert shell.contains('"$perf/measure" churn 300 "$label"')
 	assert expected(['new'], ['ops'], 1).len == 36
 }
 
@@ -296,21 +299,19 @@ fn test_unprintable_identity_diagnostic_and_wide_exit() {
 }
 
 fn test_detail_preserves_values_at_the_import_boundary() {
-	row := map[string]Value{
-		'report': Value('PERF-OPS')
-		'op':     Value(Number{'1267650600228229401496703205376'})
-		'dir':    Value(false)
-	}
+	mut row := map[string]Value{}
+	row['report'] = Value('PERF-OPS')
+	row['op'] = Value(Number{'1267650600228229401496703205376'})
+	row['dir'] = Value(false)
 	assert encode(detail_values(row), false) == '["PERF-OPS",1267650600228229401496703205376,false]'
 }
 
 fn test_summary_zero_ties_are_stable_in_large_batches() {
 	mut rows := []map[string]Value{}
 	for index in 0 .. 128 {
-		mut row := map[string]Value{
-			'scenario': Value('idle')
-			'variant':  Value('new')
-		}
+		mut row := map[string]Value{}
+		row['scenario'] = Value('idle')
+		row['variant'] = Value('new')
 		for key in metrics { row[key] = if index % 2 == 0 { Value('-0.0') } else { Value('0.0') } }
 		rows << row
 	}
@@ -320,16 +321,16 @@ fn test_summary_zero_ties_are_stable_in_large_batches() {
 }
 
 fn test_literal_transport_marker_dictionaries_remain_dictionaries() {
-	wire := Value(map[string]Value{
-		'$escaped_map': Value(map[string]Value{
-			'$nonfinite_number': Value('inf')
-		})
-	})
+	mut literal := map[string]Value{}
+	literal['$nonfinite_number'] = Value('inf')
+	mut escaped := map[string]Value{}
+	escaped['$escaped_map'] = Value(literal)
+	wire := Value(escaped)
 	assert encode(from_wire(wire), false) == '{"$nonfinite_number":"inf"}'
-	nested := Value(map[string]Value{
-		'$escaped_map': Value(map[string]Value{
-			'$escaped_map': wire
-		})
-	})
+	mut inner := map[string]Value{}
+	inner['$escaped_map'] = wire
+	mut outer := map[string]Value{}
+	outer['$escaped_map'] = Value(inner)
+	nested := Value(outer)
 	assert encode(from_wire(nested), false) == '{"$escaped_map":{"$nonfinite_number":"inf"}}'
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Unicode 13.0 decimal and printable properties preserve the original host
 // parser and diagnostic spelling, including unassigned characters.
 module perfreport
@@ -775,7 +776,7 @@ fn printable(ch rune) bool {
 	return true
 }
 
-fn decimal(ch rune) int {
+pub fn decimal(ch rune) int {
 	for zero in decimal_zeros {
 		if int(ch) >= zero && int(ch) < zero + 10 { return int(ch) - zero }
 	}

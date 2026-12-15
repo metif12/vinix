@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+
 module androidhost
 
 import os
@@ -7,7 +10,7 @@ import crypto.sha256
 #include <stdlib.h>
 
 fn C.mkstemp(&u8) i32
-fn C.write(i32, voidptr, usize) isize
+fn C.write(i32, voidptr, uint) int
 fn C.close(i32) i32
 fn C.unlink(&char) i32
 fn C.rename(&char, &char) i32
@@ -123,12 +126,41 @@ fn append_source(mut hash sha256.Digest, path string) ! {
 }
 
 pub fn configuration_probe_digest(support string) !string {
+	return native_producer_digest(support, ['build-support/android/atlconfiguration/core.v', 'build-support/android/atl-configuration-v-abi.h', 'build-support/compile-v-module', 'tests/linuxkpi/generate_module.v', 'build-support/find-v.sh'], ['tests/native-generators/generators', 'tests/native-android-tools/androidtools', 'tools/sourcecommand', 'build-support/cachecli', 'build-support/cachekey', 'tests/linuxkpi/hosttest'])!
+}
+
+pub fn dex_adapter_digest(support string) !string {
+	return native_producer_digest(support, ['tests/native-android-tools/main.v'], ['tests/native-android-tools/androidtools', 'build-support/android/androidhost', 'build-support/android/boothost', 'build-support/android/atlframework', 'tools/sourcecommand', 'build-support/cachecli', 'build-support/cachekey', 'tests/linuxkpi/hosttest', 'build-support/tarcore', 'build-support/tarstream'])!
+}
+
+fn producer_sources(root string, relative string, mut paths []string) ! {
+	mut names := os.ls(path_join(root, relative))!
+	names.sort()
+	for name in names {
+		path := relative + '/' + name
+		actual := path_join(root, path)
+		if os.is_link(actual) { continue }
+		if os.is_dir(actual) { producer_sources(root, path, mut paths)! }
+		else if (name.ends_with('.v') || name.ends_with('.h')) && !name.ends_with('_test.v') { paths << path }
+	}
+}
+
+fn native_producer_digest(support string, inputs []string, directories []string) !string {
+	root := path_parent(path_parent(support))
+	mut paths := inputs.clone()
+	if 'build-support/android/atlframework' in directories {
+		for directory in ['build-support/android/nativews','build-support/android/wsloader','build-support/android/nativeapk','build-support/android/nativeidentity','build-support/android/nativecache','build-support/android/nativeaccountauth'] { producer_sources(root,directory,mut paths)! }
+		paths << ['build-support/android/nativews/bindings.txt','build-support/android/native-entry.v','build-support/android/native-run.v']
+	}
+	for directory in directories { producer_sources(root, directory, mut paths)! }
+	paths.sort()
 	mut hash := sha256.new()
-	for name in ['android/atlconfiguration/core.v', 'android/atl-configuration-v-abi.h',
-		'android/compile-v-atl-configuration.py', 'compile-v-module.py', 'find-v.sh'] {
+	hash.write('vinix-native-android-producer-v1\x00'.bytes())!
+	for name in paths {
 		hash.write(name.bytes())!
 		hash.write([u8(0)])!
-		append_source(mut hash, path_join(path_parent(support), name))!
+		append_source(mut hash, path_join(root, name))!
+		hash.write([u8(0)])!
 	}
 	return hash.sum([]u8{}).hex()
 }
@@ -200,7 +232,7 @@ fn copy_to_temporary(source string, temporary Temporary) ! {
 		if count == 0 { break }
 		mut cursor := 0
 		for cursor < count {
-			written := C.write(temporary.fd, unsafe { &u8(buffer.data) + cursor }, usize(count - cursor))
+			written := C.write(temporary.fd, unsafe { &u8(buffer.data) + cursor }, uint(count - cursor))
 			if written < 0 {
 				if int(C.errno) == int(C.EINTR) { continue }
 				failure := file_error('')

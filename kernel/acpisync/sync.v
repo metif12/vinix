@@ -25,7 +25,23 @@ mut:
 
 __global (
 	scheduler_available = u32(0)
+	// Nonzero while a wait must not wait: see forbid_waiting().
+	acpisync_no_waiting u32
 )
+
+// From here until allow_waiting(), a wait that would have to wait gives up
+// at once, as one with no time allowed does. For the moment a caller is on
+// the only running processor with interrupts off and calls into ACPI code
+// that takes its sleeping locks: nobody is there to let go of one, and
+// waiting for it means giving up the processor, which turns interrupts back
+// on under the caller. A lock that is free is taken as ever.
+pub fn forbid_waiting() {
+	katomic.store(mut &acpisync_no_waiting, u32(1))
+}
+
+pub fn allow_waiting() {
+	katomic.store(mut &acpisync_no_waiting, u32(0))
+}
 
 pub fn scheduler_ready() {
 	katomic.store(mut &scheduler_available, u32(1))
@@ -83,6 +99,35 @@ pub fn destroy(handle voidptr) bool {
 // TIMEOUT=18, DENIED=20. A timeout of zero never allocates or schedules.
 @[export: 'vinix_acpi_sync_wait']
 pub fn wait(handle voidptr, timeout u16) int {
+	return wait_for(handle, timeout, true)
+}
+
+// wait() for the locks inside the kernel's ACPI code: uACPI's own mutexes,
+// and those of drivers its methods end up in. It differs in two ways.
+//
+// A thread that waits without limit for a mutex it is recorded as holding is
+// refused by wait(), since it would wait for itself. For uACPI the record is
+// not who holds the mutex: its reader-writer lock has the first reader take
+// the writers' mutex for all readers, so that reader, done reading while
+// another still reads, is still on record when it comes back to write. It
+// has to wait for the other reader like anybody else; refused, the method it
+// was about to run failed with nothing wrong. uACPI keeps its own account of
+// the mutexes that may be taken twice by one thread.
+//
+// And a thread with a signal waiting for it may not sleep, so wait() gives
+// up with an error, which is right for a wait a signal should end. A method
+// is evaluated in the context of whoever reads a file in /sys, and whether
+// that program has a signal coming is no reason for the method to fail half
+// way: here such a thread takes turns with the others until the mutex is
+// free, which is as long as its holder needs and no longer.
+@[export: 'vinix_acpi_sync_acquire']
+pub fn acquire(handle voidptr, timeout u16) int {
+	return wait_for(handle, timeout, false)
+}
+
+// `strict` is wait(): refuse the holder on record, and end the wait for a
+// signal.
+fn wait_for(handle voidptr, timeout u16, strict bool) int {
 	if handle == unsafe { nil } {
 		return 7
 	}
@@ -97,11 +142,11 @@ pub fn wait(handle voidptr, timeout u16) int {
 		gate.lock.release()
 		return 0
 	}
-	if timeout == 0 {
+	if timeout == 0 || katomic.load(&acpisync_no_waiting) != 0 {
 		gate.lock.release()
 		return 18
 	}
-	if gate.mutex && gate.owner == identity && timeout == 0xffff {
+	if strict && gate.mutex && gate.owner == identity && timeout == 0xffff {
 		gate.lock.release()
 		return 20
 	}
@@ -159,12 +204,24 @@ pub fn wait(handle voidptr, timeout u16) int {
 		if finite {
 			mut storage := [&gate.wake, &timer.event]!
 			mut events := unsafe { event.stack_list(&storage[0], storage.len) }
-			which := event.await_from_generation(mut events, true, 0, generation) or { return 10 }
+			which := event.await_from_generation(mut events, true, 0, generation) or {
+				if strict {
+					return 10
+				}
+				sched.reschedule()
+				continue
+			}
 			timer_expired = which == 1
 		} else {
 			mut storage := [&gate.wake]!
 			mut events := unsafe { event.stack_list(&storage[0], storage.len) }
-			event.await_from_generation(mut events, true, 0, generation) or { return 10 }
+			event.await_from_generation(mut events, true, 0, generation) or {
+				if strict {
+					return 10
+				}
+				sched.reschedule()
+				continue
+			}
 		}
 	}
 	return 10
@@ -213,6 +270,44 @@ pub fn signal(handle voidptr) bool {
 	}
 	event.trigger(mut gate.wake, true)
 	return true
+}
+
+// Give a held mutex back, whichever thread took it. signal() refuses a
+// release by anybody but the owner, which is right for a lock one thread
+// takes and gives back. uACPI's reader-writer lock is not that: the first
+// reader in takes the writers' mutex and the last reader out gives it back,
+// and with two threads reading at once those are different threads. Refused,
+// that mutex stayed taken for good and every later evaluation waited on it
+// for ever. False when the mutex is not held at all.
+@[export: 'vinix_acpi_sync_release']
+pub fn release(handle voidptr) bool {
+	if handle == unsafe { nil } {
+		return false
+	}
+	mut gate := unsafe { &Gate(handle) }
+	gate.lock.acquire()
+	defer { gate.lock.release() }
+	if !gate.mutex || gate.owner == 0 {
+		return false
+	}
+	gate.owner = 0
+	gate.permits = 1
+	event.trigger(mut gate.wake, true)
+	return true
+}
+
+// Whether the calling thread holds the mutex `handle`: for a caller that may
+// be reached both with and without it, and must not wait for itself.
+pub fn held_by_caller(handle voidptr) bool {
+	if handle == unsafe { nil } {
+		return false
+	}
+	mut gate := unsafe { &Gate(handle) }
+	identity := thread_id()
+	gate.lock.acquire()
+	held := gate.mutex && gate.owner == identity
+	gate.lock.release()
+	return held
 }
 
 @[export: 'vinix_acpi_sync_reset']

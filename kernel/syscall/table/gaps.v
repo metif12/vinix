@@ -11,6 +11,7 @@ module table
 import errno
 import file
 import katomic
+import memory
 import proc
 import socket
 import socket.public as sock_pub
@@ -51,9 +52,9 @@ fn sched_target_errno(pid int) u64 {
 	} else { u64(errno.esrch) }
 }
 
-// May the caller give this thread that priority? Root may do anything;
-// everybody else is held to RLIMIT_RTPRIO, and may not touch a thread outside
-// their own user.
+// May the caller give this thread that priority? CAP_SYS_NICE grants it;
+// everybody else is held to the target's limit and current priority, and may
+// not touch a thread outside their own user.
 fn may_set_sched_params(target_tid int, policy int, priority int) bool {
 	caller := proc.current_thread().process
 	if target_tid <= 0 || target_tid >= proc.max_pid { return false }
@@ -68,20 +69,47 @@ fn may_set_sched_params(target_tid int, policy int, priority int) bool {
 		return false
 	}
 	if !proc.mac_peer_allowed(caller, owner) { return false }
-	if caller.euid == 0 { return true }
+	if proc.has_capability(caller, proc.cap_sys_nice) { return true }
 	if caller.euid != owner.euid && caller.euid != owner.uid {
 		return false
 	}
 
-	// Asking for less never needs permission. Asking for a deadline does, and
-	// there is no limit that grants it.
+	// Deadline needs privilege; IDLE exits need explicit nice admission.
 	if policy == proc.sched_deadline {
+		return false
+	}
+	// Leaving IDLE needs the target's current nice to fit its nice limit,
+	// even when the request would otherwise retain or lower priority.
+	if target.sched.policy == proc.sched_idle && policy != proc.sched_idle
+		&& !proc.limit_allows(owner, proc.rlimit_nice, u64(20 - proc.nice_value(target))) {
 		return false
 	}
 	if policy != proc.sched_fifo && policy != proc.sched_rr {
 		return true
 	}
-	return proc.limit_allows(caller, proc.rlimit_rtprio, u64(priority))
+	// A zero target limit prevents an RT policy switch, but the same policy
+	// may retain or lower its current priority even above the target's limit.
+	limit := proc.soft_limit(owner, proc.rlimit_rtprio)
+	if policy != target.sched.policy && limit == 0 { return false }
+	return priority <= target.sched.priority || u64(priority) <= limit
+}
+
+// The target's nice limit authorizes fair-class priority increases. Keep
+// borrowed task/process pointers under the PID-table lock and return errno.
+fn sched_nice_permission(tid int, wanted int) u64 {
+	if tid <= 0 || tid >= proc.max_pid { return errno.esrch }
+	caller := proc.current_thread().process
+	proc.lock_table()
+	defer { proc.unlock_table() }
+	target := threads_by_tid[tid]
+	if target == unsafe { nil } || target.process == unsafe { nil } { return errno.esrch }
+	owner := target.process
+	if !proc.mac_peer_allowed(caller, owner) { return errno.eperm }
+	privileged := proc.has_capability(caller, proc.cap_sys_nice)
+	if !privileged && caller.euid != owner.euid && caller.euid != owner.uid { return errno.eperm }
+	if wanted < proc.nice_value(target) && !privileged
+		&& !proc.limit_allows(owner, proc.rlimit_nice, u64(20 - wanted)) { return errno.eperm }
+	return 0
 }
 
 // The priority a policy takes, or none if that is not a priority it can have.
@@ -108,7 +136,8 @@ fn validate_sched_priority(policy int, priority int) ?int {
 	}
 }
 
-fn syscall_linux_sched_getscheduler(_ voidptr, pid int) (u64, u64) {
+fn syscall_linux_sched_getscheduler(_ voidptr, raw_pid int) (u64, u64) {
+	pid := int(i32(u32(raw_pid)))
 	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
 	params := proc.thread_sched_params(tid) or { return errno.err, errno.get() }
 	if params.reset_on_fork {
@@ -117,9 +146,21 @@ fn syscall_linux_sched_getscheduler(_ voidptr, pid int) (u64, u64) {
 	return u64(params.policy), 0
 }
 
-fn syscall_linux_sched_setscheduler(_ voidptr, pid int, policy int, param u64) (u64, u64) {
+fn syscall_linux_sched_setscheduler(_ voidptr, raw_pid int, raw_policy int, param u64) (u64, u64) {
+	// pid_t and policy are signed Linux 32-bit arguments on both native ABIs.
+	pid := int(i32(u32(raw_pid)))
+	policy := int(i32(u32(raw_policy)))
+	// Linux validates scalar/null arguments and imports sched_param before
+	// looking up the thread. An invalid input must not be masked by ESRCH.
+	if policy < 0 || pid < 0 || param == 0 {
+		return errno.err, errno.einval
+	}
+	mut priority32 := i32(0)
+	if !usercopy.copy_from_user(voidptr(&priority32), param, sizeof(i32)) {
+		return errno.err, errno.efault
+	}
+	priority := int(priority32)
 	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
-
 	reset_on_fork := policy & proc.sched_reset_on_fork != 0
 	wanted := policy & ~proc.sched_reset_on_fork
 
@@ -128,15 +169,6 @@ fn syscall_linux_sched_setscheduler(_ voidptr, pid int, policy int, param u64) (
 	if wanted == proc.sched_deadline {
 		return errno.err, errno.einval
 	}
-
-	if param == 0 {
-		return errno.err, errno.efault
-	}
-	mut priority32 := i32(0)
-	if !usercopy.copy_from_user(voidptr(&priority32), param, sizeof(i32)) {
-		return errno.err, errno.efault
-	}
-	priority := int(priority32)
 
 	checked := validate_sched_priority(wanted, priority) or { return errno.err, errno.einval }
 	if !may_set_sched_params(tid, wanted, checked) {
@@ -155,9 +187,10 @@ fn syscall_linux_sched_setscheduler(_ voidptr, pid int, policy int, param u64) (
 
 // sched_getparam/sched_setparam: the priority on its own, leaving the policy
 // where it is.
-fn syscall_linux_sched_getparam(_ voidptr, pid int, param u64) (u64, u64) {
-	if param == 0 {
-		return errno.err, errno.efault
+fn syscall_linux_sched_getparam(_ voidptr, raw_pid int, param u64) (u64, u64) {
+	pid := int(i32(u32(raw_pid)))
+	if pid < 0 || param == 0 {
+		return errno.err, errno.einval
 	}
 	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
 	params := proc.thread_sched_params(tid) or { return errno.err, errno.get() }
@@ -169,18 +202,18 @@ fn syscall_linux_sched_getparam(_ voidptr, pid int, param u64) (u64, u64) {
 	return 0, 0
 }
 
-fn syscall_linux_sched_setparam(_ voidptr, pid int, param u64) (u64, u64) {
-	if param == 0 {
+fn syscall_linux_sched_setparam(_ voidptr, raw_pid int, param u64) (u64, u64) {
+	pid := int(i32(u32(raw_pid)))
+	if pid < 0 || param == 0 {
 		return errno.err, errno.einval
 	}
-	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
-	mut params := proc.thread_sched_params(tid) or { return errno.err, errno.get() }
-
 	mut priority32 := i32(0)
 	if !usercopy.copy_from_user(voidptr(&priority32), param, sizeof(i32)) {
 		return errno.err, errno.efault
 	}
 	priority := int(priority32)
+	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
+	mut params := proc.thread_sched_params(tid) or { return errno.err, errno.get() }
 
 	// A deadline thread's parameters have to be checked against each other and
 	// against the machine, which is sched_setattr(2)'s job and not this call's.
@@ -202,12 +235,17 @@ fn syscall_linux_sched_setparam(_ voidptr, pid int, param u64) (u64, u64) {
 	return 0, 0
 }
 
-fn syscall_linux_sched_get_priority_max(_ voidptr, policy int) (u64, u64) {
+// Linux exposes SCHED_EXT's fixed priority metadata even without that class
+// enabled. Its setters still require an actual supported scheduling policy.
+const linux_sched_ext = int(7)
+
+fn syscall_linux_sched_get_priority_max(_ voidptr, raw_policy int) (u64, u64) {
+	policy := int(i32(u32(raw_policy)))
 	match policy {
 		proc.sched_fifo, proc.sched_rr {
 			return u64(proc.rt_priority_max), 0
 		}
-		proc.sched_other, proc.sched_batch, proc.sched_idle, proc.sched_deadline {
+		proc.sched_other, proc.sched_batch, proc.sched_idle, proc.sched_deadline, linux_sched_ext {
 			return 0, 0
 		}
 		else {
@@ -216,12 +254,13 @@ fn syscall_linux_sched_get_priority_max(_ voidptr, policy int) (u64, u64) {
 	}
 }
 
-fn syscall_linux_sched_get_priority_min(_ voidptr, policy int) (u64, u64) {
+fn syscall_linux_sched_get_priority_min(_ voidptr, raw_policy int) (u64, u64) {
+	policy := int(i32(u32(raw_policy)))
 	match policy {
 		proc.sched_fifo, proc.sched_rr {
 			return u64(proc.rt_priority_min), 0
 		}
-		proc.sched_other, proc.sched_batch, proc.sched_idle, proc.sched_deadline {
+		proc.sched_other, proc.sched_batch, proc.sched_idle, proc.sched_deadline, linux_sched_ext {
 			return 0, 0
 		}
 		else {
@@ -243,37 +282,86 @@ mut:
 	sched_runtime  u64
 	sched_deadline u64
 	sched_period   u64
+	sched_util_min u32
+	sched_util_max u32
 }
 
 const sched_flag_reset_on_fork = u64(0x01)
+const sched_flag_util_min = u64(0x20)
+const sched_flag_util_max = u64(0x40)
+const sched_attr_v0_size = u32(48)
 
 // What the deadline threads may be promised between them, in parts per million
 // of one CPU. The rest is what is left for every thread that is not one, and
 // for the kernel itself.
 const deadline_bandwidth_budget_ppm = u64(950000)
 
-fn syscall_linux_sched_setattr(_ voidptr, pid int, attr_ptr u64, flags u32) (u64, u64) {
-	if flags != 0 {
+// Linux reports the supported size even if this best-effort writeback faults.
+fn sched_attr_size_error(address u64) (u64, u64) {
+	mut known_size := u32(sizeof(SchedAttr))
+	usercopy.copy_to_user(address, unsafe { voidptr(&known_size) }, sizeof(u32))
+	return errno.err, errno.e2big
+}
+
+// Read aligned words, masking bytes outside the extension, just as Linux's
+// check_zeroed_user does. A nonzero word precedes a fault in a later word.
+fn sched_attr_tail_error(address u64, length u64) u64 {
+	if length == 0 { return 0 }
+	mut skip := address & 7
+	mut position := address - skip
+	mut remaining := length + skip
+	if !usercopy.user_range(position, remaining) { return errno.efault }
+	for remaining > 0 {
+		mut word := u64(0)
+		if !usercopy.copy_from_user(unsafe { voidptr(&word) }, position, sizeof(u64)) {
+			return errno.efault
+		}
+		if remaining < 8 { word &= (u64(1) << u32(remaining * 8)) - 1 }
+		if skip != 0 { word &= ~((u64(1) << u32(skip * 8)) - 1) }
+		if word != 0 { return errno.e2big }
+		if remaining <= 8 { break }
+		remaining -= 8
+		position += 8
+		skip = 0
+	}
+	return 0
+}
+
+fn syscall_linux_sched_setattr(_ voidptr, raw_pid int, attr_ptr u64, flags u32) (u64, u64) {
+	pid := int(i32(u32(raw_pid)))
+	if attr_ptr == 0 || pid < 0 || flags != 0 {
 		return errno.err, errno.einval
 	}
-	if attr_ptr == 0 {
-		return errno.err, errno.efault
-	}
-	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
 
 	mut size := u32(0)
 	if !usercopy.copy_from_user(voidptr(&size), attr_ptr, sizeof(u32)) {
 		return errno.err, errno.efault
 	}
-	if size < sizeof(SchedAttr) {
-		return errno.err, errno.einval
+	if size == 0 { size = sched_attr_v0_size }
+	if size < sched_attr_v0_size || u64(size) > memory.page_size {
+		return sched_attr_size_error(attr_ptr)
 	}
 
 	mut attr := SchedAttr{}
-	if !usercopy.copy_from_user(voidptr(&attr), attr_ptr, sizeof(SchedAttr)) {
+	copy_size := if size >= sizeof(SchedAttr) { u64(sizeof(SchedAttr)) } else { u64(size) }
+	if !usercopy.user_range(attr_ptr, u64(size)) { return errno.err, errno.efault }
+	if u64(size) > copy_size {
+		tail_error := sched_attr_tail_error(attr_ptr + copy_size, u64(size) - copy_size)
+		if tail_error == errno.e2big { return sched_attr_size_error(attr_ptr) }
+		if tail_error != 0 { return errno.err, tail_error }
+	}
+	if !usercopy.copy_from_user(voidptr(&attr), attr_ptr, copy_size) {
 		return errno.err, errno.efault
 	}
-	if attr.sched_flags & ~sched_flag_reset_on_fork != 0 {
+	// Linux normalizes sched_attr's signed nice value during import.
+	if attr.sched_nice < -20 { attr.sched_nice = -20 }
+	if attr.sched_nice > 19 { attr.sched_nice = 19 }
+	util_flags := attr.sched_flags & (sched_flag_util_min | sched_flag_util_max)
+	if int(i32(attr.sched_policy)) < 0 || (util_flags != 0 && size < sizeof(SchedAttr)) {
+		return errno.err, errno.einval
+	}
+	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
+	if attr.sched_flags & ~(sched_flag_reset_on_fork | sched_flag_util_min | sched_flag_util_max) != 0 {
 		return errno.err, errno.einval
 	}
 
@@ -282,6 +370,17 @@ fn syscall_linux_sched_setattr(_ voidptr, pid int, attr_ptr u64, flags u32) (u64
 		policy: policy
 		reset_on_fork: attr.sched_flags & sched_flag_reset_on_fork != 0
 	}
+
+	old := proc.thread_sched_params(tid) or { return errno.err, errno.get() }
+	params.util_min = old.util_min
+	params.util_max = old.util_max
+	if attr.sched_flags & sched_flag_util_min != 0 {
+		params.util_min = if attr.sched_util_min == u32(-1) { u32(0) } else { attr.sched_util_min }
+	}
+	if attr.sched_flags & sched_flag_util_max != 0 {
+		params.util_max = if attr.sched_util_max == u32(-1) { u32(1024) } else { attr.sched_util_max }
+	}
+	if params.util_min > params.util_max || params.util_max > 1024 { return errno.err, errno.einval }
 
 	if policy == proc.sched_deadline {
 		// Runtime has to fit inside the deadline and the deadline inside the
@@ -320,24 +419,27 @@ fn syscall_linux_sched_setattr(_ voidptr, pid int, attr_ptr u64, flags u32) (u64
 		if !may_set_sched_params(tid, policy, checked) {
 			return errno.err, errno.eperm
 		}
+		if policy == proc.sched_other || policy == proc.sched_batch {
+			nice_error := sched_nice_permission(tid, int(attr.sched_nice))
+			if nice_error != 0 { return errno.err, nice_error }
+		}
 		params.priority = checked
 	}
 
-	if !proc.set_thread_sched_params(tid, params) {
+	if !proc.set_thread_sched_params_with_util(tid, params, util_flags != 0) {
 		return errno.err, errno.get()
 	}
 
-	// sched_attr carries nice alongside the policy, and a caller that has
-	// filled it in should not need a second call to have it take effect.
-	if policy != proc.sched_deadline && attr.sched_nice >= -20 && attr.sched_nice <= 19 {
+	// Only fair classes apply nice. Permission was checked before policy changes;
+	// accepted requests must apply the normalized value rather than ignore it.
+	if policy == proc.sched_other || policy == proc.sched_batch {
 		proc.lock_table()
-		target := threads_by_tid[tid]
+		mut target := threads_by_tid[tid]
 		if target != unsafe { nil } {
 			mut owner := target.process
-			if owner != unsafe { nil } && proc.mac_peer_allowed(proc.current_thread().process, owner)
-				&& (attr.sched_nice >= owner.nice
-				|| proc.current_thread().process.euid == 0) {
-				owner.nice = int(attr.sched_nice)
+			if owner != unsafe { nil } && proc.mac_peer_allowed(proc.current_thread().process, owner) {
+				katomic.store(mut &target.sched_nice_override, int(attr.sched_nice))
+				katomic.store(mut &target.sched_has_nice_override, true)
 			}
 		}
 		proc.unlock_table()
@@ -346,14 +448,12 @@ fn syscall_linux_sched_setattr(_ voidptr, pid int, attr_ptr u64, flags u32) (u64
 	return 0, 0
 }
 
-fn syscall_linux_sched_getattr(_ voidptr, pid int, attr_ptr u64, size u32, flags u32) (u64, u64) {
-	if flags != 0 {
-		return errno.err, errno.einval
-	}
-	if attr_ptr == 0 {
-		return errno.err, errno.efault
-	}
-	if size < sizeof(SchedAttr) {
+fn syscall_linux_sched_getattr(_ voidptr, raw_pid int, attr_ptr u64, size u32, flags u32) (u64, u64) {
+	pid := int(i32(u32(raw_pid)))
+	// Linux checks the signed pid_t, null output, flags and page-bounded
+	// request size before lookup. A valid short buffer receives its exact prefix.
+	if attr_ptr == 0 || pid < 0 || flags != 0 || size < sched_attr_v0_size
+		|| u64(size) > memory.page_size {
 		return errno.err, errno.einval
 	}
 	tid := sched_target_tid(pid) or { return errno.err, sched_target_errno(pid) }
@@ -369,25 +469,35 @@ fn syscall_linux_sched_getattr(_ voidptr, pid int, attr_ptr u64, size u32, flags
 				proc.unlock_table()
 				return errno.err, errno.eperm
 			}
-			nice = owner.nice
+			nice = proc.nice_value(target)
 		}
 	}
 	proc.unlock_table()
 
 	mut attr := SchedAttr{
-		size: u32(sizeof(SchedAttr))
+		size: if size >= sizeof(SchedAttr) { u32(sizeof(SchedAttr)) } else { size }
 		sched_policy: u32(params.policy)
-		sched_nice: i32(nice)
+		// FIFO/RR carry realtime priority in this ABI field set; nice is zero.
+		sched_nice: if params.policy == proc.sched_fifo || params.policy == proc.sched_rr {
+			i32(0)
+		} else {
+			i32(nice)
+		}
 		sched_priority: u32(params.priority)
 		sched_runtime: params.dl_runtime
 		sched_deadline: params.dl_deadline
 		sched_period: params.dl_period
+		sched_util_min: params.util_min
+		sched_util_max: params.util_max
 	}
 	if params.reset_on_fork {
 		attr.sched_flags |= sched_flag_reset_on_fork
 	}
 
-	if !usercopy.copy_to_user(attr_ptr, voidptr(&attr), sizeof(SchedAttr)) {
+	// The advertised range must fit userspace even when only the known prefix
+	// is copied; inaccessible pages beyond that prefix need not be touched.
+	if !usercopy.user_range(attr_ptr, u64(size))
+		|| !usercopy.copy_to_user(attr_ptr, voidptr(&attr), attr.size) {
 		return errno.err, errno.efault
 	}
 	return 0, 0
@@ -396,23 +506,12 @@ fn syscall_linux_sched_getattr(_ voidptr, pid int, attr_ptr u64, size u32, flags
 // sched_getaffinity(pid, size, mask). This is how a libc counts the processors
 // for sysconf(_SC_NPROCESSORS_ONLN), so the answer decides how many threads a
 // program starts.
-fn syscall_linux_sched_getaffinity(_ voidptr, local_pid int, size u64, mask u64) (u64, u64) {
-	pid := proc.kernel_id(local_pid)
-	if pid < 0 {
-		return errno.err, errno.einval
-	}
+fn syscall_linux_sched_getaffinity(_ voidptr, raw_pid int, size u32, mask u64) (u64, u64) {
 	// The id is a thread's, which thread_affinity() below looks up. It was
 	// looked for among processes, where only a first thread is: glibc's
 	// pthread_getattr_np() asks this of the calling thread, and the JVM,
 	// which asks that of every thread it runs on, stopped with ESRCH in
 	// Elasticsearch's Ubuntu-based image.
-	if pid >= proc.max_pid {
-		return errno.err, errno.esrch
-	}
-	if mask == 0 {
-		return errno.err, errno.efault
-	}
-
 	mut cpus := cpu_locals.len
 	if cpus <= 0 {
 		cpus = 1
@@ -421,10 +520,12 @@ fn syscall_linux_sched_getaffinity(_ voidptr, local_pid int, size u64, mask u64)
 		cpus = 64
 	}
 
-	// The caller's buffer must be able to hold whole words, and at least one.
-	if size < sizeof(u64) || size % sizeof(u64) != 0 {
+	// Linux's unsigned32 bit-count multiplication wraps before validation.
+	// Length errors precede target lookup, including negative or absent PIDs.
+	if u32(size * u32(8)) < u32(cpus) || size % sizeof(u64) != 0 {
 		return errno.err, errno.einval
 	}
+	pid := proc.kernel_id(int(i32(u32(raw_pid))))
 
 	mut bits := u64(0)
 	for i := 0; i < cpus; i++ {
@@ -435,7 +536,7 @@ fn syscall_linux_sched_getaffinity(_ voidptr, local_pid int, size u64, mask u64)
 	configured := proc.thread_affinity(tid) or { return errno.err, errno.get() }
 	bits &= configured
 
-	mut written := size
+	mut written := u64(size)
 	if written > sizeof(u64) {
 		written = sizeof(u64)
 	}
@@ -447,19 +548,34 @@ fn syscall_linux_sched_getaffinity(_ voidptr, local_pid int, size u64, mask u64)
 	return written, 0
 }
 
-fn syscall_linux_sched_setaffinity(_ voidptr, local_pid int, size u64, mask u64) (u64, u64) {
-	pid := proc.kernel_id(local_pid)
-	if pid < 0 || size < sizeof(u64) {
-		return errno.err, errno.einval
-	}
-	if mask == 0 {
-		return errno.err, errno.efault
-	}
+// Keep borrowed target/owner pointers within the PID-table lock. Linux allows
+// the same real/effective owner or an effective CAP_SYS_NICE, independently of
+// a caller's UID being zero. MAC checks still apply to every later lookup.
+fn sched_affinity_permission(tid int) u64 {
+	if tid <= 0 || tid >= proc.max_pid { return errno.esrch }
+	caller := proc.current_thread().process
+	proc.lock_table()
+	defer { proc.unlock_table() }
+	target := threads_by_tid[tid]
+	if target == unsafe { nil } || target.process == unsafe { nil } { return errno.esrch }
+	owner := target.process
+	if !proc.mac_peer_allowed(caller, owner) { return errno.eperm }
+	if caller.euid != owner.euid && caller.euid != owner.uid
+		&& !proc.has_capability(caller, proc.cap_sys_nice) { return errno.eperm }
+	return 0
+}
 
+fn syscall_linux_sched_setaffinity(_ voidptr, raw_pid int, size u32, mask u64) (u64, u64) {
 	mut bits := u64(0)
-	if !usercopy.copy_from_user(voidptr(&bits), mask, sizeof(u64)) {
+	// Short masks are zero-extended; a zero-length mask never reads its pointer.
+	copy_size := if size < sizeof(u64) { u64(size) } else { u64(sizeof(u64)) }
+	if !usercopy.copy_from_user(voidptr(&bits), mask, copy_size) {
 		return errno.err, errno.efault
 	}
+	pid := proc.kernel_id(int(i32(u32(raw_pid))))
+	tid := if pid == 0 { proc.current_thread().tid } else { pid }
+	permission := sched_affinity_permission(tid)
+	if permission != 0 { return errno.err, permission }
 
 	mut cpus := cpu_locals.len
 	if cpus <= 0 {
@@ -473,8 +589,6 @@ fn syscall_linux_sched_setaffinity(_ voidptr, local_pid int, size u64, mask u64)
 	if bits & present == 0 {
 		return errno.err, errno.einval
 	}
-	tid := if pid == 0 { proc.current_thread().tid } else { pid }
-	if !proc.mac_thread_peer_allowed(tid) { return errno.err, errno.get() }
 	if !proc.set_thread_affinity(tid, bits & present) {
 		return errno.err, errno.get()
 	}
@@ -487,17 +601,16 @@ fn syscall_linux_sched_setaffinity(_ voidptr, local_pid int, size u64, mask u64)
 // rt_sigpending(set, sigsetsize): the signals raised for this thread that its
 // mask is holding back.
 fn syscall_linux_rt_sigpending(_ voidptr, set u64, sigsetsize u64) (u64, u64) {
-	if sigsetsize != sizeof(u64) {
+	if sigsetsize > sizeof(u64) {
 		return errno.err, errno.einval
-	}
-	if set == 0 {
-		return errno.err, errno.efault
 	}
 
 	current_thread := proc.current_thread()
-	pending := proc.sigset_to_user(katomic.load(&current_thread.pending_signals) & current_thread.masked_signals)
+	pending := proc.sigset_to_user(proc.pending_signals(current_thread) & current_thread.masked_signals)
 
-	if !usercopy.copy_to_user(set, voidptr(&pending), sizeof(u64)) {
+	// Linux accepts the requested prefix, including an empty copy whose
+	// pointer is ignored. Other signal syscalls still require a full sigset.
+	if !usercopy.copy_to_user(set, voidptr(&pending), sigsetsize) {
 		return errno.err, errno.efault
 	}
 

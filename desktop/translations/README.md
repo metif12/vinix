@@ -13,7 +13,7 @@ files.items
 {0} элемент|{0} элемента|{0} элементов
 ```
 
-The build compiles these files in (`desktop/tools/stage_app.py` turns them
+The build compiles these files in (`desktop/tools/stage_app` turns them
 into `translations_data.v`), and [translations.v](../translations.v) loads
 them with `i18n.load_tr_map_from_files` and looks text up with `tr()`.
 
@@ -43,7 +43,7 @@ is included.
 `tools/tests/i18n_test.v` checks that every file defines exactly the English
 keys, that placeholders and plural forms match, that every key the sources use
 exists, and that the fonts can draw every letter. It also fails on literal
-words handed to the UI helpers (`ui2.label`, `ui2.button`, `settings_note`,
+words handed to the UI helpers (`ui.label`, `ui.button`, `settings_note`,
 `heading`, ...), naming the file and line, so new text cannot skip the
 translations; product names that read the same everywhere are listed in
 `i18n_untranslated_names`.

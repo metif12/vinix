@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Apple block ABI: stack promotion and compiler-generated capture lifetimes.
 module main
 
@@ -67,6 +68,7 @@ fn block_release(block u64) {
 		helper := unsafe { BlockDisposeHelper(voidptr(read64(descriptor + 24))) }
 		helper(block)
 	}
+	objc_remove_associated(block)
 	C.free(unsafe { voidptr(block) })
 }
 
@@ -82,20 +84,92 @@ fn block_invoke_bool(block u64, value bool) {
 	method(block, value)
 }
 
+fn block_byref_copy(source u64) u64 {
+	C.ios_objc_initialize_lock()
+	forwarded := read64(source + 8)
+	flags := read32(forwarded + 16)
+	if flags & 0xfffe != 0 {
+		if flags & (u32(1) << 24) != 0 && flags & 0xfffe != 0xfffe {
+			write32(forwarded + 16, flags + 2)
+		}
+		C.ios_objc_initialize_unlock()
+		return forwarded
+	}
+	source_flags := read32(source + 16)
+	size := read32(source + 20)
+	has_helpers := source_flags & (u32(1) << 25) != 0
+	extended := source_flags & 0xf0000000 == u32(1) << 28
+	minimum := u32(24) + if has_helpers { u32(16) } else { u32(0) }
+	if size < minimum + if extended { u32(8) } else { u32(0) } || size > 1024 * 1024 {
+		panic('iOS: invalid by-reference block capture size')
+	}
+	copied := u64(C.malloc(usize(size)))
+	if copied == 0 { panic('iOS: cannot copy by-reference block capture') }
+	write64(copied, 0)
+	write64(copied + 8, copied)
+	// One owner for the stack scope and one for the first copied block.
+	write32(copied + 16, source_flags | (u32(1) << 24) | 4)
+	write32(copied + 20, size)
+	if has_helpers {
+		write64(copied + 24, read64(source + 24))
+		write64(copied + 32, read64(source + 32))
+		if extended { write64(copied + 40, read64(source + 40)) }
+	} else {
+		unsafe { C.memcpy(voidptr(copied + 24), voidptr(source + 24), usize(size - 24)) }
+	}
+	write64(source + 8, copied)
+	C.ios_objc_initialize_unlock()
+	// Compiler helpers can reenter the runtime. They initialize the payload;
+	// copying it ourselves would break ARC move/weak and C++ constructors.
+	if has_helpers {
+		helper := unsafe { BlockCopyHelper(voidptr(read64(source + 24))) }
+		helper(copied, source)
+	}
+	return copied
+}
+
+fn write64(address u64, value u64) {
+	unsafe { *(&u64(address)) = value }
+}
+
+fn block_byref_release(source u64) {
+	C.ios_objc_initialize_lock()
+	forwarded := read64(source + 8)
+	flags := read32(forwarded + 16)
+	count := flags & 0xfffe
+	if flags & (u32(1) << 24) == 0 || count == 0 || count == 0xfffe {
+		C.ios_objc_initialize_unlock()
+		return
+	}
+	last := flags & 0xffff == 2
+	write32(forwarded + 16, flags - if last { u32(1) } else { u32(2) })
+	C.ios_objc_initialize_unlock()
+	if !last { return }
+	if flags & (u32(1) << 25) != 0 {
+		helper := unsafe { BlockDisposeHelper(voidptr(read64(forwarded + 32))) }
+		helper(forwarded)
+	}
+	C.free(unsafe { voidptr(forwarded) })
+}
+
 fn block_object_assign(destination &u64, object u64, flags int) {
-	value := match flags & 0xf {
+	value := match flags & 0x9f {
 		3 { objc_retain(object) }
 		7 { block_copy(object) }
-		else { panic('iOS: unsupported block capture flags') }
+		8, 24 { block_byref_copy(object) }
+		131, 135, 147, 151 { object } // MRC byref helpers do not retain their payload.
+		else { panic('iOS: unsupported block capture flags 0x${flags.hex()}') }
 	}
 	unsafe { *destination = value }
 }
 
 fn block_object_dispose(object u64, flags int) {
-	match flags & 0xf {
+	match flags & 0x9f {
 		3 { objc_release(object) }
 		7 { block_release(object) }
-		else { panic('iOS: unsupported block capture disposal') }
+		8, 24 { block_byref_release(object) }
+		131, 135, 147, 151 {}
+		else { panic('iOS: unsupported block capture disposal flags 0x${flags.hex()}') }
 	}
 }
 
@@ -123,17 +197,11 @@ fn objc_retain_autorelease(object u64) u64 { return objc_autorelease(objc_retain
 fn objc_unsafe_claim(object u64) u64 { return object }
 
 fn objc_property_strong(object u64, selector u64, value u64, offset i64) {
-	_ = selector
-	objc_store_strong(unsafe { &u64(object + u64(offset)) }, value)
+	objc_property_set(object, selector, offset, value, false, 0)
 }
 
 fn objc_property_copy(object u64, selector u64, value u64, offset i64) {
-	_ = selector
-	copied := if value != 0 && is_block(value) { block_copy(value) } else { objc_retain(value) }
-	location := unsafe { &u64(object + u64(offset)) }
-	old := unsafe { *location }
-	unsafe { *location = copied }
-	objc_release(old)
+	objc_property_set(object, selector, offset, value, false, 1)
 }
 
 fn objc_store_weak(location &u64, object u64) u64 {
@@ -160,7 +228,8 @@ fn objc_load_weak(location &u64) u64 {
 	C.ios_objc_initialize_lock()
 	defer { C.ios_objc_initialize_unlock() }
 	object := unsafe { *location }
-	if object == 0 || object in ios_runtime.classes || object in ios_runtime.constants || is_block(object) { return objc_retain(object) }
+	ns_pool_reject_ownership(object)
+	if object == 0 || swift_data_bridge_is_zero(object) || object in ios_runtime.classes || object in ios_runtime.constants || is_block(object) { return objc_retain(object) }
 	header := obj_header(object)
 	return if C.ios_ref_try_retain(unsafe { &header.refs }) != 0 { object } else { u64(0) }
 }

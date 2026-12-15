@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Fast build + run cycle for Vinix aarch64 in QEMU
 # Usage: ./scripts/run-aarch64.sh [--no-build] [--serial] [--virtio-gpu|--virgl|--venus]
 #                         [--fake-g17]
@@ -70,7 +70,7 @@ BOOT_DISK="${VINIX_BOOT_DISK:-$BOOT_DIR/boot.img}"
 BOOT_DISK_SIZE_MB="${VINIX_BOOT_DISK_SIZE_MB:-2048}"
 OVMF_VARS="${VINIX_EFIVARS:-/tmp/vinix-efivars.fd}"
 INIT_DIR="$SCRIPT_DIR/build-support/init-aarch64"
-LIMINE_VERSION="12.8.0"
+LIMINE_VERSION="12.9.3"
 LIMINE_CONF_SRC="$SCRIPT_DIR/build-support/limine.conf"
 # Keep command-line mutations private to this VM; concurrent runs may select
 # different backends and must not overwrite each other's generated config.
@@ -246,15 +246,15 @@ if [ "$HOST_SOURCE_ENABLED" -eq 1 ]; then
     fi
     if [ "$HOST_SOURCE_ENABLED" -eq 1 ]; then
         if [ -z "$HOST_UI2_SOURCE" ]; then
-            if [ -f "$HOST_SOURCE_ROOT/../ui2/v.mod" ]; then
-                HOST_UI2_SOURCE="$HOST_SOURCE_ROOT/../ui2"
+            if [ -f "$HOST_SOURCE_ROOT/../ui/v.mod" ]; then
+                HOST_UI2_SOURCE="$HOST_SOURCE_ROOT/../ui"
             else
-                HOST_UI2_SOURCE="$HOST_SOURCE_ROOT/third_party/ui2"
+                HOST_UI2_SOURCE="$HOST_SOURCE_ROOT/third_party/ui"
             fi
         fi
         if [ ! -f "$HOST_UI2_SOURCE/v.mod" ]; then
             if [ "$HOST_SOURCE_EXPLICIT" -eq 1 ] || [ -n "${VINIX_UI2_SOURCE:-}" ]; then
-                echo "ERROR: QEMU ui2 source is not a checkout: $HOST_UI2_SOURCE" >&2
+                echo "ERROR: QEMU ui source is not a checkout: $HOST_UI2_SOURCE" >&2
                 exit 1
             fi
             HOST_SOURCE_ENABLED=0
@@ -425,7 +425,7 @@ vinix_build_minimal_init() {
     binary="$(mktemp "$INIT_DIR/.init.XXXXXX")"
     source="$object.c"
     abi_object="$object.abi.o"
-    if ! python3 "$SCRIPT_DIR/build-support/init-aarch64/compile-v.py" shell "$source" ||
+    if ! "$SCRIPT_DIR/build-support/init-aarch64/compile-init" shell "$source" ||
        ! clang -target aarch64-linux-none -nostdlib -ffreestanding -O2 \
         -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections \
         -I"$SCRIPT_DIR/build-support/init-aarch64" -c -o "$object" "$source" ||
@@ -1037,10 +1037,10 @@ mkdir -p "$PACKAGE_RUNTIME_ROOT/etc/vinix-pkg" "$PACKAGE_RUNTIME_ROOT/root" \
     "$PACKAGE_RUNTIME_ROOT/etc/vinix" "$PACKAGE_RUNTIME_ROOT/usr/bin" \
     "$PACKAGE_RUNTIME_ROOT/usr/libexec"
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "ERROR: python3 is required for QEMU package persistence" >&2
-    exit 1
-fi
+# Install before starting the readiness clock: first-use V compilation can
+# take longer than the service's bounded ten-second startup window.
+PACKAGE_SERVER_BINARY="$PACKAGE_RUNTIME_DIR/package-store"
+"$SCRIPT_DIR/tools/qemu-package-store" --install-server "$PACKAGE_SERVER_BINARY"
 SOURCE_SERVER_ARGS=()
 case "$CLIPBOARD_ENABLED" in
     0) ;;
@@ -1051,12 +1051,12 @@ if [ "$HOST_SOURCE_ENABLED" -eq 1 ]; then
     SOURCE_SERVER_ARGS+=(--source-root "$HOST_SOURCE_ROOT" \
         --ui2-source "$HOST_UI2_SOURCE")
 fi
-python3 "$SCRIPT_DIR/tools/qemu-package-store.py" \
+"$PACKAGE_SERVER_BINARY" \
     --store "$PACKAGE_STORE" --port "$PACKAGE_STORE_PORT" \
     --ready-file "$PACKAGE_SERVER_READY" "${SOURCE_SERVER_ARGS[@]}" \
     >"$PACKAGE_SERVER_LOG" 2>&1 &
 PACKAGE_SERVER_PID=$!
-# Python startup can take more than a second while other VMs are loading.
+# Service startup can take more than a second while other VMs are loading.
 # Keep readiness bounded, and still stop immediately if the server exits.
 for package_server_attempt in {1..100}; do
     [ -s "$PACKAGE_SERVER_READY" ] && break
@@ -1199,7 +1199,7 @@ if [ "$FAKE_G17" -eq 1 ]; then
         "$PACKAGE_RUNTIME_ROOT/usr/bin/"
     install -m755 "$ASAHI_STAGING/usr/lib/libvinix-agx-fault.so" \
         "$PACKAGE_RUNTIME_ROOT/usr/lib/"
-    python3 "$SCRIPT_DIR/gl-triangle/stage.py" \
+    "$SCRIPT_DIR/gl-triangle/stage" \
         "$PACKAGE_RUNTIME_ROOT/usr/share/examples/gl-triangle" --arch arm64
     install -m755 "$SCRIPT_DIR/gl-triangle/run-gl-triangle-agx" \
         "$PACKAGE_RUNTIME_ROOT/usr/bin/"
@@ -1290,6 +1290,11 @@ mcopy -o -i "$BOOT_DISK" "$KERNEL_DIR/bin/vinix" ::/boot/vinix
 
 # ── Launch QEMU ──
 QEMU_BIN="${VINIX_QEMU_BIN:-qemu-system-aarch64}"
+if [ "$(uname -s)" = Darwin ] && [ "$VIRTIO_GPU" -lt 2 ] && [ -z "${VINIX_QEMU_BIN:-}" ]; then
+    # Stock QEMU's VirtIO tablet drops Cocoa's wheel-left/right events.
+    "$SCRIPT_DIR/scripts/build-qemu-input.sh" || exit 1
+    QEMU_BIN="$SCRIPT_DIR/build/qemu-horizontal/bin/qemu-system-aarch64"
+fi
 if [ "$VIRTIO_GPU" -ge 2 ]; then
     kekvm_dir="${VINIX_KEKVM_DIR:-$SCRIPT_DIR/../kekvm}"
     QEMU_BIN="${VINIX_VIRGL_QEMU:-$kekvm_dir/.tools/qemu-virgl/bin/kekvm-qemu-system-aarch64}"
@@ -1301,7 +1306,7 @@ if [ "$VIRTIO_GPU" -ge 2 ]; then
     kekvm_prefix="$(dirname "$(dirname "$QEMU_BIN")")"
     if [ "$VIRTIO_GPU" -eq 3 ] && [ "$(uname -s)" = Darwin ]; then
         venus_qemu="$SCRIPT_DIR/build/venus-host/vinix-venus-qemu-system-aarch64"
-        python3 "$SCRIPT_DIR/build-support/venus/prepare-qemu.py" "$QEMU_BIN" "$venus_qemu" || exit 1
+        "$SCRIPT_DIR/build-support/venus/prepare-qemu" "$QEMU_BIN" "$venus_qemu" || exit 1
         QEMU_BIN="$venus_qemu"
     fi
     if [ "$(uname -s)" = Darwin ]; then
@@ -1357,7 +1362,7 @@ fi
 echo "==> Package installs persist in: $PACKAGE_STORE"
 if [ "$HOST_SOURCE_ENABLED" -eq 1 ]; then
     echo "==> Host sources: $HOST_SOURCE_ROOT -> /mnt/host/vinix"
-    echo "==> Desktop ui2 sources: $HOST_UI2_SOURCE"
+    echo "==> Desktop ui sources: $HOST_UI2_SOURCE"
 fi
 echo "==> Starting QEMU (Ctrl-A X to quit)..."
 

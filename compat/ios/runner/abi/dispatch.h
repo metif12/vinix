@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <string.h>
@@ -13,6 +14,73 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <poll.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sched.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+/* Native object access only; the thread-port namespace and reference
+ * ownership on Vinix are implemented in V. Never inspect pthread internals. */
+static pthread_mutex_t ios_mach_threads_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void ios_mach_threads_lock(void) { if (pthread_mutex_lock(&ios_mach_threads_mutex)) abort(); }
+static void ios_mach_threads_unlock(void) { if (pthread_mutex_unlock(&ios_mach_threads_mutex)) abort(); }
+#ifdef __linux__
+static int ios_thread_lifetime_init(void *object) {
+    pthread_mutexattr_t attributes;
+    int result = pthread_mutexattr_init(&attributes);
+    if (result) return result;
+    result = pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    if (!result) result = pthread_mutex_init(object, &attributes);
+    pthread_mutexattr_destroy(&attributes);
+    return result;
+}
+static int ios_thread_lifetime_status(void *object) {
+    int result = pthread_mutex_trylock(object);
+    if (!result || result == EOWNERDEAD) {
+        if (pthread_mutex_unlock(object)) abort();
+    }
+    return result;
+}
+#endif
+#ifdef __APPLE__
+static uint32_t ios_native_thread_port(uint64_t handle) { return pthread_mach_thread_np((pthread_t)(uintptr_t)handle); }
+static uint64_t ios_native_port_thread(uint32_t port) { return (uintptr_t)pthread_from_mach_thread_np(port); }
+static uint32_t ios_native_thread_self(void) { return mach_thread_self(); }
+static int ios_native_port_type(uint32_t port, uint32_t *output) { return mach_port_type(mach_task_self(), port, output); }
+static int ios_native_port_refs(uint32_t port, int right, uint32_t *output) { return mach_port_get_refs(mach_task_self(), port, right, output); }
+static int ios_native_port_mod_refs(uint32_t port, int right, int delta) { return mach_port_mod_refs(mach_task_self(), port, right, delta); }
+static int ios_native_port_deallocate(uint32_t port) { return mach_port_deallocate(mach_task_self(), port); }
+#endif
+/* Only permanent runner dispatchers are registered with native libc. Handler
+ * ownership, ordering and removal before image unmapping are implemented in V.
+ * A normal mutex can be unlocked by the fork child, as for POSIX atfork locks. */
+static pthread_mutex_t ios_atfork_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int ios_atfork_dispatching;
+static void ios_atfork_lock(void) { if (pthread_mutex_lock(&ios_atfork_mutex)) abort(); }
+static void ios_atfork_unlock(void) { if (pthread_mutex_unlock(&ios_atfork_mutex)) abort(); }
+static int ios_atfork_phase(void) { return ios_atfork_dispatching; }
+static void ios_atfork_set_phase(int phase) { ios_atfork_dispatching = phase; }
+static int ios_atfork_install(void *prepare, void *parent, void *child) {
+    return pthread_atfork((void (*)(void))prepare, (void (*)(void))parent, (void (*)(void))child);
+}
+static int ios_fork(void) { return fork(); }
+static int ios_waitpid(int pid, int *status, int flags) { return waitpid(pid, status, flags); }
+static void ios_wait_status(int status, int32_t *fields) {
+    fields[0] = WIFEXITED(status) ? 1 : WIFSIGNALED(status) ? 2 : WIFSTOPPED(status) ? 3 : WIFCONTINUED(status) ? 4 : 0;
+    fields[1] = fields[0] == 1 ? WEXITSTATUS(status) : fields[0] == 2 ? WTERMSIG(status) : fields[0] == 3 ? WSTOPSIG(status) : 0;
+    fields[2] = fields[0] == 2 && WCOREDUMP(status);
+}
+#ifdef __APPLE__
+/* The installed kernel library exports this iOS API on macOS, although its
+ * SDK declaration is unavailable there. Keep the actual native symbol/ABI. */
+extern size_t ios_native_proc_available_memory(void) __asm__("_os_proc_available_memory");
+#endif
+_Static_assert(sizeof(struct pollfd) == 8 && offsetof(struct pollfd, events) == 4 &&
+               offsetof(struct pollfd, revents) == 6, "Darwin poll descriptor layout");
+/* Darwin's fortified overflow path terminates with an ARM64 breakpoint. */
+static void ios_fortify_trap(void) { __builtin_trap(); }
 /* A portable non-elidable wipe; keychain storage policy and crypto stay in V. */
 static void ios_secure_zero(void *bytes, size_t length) {
     volatile unsigned char *cursor = (volatile unsigned char *)bytes;
@@ -58,6 +126,13 @@ static int ios_clock_getres(int clock, void *time) { return clock_getres(clock, 
 static int ios_nanosleep(void *request, void *remainder) { return nanosleep(request, remainder); }
 /* ARM64 Darwin and musl tm both use nine 32-bit fields, a 64-bit GMT offset
  * and a zone pointer (56 bytes). Native libc handles the calendar/timezone. */
+_Static_assert(sizeof(struct tm) == 56 && offsetof(struct tm, tm_gmtoff) == 40 &&
+               offsetof(struct tm, tm_zone) == 48, "Darwin calendar layout");
+_Static_assert(sizeof(time_t) == 8 && sizeof(clock_t) == 8 && CLOCKS_PER_SEC == 1000000,
+               "Darwin time and process clock units");
+static int64_t ios_mktime(void *value) { return mktime(value); }
+static int64_t ios_clock_ticks(void) { return clock(); }
+static void *ios_tzname(void) { return tzname; }
 static void *ios_localtime_r(void *value, void *output) { return localtime_r(value, output); }
 static void *ios_gmtime_r(void *value, void *output) { return gmtime_r(value, output); }
 static void *ios_localtime(void *value) { return localtime(value); }
@@ -102,9 +177,101 @@ static int ios_vsscanf(const char *input, const char *format, void *stack) {
     ios_check_format(format); IOS_STACK_VA(arguments, stack); return vsscanf(input, format, arguments);
 }
 static int *ios_errno_address(void) { return &errno; }
+// vlib declares readlink's result as int; keep the native ssize_t width here.
+static ssize_t ios_readlink(const char *path, char *buffer, size_t size) { return readlink(path, buffer, size); }
+static ssize_t ios_readlinkat(int fd, const char *path, char *buffer, size_t size) { return readlinkat(fd, path, buffer, size); }
 static size_t ios_sizeof_mutex(void) { return sizeof(pthread_mutex_t); }
+static size_t ios_sizeof_rwlock(void) { return sizeof(pthread_rwlock_t); }
 static size_t ios_sizeof_cond(void) { return sizeof(pthread_cond_t); }
 static size_t ios_sizeof_once(void) { return sizeof(pthread_once_t); }
+/* Construct/destroy the actual native object on the stack. Darwin attribute
+ * layout, defaults, validation and flag conversion are implemented in V. */
+static int ios_thread_create(void *output, size_t size, uint64_t top, size_t guard,
+                             int detached, void *start, void *argument) {
+    pthread_attr_t attributes;
+    pthread_t thread;
+    int result = pthread_attr_init(&attributes);
+    if (result) return result;
+    result = pthread_attr_setdetachstate(&attributes, detached ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE);
+    if (!result) result = pthread_attr_setguardsize(&attributes, guard);
+    if (!result) result = top ? pthread_attr_setstack(&attributes, (void *)(uintptr_t)(top - size), size) : pthread_attr_setstacksize(&attributes, size);
+    if (!result) result = pthread_create(&thread, &attributes, (void *(*)(void *))start, argument);
+    pthread_attr_destroy(&attributes);
+    if (!result) *(uint64_t *)output = (uintptr_t)thread;
+    return result;
+}
+static int ios_thread_join(uint64_t thread, void *output) {
+    return pthread_join((pthread_t)(uintptr_t)thread, (void **)output);
+}
+static int ios_thread_equal(uint64_t first, uint64_t second) {
+    return pthread_equal((pthread_t)(uintptr_t)first, (pthread_t)(uintptr_t)second);
+}
+/* Only read/write the native libc structure here. Darwin policy conversion,
+ * supported requests and guarded caller outputs are handled in V. */
+static int ios_thread_getsched(uint64_t thread, int32_t *fields) {
+    int policy = 0;
+    struct sched_param parameters = {0};
+    int result = pthread_getschedparam((pthread_t)(uintptr_t)thread, &policy, &parameters);
+    if (!result) {
+        fields[0] = policy; fields[1] = parameters.sched_priority; fields[2] = 0;
+#ifdef __APPLE__
+        _Static_assert(sizeof(struct sched_param) == 8, "Darwin scheduling parameter layout");
+        memcpy(&fields[2], (const char *)&parameters + 4, 4);
+#endif
+    }
+    return result;
+}
+static int ios_thread_setsched(uint64_t thread, int policy, int priority, int32_t opaque) {
+    struct sched_param parameters = {0};
+    parameters.sched_priority = priority;
+#ifdef __APPLE__
+    memcpy((char *)&parameters + 4, &opaque, 4);
+#else
+    (void)opaque;
+#endif
+    return pthread_setschedparam((pthread_t)(uintptr_t)thread, policy, &parameters);
+}
+/* Read native detach state. V rejects a live detached join before musl's
+ * undefined-operation trap. Caller still must provide a live thread handle. */
+static int ios_thread_detached(uint64_t thread, int32_t *output) {
+#ifdef __linux__
+    extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
+    pthread_attr_t attributes;
+    int result = pthread_getattr_np((pthread_t)(uintptr_t)thread, &attributes);
+    if (result) return result;
+    int state = 0;
+    result = pthread_attr_getdetachstate(&attributes, &state);
+    pthread_attr_destroy(&attributes);
+    if (!result) *output = state == PTHREAD_CREATE_DETACHED;
+    return result;
+#else
+    (void)thread; (void)output; return ENOTSUP;
+#endif
+}
+/* Return native stack bounds; the Darwin containment policy lives in V. */
+static int ios_current_stack_bounds(uint64_t *bounds) {
+#ifdef __APPLE__
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    bounds[0] = top - size; bounds[1] = top;
+    return 0;
+#elif defined(__linux__)
+    extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
+    pthread_attr_t attributes;
+    int result = pthread_getattr_np(pthread_self(), &attributes);
+    if (result) return result;
+    void *base = NULL;
+    size_t size = 0;
+    result = pthread_attr_getstack(&attributes, &base, &size);
+    int cleanup = pthread_attr_destroy(&attributes);
+    if (result) return result;
+    if (cleanup) return cleanup;
+    bounds[0] = (uintptr_t)base; bounds[1] = (uintptr_t)base + size;
+    return 0;
+#else
+    (void)bounds; return ENOTSUP;
+#endif
+}
 static int ios_key_create(void *output, void *destructor) {
     pthread_key_t key;
     int result = pthread_key_create(&key, (void (*)(void *))destructor);
@@ -119,6 +286,21 @@ static int ios_mutex_create(void *object, int kind) {
     if (!result) result = pthread_mutex_init(object, &attr);
     pthread_mutexattr_destroy(&attr);
     return result;
+}
+static int ios_mutex_create_firstfit(void *object, int kind) {
+#if defined(__APPLE__)
+    pthread_mutexattr_t attr;
+    int result = pthread_mutexattr_init(&attr);
+    if (result) return result;
+    result = pthread_mutexattr_settype(&attr, kind == 1 ? PTHREAD_MUTEX_ERRORCHECK : kind == 2 ? PTHREAD_MUTEX_RECURSIVE : PTHREAD_MUTEX_NORMAL);
+    if (!result) result = pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FIRSTFIT_NP);
+    if (!result) result = pthread_mutex_init(object, &attr);
+    pthread_mutexattr_destroy(&attr);
+    return result;
+#else
+    /* Native musl unlock releases the lock before waking a futex waiter. */
+    return ios_mutex_create(object, kind);
+#endif
 }
 static int ios_thread_name(const char *name) {
 #ifdef __APPLE__
@@ -172,8 +354,11 @@ void ios_cg_image_create(void);
 void ios_fprintf(void);
 void ios_sprintf(void);
 void ios_sscanf(void);
+void ios_swscanf(void);
 void ios_asprintf(void);
 void ios_open(void);
+void ios_fcntl(void);
+void ios_ioctl(void);
 void ios_snprintf_checked(void);
 void ios_sprintf_checked(void);
 #define IOS_ARC_REGISTERS(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) \
@@ -210,8 +395,11 @@ static void ios_cg_image_create(void) { abort(); }
 static void ios_fprintf(void) { abort(); }
 static void ios_sprintf(void) { abort(); }
 static void ios_sscanf(void) { abort(); }
+static void ios_swscanf(void) { abort(); }
 static void ios_asprintf(void) { abort(); }
 static void ios_open(void) { abort(); }
+static void ios_fcntl(void) { abort(); }
+static void ios_ioctl(void) { abort(); }
 static void ios_snprintf_checked(void) { abort(); }
 static void ios_sprintf_checked(void) { abort(); }
 static void *ios_arc_register(int reg, int releasing) { (void)reg; (void)releasing; return NULL; }

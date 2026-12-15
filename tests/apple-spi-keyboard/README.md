@@ -36,6 +36,8 @@ Run from the repository root:
 
 ```sh
 CC=clang sh tests/apple-spi-keyboard/run.sh
+v -nocache -enable-globals -gc none -cc clang -cflags "-iquote $PWD/kernel/c" \
+  -path "@vlib|@vmodules|$PWD/kernel" tests/apple-spi-keyboard/brightness/keys_test.v
 ```
 
 The independent keyboard and touchpad assertions now live in V. The runner compiles the
@@ -52,17 +54,17 @@ traffic, malformed packets, mode retry, continuous chip select, staged FIFO
 failures, frozen counters, final releases and 100,000 mutated messages.
 
 ```sh
-python3 tests/apple-spi-keyboard/run.py --host-arch amd64
-python3 tests/apple-spi-keyboard/run.py --suite keyboard --arch aarch64 \
+tests/apple-spi-keyboard/run.sh --host-arch amd64
+tests/apple-spi-keyboard/run.sh --suite keyboard --arch aarch64 \
   --kernel-dir /path/to/validated/kernel --guest-state-dir /tmp/spi-arm
-python3 tests/apple-spi-keyboard/run.py --suite keyboard --arch x86_64 \
+tests/apple-spi-keyboard/run.sh --suite keyboard --arch x86_64 \
   --kernel-dir /path/to/validated/kernel --guest-state-dir /tmp/spi-x86
 ```
 
 Native checks use both real musl SDKs and run complete original-C/V model pairs
 with every 21-keyboard or 19-touchpad group marker. Select `--suite touchpad`
 for the touchpad native pairs. ARM uses the full provider. The private x86 model
-omits five unexecuted ARM hardware definitions; `provider.py` records their
+omits five unexecuted ARM hardware definitions; `applehost.copy_provider` records their
 body hashes and call sites and verifies that every retained source byte is
 unchanged. It does not add x86 production support. Use `--state-dir` to retain
 source hashes, generated objects, allocator audits and golden outputs.
@@ -98,3 +100,15 @@ Caps Lock, Control combinations, arrow keys, Fn-navigation, repeat and release.
 Inspect `apple-spi-kbd:` diagnostics when no valid report is received. A missing
 or incomplete DT node must be fixed in the bootloader handoff, not bypassed with
 guessed register addresses.
+
+## Native fixture controller
+
+`run.v` owns argument parsing, work lifetime, the frozen-source inventory,
+compiler recipes, import guards, exact golden comparisons and both original/V
+native guest inputs. Provider copies and module/serial producers use V directly.
+The keyboard and touchpad shell entry points both retain the original default
+`--suite both`; native execution requires selecting one suite.
+
+The current compiler still rejects undeclared `memdup` in the independent
+fixtures. Existing assertions and production source bytes remain unchanged.
+See [runner qualification](../apple-protocols/runners.md) for measured results.

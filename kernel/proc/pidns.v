@@ -42,20 +42,23 @@ fn local_group_alive(ns &Namespace, id int) bool {
 // Hand out the next free number in `ns` to the kernel id `id`, cycling as the
 // kernel's own ids do. Called with pid_lock held; 0 if every number is taken.
 fn allocate_local_id(mut ns Namespace, id int) int {
+	if ns.ids == unsafe { nil } {
+		ns.ids = &map[int]int{}
+	}
 	for n := 0; n < max_pid - 1; n++ {
 		candidate := (ns.next_id - 1 + n) % (max_pid - 1) + 1
 		if candidate in ns.ids || local_group_alive(ns, candidate) {
 			continue
 		}
 		ns.next_id = if candidate + 1 >= max_pid { 1 } else { candidate + 1 }
-		ns.ids[candidate] = id
+		unsafe { (*ns.ids)[candidate] = id }
 		return candidate
 	}
 	return 0
 }
 
 fn release_local_id(mut ns Namespace, local int) {
-	if local > 0 {
+	if local > 0 && ns.ids != unsafe { nil } {
 		ns.ids.delete(local)
 	}
 }
@@ -183,10 +186,84 @@ fn global_id_in(viewer &Namespace, local int) int {
 	if !numbers_own(viewer) {
 		return local
 	}
-	if local <= 0 {
+	if local <= 0 || viewer.ids == unsafe { nil } {
 		return 0
 	}
-	return viewer.ids[local] or { 0 }
+	return unsafe { (*viewer.ids)[local] or { 0 } }
+}
+
+// Linux find_vpid() recognizes any allocated PID number, regardless of the
+// owner's requested PID/TID/group kind. Groups and sessions keep their number
+// after their leader is reaped. Return only the kernel number under pid_lock;
+// no borrowed process or thread escapes the lookup.
+pub fn pid_number_id(local int) int {
+	if local <= 0 || local >= max_pid {
+		return 0
+	}
+	viewer := current_pid_namespace()
+	pid_lock.acquire()
+	defer {
+		pid_lock.release()
+	}
+	global := global_id_in(viewer, local)
+	if global > 0 && global < max_pid {
+		p := processes[global]
+		if p != unsafe { nil } && pid_in(p, viewer) == local {
+			return global
+		}
+		t := threads_by_tid[global]
+		if t != unsafe { nil } && tid_in(t, viewer) == local {
+			return global
+		}
+	}
+	for i := 1; i < max_pid; i++ {
+		p := processes[i]
+		if p != unsafe { nil } {
+			if pgid_in(p, viewer) == local { return p.pgid }
+			if sid_in(p, viewer) == local { return p.sid }
+		}
+	}
+	return 0
+}
+
+// An fcntl owner number is visible only while a task is attached to the
+// requested PID/TID/group kind, and only in namespaces that see that number.
+// This maps a kernel number without borrowing or retaining a target pointer.
+pub fn pid_owner_number(global int, kind int) int {
+	if global <= 0 || global >= max_pid { return 0 }
+	viewer := current_pid_namespace()
+	pid_lock.acquire()
+	defer { pid_lock.release() }
+	if kind == 0 {
+		t := threads_by_tid[global]
+		if t != unsafe { nil } { return tid_in(t, viewer) }
+	} else if kind == 1 {
+		p := processes[global]
+		if p != unsafe { nil } { return pid_in(p, viewer) }
+	} else if kind == 2 {
+		for i := 1; i < max_pid; i++ {
+			p := processes[i]
+			if p != unsafe { nil } && p.pgid == global {
+				number := pgid_in(p, viewer)
+				if number != 0 { return number }
+			}
+		}
+	}
+	return 0
+}
+
+// Procfs nodes keep kernel numbers. Validate a cached task without borrowing
+// its thread or using the process's transient thread-list snapshot. The main
+// task's process identity stays registered through zombie lifetime.
+pub fn task_attached(pid int, tid int) bool {
+	if pid <= 0 || pid >= max_pid || tid <= 0 || tid >= max_pid { return false }
+	pid_lock.acquire()
+	defer { pid_lock.release() }
+	p := processes[pid]
+	if p == unsafe { nil } { return false }
+	if tid == pid { return true }
+	t := threads_by_tid[tid]
+	return t != unsafe { nil } && voidptr(t.process) == voidptr(p)
 }
 
 // The process `viewer` calls `local`, or nil. The caller holds the table lock,
@@ -197,6 +274,26 @@ pub fn process_in(viewer &Namespace, local int) &Process {
 		return unsafe { nil }
 	}
 	return p
+}
+
+// Group/session queries accept a live task ID as well as a process leader.
+// The caller holds the table lock through use of the returned process. Keep
+// leader lookup first so its identity remains queryable through zombie life.
+fn task_process_in(viewer &Namespace, local int) &Process {
+	p := process_in(viewer, local)
+	if p != unsafe { nil } { return p }
+	global := global_id_in(viewer, local)
+	if global <= 0 || global >= max_pid { return unsafe { nil } }
+	t := threads_by_tid[global]
+	if t == unsafe { nil } { return unsafe { nil } }
+	// Exit/exec can detach a user thread onto kernel_process before removing
+	// its TID. Snapshot the owner once; never expose that detached identity.
+	owner := t.process
+	if owner == unsafe { nil } || process_at(owner.pid) != owner { return unsafe { nil } }
+	if numbers_own(viewer) && (voidptr(owner.numbered_in) != voidptr(viewer) || t.ns_tid != local) {
+		return unsafe { nil }
+	}
+	return owner
 }
 
 // The kernel's id for the process `viewer` calls `local`, or 0.

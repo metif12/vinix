@@ -7,7 +7,9 @@
 // application's display while the Vinix compositor maps its live XWD surface.
 module main
 
-import ui2
+import ui
+import desktop.diagnosticlog
+import desktop.sessioncore
 
 const firefox_surface_width = 1280
 const firefox_surface_height = 900
@@ -90,6 +92,7 @@ enum WineHostEventKind as u32 {
 	wheel_up
 	wheel_down
 	paste
+	rich_paste
 }
 
 struct WineHostEvent {
@@ -105,6 +108,9 @@ struct HostedX11App {
 mut:
 	host_pid        int = -1
 	input_fd        int = -1
+	host_status_fd  int = -1
+	health          HostedHealth
+	diagnostic_component string
 	directory       string
 	xwd_path        string
 	damage_path     string
@@ -121,6 +127,12 @@ mut:
 	last_blit_ms    i64
 	failed          bool
 	failure         HostedText
+	uri sessioncore.Text
+	uri_step int
+	uri_due i64
+	portal_open bool
+	open_file bool
+	package_session bool
 }
 
 // HostedText is what a hosted window says in place of its surface. The window
@@ -134,6 +146,12 @@ enum HostedText {
 	chromium_starting
 	chromium_missing
 	chromium_exited
+	zed_starting
+	zed_missing
+	zed_exited
+	emacs_starting
+	emacs_missing
+	emacs_exited
 	gimp_starting
 	gimp_missing
 	gimp_exited
@@ -181,6 +199,9 @@ enum HostedText {
 	dota2_exited
 	xvfb_missing
 	host_failed
+	package_starting
+	package_missing
+	package_exited
 }
 
 fn (t HostedText) text() string {
@@ -192,6 +213,12 @@ fn (t HostedText) text() string {
 		.chromium_starting { tr('wine.chromium.starting') }
 		.chromium_missing { tr('wine.chromium.missing') }
 		.chromium_exited { tr('wine.chromium.exited') }
+		.zed_starting { tr('wine.zed.starting') }
+		.zed_missing { tr('wine.zed.missing') }
+		.zed_exited { tr('wine.zed.exited') }
+		.emacs_starting { tr('wine.emacs.starting') }
+		.emacs_missing { tr('wine.emacs.missing') }
+		.emacs_exited { tr('wine.emacs.exited') }
 		.gimp_starting { tr('wine.gimp.starting') }
 		.gimp_missing { tr('wine.gimp.missing') }
 		.gimp_exited { tr('wine.gimp.exited') }
@@ -239,6 +266,9 @@ fn (t HostedText) text() string {
 		.dota2_exited { tr('wine.dota2.exited') }
 		.xvfb_missing { tr('wine.xvfb_missing') }
 		.host_failed { tr('wine.host_failed') }
+		.package_starting { tr('wine.package.starting') }
+		.package_missing { tr('wine.package.missing') }
+		.package_exited { tr('wine.package.exited') }
 	}
 }
 
@@ -297,13 +327,13 @@ fn open_obs(mut _ Desktop) !NativeApp {
 		return &HostedX11App{
 			surface_width: obs_surface_width
 			surface_height: obs_surface_height
-			icon: 'asset:capture'
+			icon: 'asset:obs'
 			failed: true
 			failure: .obs_missing
 		}
 	}
 	return open_hosted_x11_app('obs', '/usr/bin/run-obs', obs_surface_width,
-		obs_surface_height, 'asset:capture', .obs_starting, .obs_missing, .obs_exited)
+		obs_surface_height, 'asset:obs', .obs_starting, .obs_missing, .obs_exited)
 }
 
 // LibreOffice is a 900 MiB closure that an image can reasonably be built
@@ -358,8 +388,7 @@ fn open_wine_word2013(mut _ Desktop) !NativeApp {
 	}
 }
 
-// Steam is Valve's x86 Linux client on the translators, staged by
-// scripts/build-steam-aarch64.sh. It is not in the default image.
+// Steam uses the glibc runtime staged by scripts/build-steam-aarch64.sh.
 fn open_steam(mut _ Desktop) !NativeApp {
 	if C.access(c'/usr/bin/steam', C.X_OK) != 0 {
 		return &HostedX11App{
@@ -419,22 +448,28 @@ fn open_doom(mut _ Desktop) !NativeApp {
 
 fn open_hosted_x11_app(name string, command string, surface_width int, surface_height int,
 	icon string, starting HostedText, missing HostedText, exited HostedText) &HostedX11App {
+	return open_hosted_x11_command(name, command, []string{}, false, surface_width, surface_height,
+		icon, starting, missing, exited)
+}
+
+fn open_hosted_x11_command(name string, command string, arguments []string, package_session bool, surface_width int, surface_height int,
+	icon string, starting HostedText, missing HostedText, exited HostedText) &HostedX11App {
 	mut app := &HostedX11App{
 		surface_width: surface_width
 		surface_height: surface_height
 		icon: icon
 		starting: starting
 		exited: exited
+		package_session: package_session
+		diagnostic_component: if package_session { 'hosted-package' } else { name }
 	}
 	process_id := C.getpid()
-	// Xvfb writes its framebuffer through a shared mmap. Use the per-boot
-	// scratch mount when init provided it, keeping constant frame updates off
-	// the persistent root filesystem.
-	base := if C.access(c'/run/vinix-hosted-x11/.tmpfs-ready', C.R_OK) == 0 {
-		'/run/vinix-hosted-x11'
-	} else {
-		'/tmp'
+	base := desktop_hosted_x11_root() or {
+		app.failed = true
+		app.failure = .host_failed
+		return app
 	}
+	defer { unsafe { base.free() } }
 	// PIDs can be reused while the compositor still has the previous XWD file
 	// mapped. Give each launch a new path so its surface cannot resolve to a
 	// cached frame from an earlier X server.
@@ -457,8 +492,8 @@ fn open_hosted_x11_app(name string, command string, surface_width int, surface_h
 	// generated it. Ask the host to enforce the Xvfb dimensions as well as
 	// passing them to the launcher, so an old or ignored game-size option can
 	// never leave a smaller GLFW window floating in a white root surface.
-	host := desktop_spawn_wine_host(app.directory, surface_width, surface_height, command,
-		name == 'minecraft', name == 'doom' || name == 'qemu' || name == 'opengothic'
+	host := desktop_spawn_x11_command(app.directory, surface_width, surface_height, command, arguments, package_session,
+		name == 'minecraft' || name == 'zed' || name == 'emacs', name == 'doom' || name == 'qemu' || name == 'opengothic'
 		|| name == 'roblox' || name == 'dota2', name == 'obs') or {
 		app.failed = true
 		app.failure = .host_failed
@@ -466,48 +501,131 @@ fn open_hosted_x11_app(name string, command string, surface_width int, surface_h
 	}
 	app.host_pid = host.pid
 	app.input_fd = host.input
+	app.host_status_fd = host.status
+	app.health = HostedHealth{fd: host.health, probe_at: monotonic_millis() + hosted_health_announcement_ms}
 	return app
 }
 
-fn (mut app HostedX11App) build(size ui2.Rect) !ui2.Element {
+fn (mut app HostedX11App) build(size ui.Rect) !ui.Element {
 	width := int(size.width)
 	height := int(size.height)
 	mut children := frame_elements(2)
 	if app.ready {
-		children << ui2.image('', app.image_path, ui2.rect(0, 0, f64(width), f64(height)))
+		children << ui.image('', app.image_path, ui.rect(0, 0, f64(width), f64(height)))
 	} else {
 		message := if app.failed { app.failure.text() } else { app.starting.text() }
-		children << ui2.button_with_image('', '', app.icon, ui2.rect(f64((width - 48) / 2), f64((height - 82) / 2), 48, 48), ui2.BoxStyle{ transparent: true }, ui2.TextStyle{ color: app_accent })
-		children << ui2.label('', message, ui2.rect(16, f64((height - 82) / 2 + 58), f64(width - 32), 20), ui2.TextStyle{
+		children << ui.button_with_image('', '', app.icon, ui.rect(f64((width - 48) / 2), f64((height - 82) / 2), 48, 48), ui.BoxStyle{ transparent: true }, ui.TextStyle{ color: app_accent })
+		children << ui.label('', message, ui.rect(16, f64((height - 82) / 2 + 58), f64(width - 32), 20), ui.TextStyle{
 			color: if app.failed { u32(0xb42318) } else { body_muted }
 			size: 12
 			align: .center
 		})
 	}
-	return ui2.screen(0xf3f4f6, children)
+	return ui.screen(0xf3f4f6, children)
 }
 
-fn (mut app HostedX11App) handle(_ string) ! {}
+fn (mut app HostedX11App) handle(action string) ! {
+	if app.package_session { return }
+	if !action.starts_with(jump_open_prefix) { return }
+	value:=action[jump_open_prefix.len..]
+	if !value.starts_with('/') && (app.icon !in ['asset:firefox','asset:chromium'] || (!value.starts_with('https://') && !value.starts_with('http://'))) { return }
+	app.uri.set(value)!
+	app.open_file=value.starts_with('/')
+	app.uri_step=1; app.uri_due=monotonic_millis()+500
+}
+
+fn (mut app HostedX11App) reap_host(home string) bool {
+	pid := app.host_pid
+	if pid <= 0 { return false }
+	child := desktop_poll_app_child(pid, 0)
+	if child.running { return false }
+	app.host_pid = -1
+	app.health.close()
+	if app.input_fd >= 0 {
+		desktop_close(app.input_fd)
+		app.input_fd = -1
+	}
+	// The host writes two native i32 values atomically. Use a larger buffer
+	// to reject extra data and never block on an older bridge's descendants.
+	mut observed := ?diagnosticlog.Event(none)
+	if app.host_status_fd >= 0 {
+		mut record := [3]i32{}
+		mut count := 0
+		for {
+			count = C.read(app.host_status_fd, unsafe { &record[0] }, sizeof(record))
+			if count >= 0 || C.errno != C.EINTR { break }
+		}
+		desktop_close(app.host_status_fd)
+		app.host_status_fd = -1
+		if count == 2 * sizeof(i32) && record[0] > 1 && record[1] >= 0 && record[1] <= 0xffff {
+			observed = diagnosticlog.process_failure(app.diagnostic_component, record[0], record[1])
+		}
+	}
+	if observed == none { observed = diagnosticlog.process_failure('x11-host', pid, child.status) }
+	if event := observed {
+		journal := diagnosticlog.session(home) or {
+			unsafe { err.free() }
+			return true
+		}
+		journal.report(event)
+	}
+	return true
+}
+
+fn (mut app HostedX11App) poll_host(home string, now i64) bool {
+	if app.reap_host(home) { return true }
+	event := app.health.poll(now)
+	if event == .none { return false }
+	// Observe a real exit before attributing a missing reply to a live host.
+	if app.reap_host(home) { return true }
+	journal := diagnosticlog.session(home) or {
+		unsafe { err.free() }
+		return false
+	}
+	if event == .client_timeout {
+		journal.report(diagnosticlog.event(.application_response_timeout, app.diagnostic_component,
+			0, hosted_client_ping_deadline_ms))
+	} else {
+		journal.report(diagnosticlog.event(.application_response_timeout, 'x11-host', app.host_pid,
+			int(hosted_health_deadline_ms)))
+	}
+	return false
+}
 
 fn (mut app HostedX11App) poll() bool {
-	if app.host_pid > 0 && desktop_child_exited(app.host_pid) {
-		app.host_pid = -1
-		if app.input_fd >= 0 {
-			desktop_close(app.input_fd)
-			app.input_fd = -1
-		}
+	if app.poll_host(desktop_home, monotonic_millis()) {
 		app.ready = false
 		app.failed = true
 		app.failure = app.exited
 		return true
 	}
-	if !app.ready {
+	if !app.ready && !app.failed {
 		desktop_stat(app.xwd_path) or { return false }
 		app.ready = true
 		return true
 	}
+	if app.uri_step>0 && monotonic_millis()>=app.uri_due {
+		match app.uri_step { 1 { app.send_host_event(.keys,0,0,if app.open_file { '\x0f' } else { '\x0c' }) } 2 { if app.open_file { app.send_host_event(.keys,0,0,'\x0c') } else { app.paste_input(app.uri.str()) } } 3 { if app.open_file { app.paste_input(app.uri.str()) } else { app.send_host_event(.keys,0,0,'\r') } } else { app.send_host_event(.keys,0,0,'\r') } }
+		last:=if app.open_file { 4 } else { 3 }
+		app.uri_step=if app.uri_step==last { 0 } else { app.uri_step+1 }; app.uri_due=monotonic_millis()+300
+	}
+	if app.portal_open { if path:=session_dialog_take('hosted.open') { app.portal_open=false; if path.len>0 { action:='${jump_open_prefix}${path}'; app.handle(action) or {}; unsafe { action.free() } }; unsafe { path.free() } } }
 	return app.surface_changed()
 }
+
+fn (mut app HostedX11App) take_clipboard_copy_request() []u8 {
+	path:='${app.directory}/clipboard'; defer { unsafe { path.free() } }
+	text:=sessioncore.load(path,clipboard_max_bytes+1) or { return []u8{} }
+	defer { unsafe { text.free() } }
+	C.unlink(&char(path.str))
+	if text.len<2 || text[0]>3 { return []u8{} }
+	data:=unsafe { tos(&text.str[1],text.len-1) }
+	if text[0]==0 { return text_copy_request(1,data) }
+	_ = session_offer_data(unsafe { sessioncore.DataKind(text[0]) },data,false)
+	return []u8{}
+}
+
+fn (mut app HostedX11App) receive_clipboard_copy_reply(_ string) {}
 
 // Xvfb changes its shared XWD mapping in place, so nothing in the ui2 model
 // says that a new frame arrived. The host watches the X DAMAGE stream and
@@ -572,7 +690,7 @@ fn (mut app HostedX11App) pointer_input_enabled() bool {
 }
 
 fn (mut app HostedX11App) send_host_event(kind WineHostEventKind, x int, y int, keys string) {
-	if app.input_fd < 0 || keys.len > clipboard_max_bytes {
+	if app.input_fd < 0 || keys.len > clipboard_max_bytes+if kind==.rich_paste { 1 } else { 0 } {
 		return
 	}
 	event := WineHostEvent{
@@ -626,6 +744,7 @@ fn (mut app HostedX11App) pointer_event(phase AppPointerPhase, button AppPointer
 				else { return }
 			}
 		}
+		.horizontal_scroll { return }
 		.scroll {
 			if scroll == 0 {
 				return
@@ -642,6 +761,8 @@ fn (mut app HostedX11App) pointer_event(phase AppPointerPhase, button AppPointer
 }
 
 fn (mut app HostedX11App) key_input(text string) {
+	// Emacs binds C-o to open-line; its own file command is C-x C-f.
+	if text=='\x0f' && !app.package_session && app.starting != .emacs_starting && !app.portal_open { app.portal_open=session_dialog_open('hosted.open',0,'Open file',desktop_home,'',''); if app.portal_open { return } }
 	if text.len > 0 {
 		app.send_host_event(.keys, 0, 0, text)
 	}
@@ -653,7 +774,14 @@ fn (mut app HostedX11App) paste_input(text string) {
 	}
 }
 
+fn (mut app HostedX11App) paste_data(kind sessioncore.DataKind,data string) {
+	mut bytes:=[]u8{cap:data.len+1}; bytes<<u8(kind); for byte in data { bytes<<byte }
+	app.send_host_event(.rich_paste,0,0,unsafe { tos(bytes.data,bytes.len) }); unsafe { bytes.free() }
+}
+
 fn (mut app HostedX11App) close_app() {
+	app.reap_host(desktop_home)
+	app.health.close()
 	if app.input_fd >= 0 {
 		// The host treats EOF as its shutdown request and owns the Wine and Xvfb
 		// process tree. Do not synchronously wait for that cleanup here: under
@@ -663,6 +791,10 @@ fn (mut app HostedX11App) close_app() {
 		// request, and init reaps the now-orphaned host when it finishes.
 		desktop_close(app.input_fd)
 		app.input_fd = -1
+	}
+	if app.host_status_fd >= 0 {
+		desktop_close(app.host_status_fd)
+		app.host_status_fd = -1
 	}
 	app.host_pid = -1
 }

@@ -68,10 +68,10 @@ fi
 # a display this file invented.
 display=:99
 # A persistent /root can shadow the copy the image ships there.
-if [ -x /usr/share/vinix/x-window-check.py ]; then
-	x_window_check=/usr/share/vinix/x-window-check.py
+if [ -x /usr/share/vinix/x-window-check ]; then
+	x_window_check=/usr/share/vinix/x-window-check
 else
-	x_window_check=/root/x-window-check.py
+	x_window_check=/root/x-window-check
 fi
 surface=/tmp/vinix-chromium
 # The bridge treats end of file on stdin as "the window closed", so its input
@@ -96,7 +96,7 @@ while [ "$i" -lt 300 ]; do
 		surfaced=true
 		echo "VINIX CHROMIUM PASS: the hosted display has a framebuffer"
 	fi
-	if /usr/bin/python3 "$x_window_check" "$display" 'Chromium' 2>/dev/null; then
+	if "$x_window_check" "$display" 'Chromium' 2>/dev/null; then
 		mapped=true
 		break
 	fi
@@ -123,11 +123,7 @@ fi
 # the desktop rescales 1280x900 pixels twenty times a second whether or not
 # anything was drawn, which is enough to starve the browser it is showing.
 read_damage() {
-	/usr/bin/python3 -c 'import struct, sys
-try:
-    print(struct.unpack("<I", open(sys.argv[1], "rb").read(4))[0])
-except Exception:
-    print(-1)' "$surface/damage"
+	/usr/share/vinix/surface-probe damage "$surface/damage"
 }
 
 # What the counter claims is only useful next to what the framebuffer actually
@@ -135,18 +131,7 @@ except Exception:
 # still means the bridge is under-reporting, and both sitting still means the
 # browser simply has not drawn yet.
 read_surface() {
-	/usr/bin/python3 -c 'import sys, zlib
-try:
-    f = open(sys.argv[1], "rb")
-    f.seek(0, 2)
-    size = f.tell()
-    digest = 0
-    for i in range(64):
-        f.seek(size * i // 64)
-        digest = zlib.crc32(f.read(4096), digest)
-    print(digest)
-except Exception:
-    print(-1)' "$surface/Xvfb_screen0"
+	/usr/share/vinix/surface-probe crc "$surface/Xvfb_screen0"
 }
 
 [ -e "$surface/damage" ] || fail "the bridge published no damage counter"

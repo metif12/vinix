@@ -38,10 +38,10 @@ mkdir -p /tmp /run/user/0 /dev/shm /var/log /tmp/.X11-unix /var/lib/xkb
 chmod 1777 /tmp /dev/shm /tmp/.X11-unix
 
 # A persistent /root can shadow the copy the image ships there.
-if [ -x /usr/share/vinix/x-window-check.py ]; then
-	x_window_check=/usr/share/vinix/x-window-check.py
+if [ -x /usr/share/vinix/x-window-check ]; then
+	x_window_check=/usr/share/vinix/x-window-check
 else
-	x_window_check=/root/x-window-check.py
+	x_window_check=/root/x-window-check
 fi
 
 # VCL's own log stream. Without it a refusal to build the user interface is
@@ -72,7 +72,7 @@ while [ "$i" -lt 600 ]; do
 		surfaced=true
 		echo "VINIX LIBREOFFICE PASS: the hosted display has a framebuffer"
 	fi
-	if /usr/bin/python3 "$x_window_check" "$display" 'LibreOffice Writer' 2>/dev/null; then
+	if "$x_window_check" "$display" 'LibreOffice Writer' 2>/dev/null; then
 		mapped=true
 		break
 	fi
@@ -100,19 +100,7 @@ echo "VINIX LIBREOFFICE PASS: Writer window mapped after ${i}s"
 painted=false
 k=0
 while [ "$k" -lt 300 ]; do
-	colours=$(/usr/bin/python3 -c '
-import mmap, sys
-f = open(sys.argv[1], "rb")
-f.seek(0, 2)
-size = f.tell()
-view = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-seen = set()
-for i in range(1000):
-    at = 4096 + (size - 8192) * i // 1000
-    block = view[at:at + 64]
-    for offset in range(0, len(block) - 3, 4):
-        seen.add(block[offset:offset + 3])
-print(len(seen))' "$surface/Xvfb_screen0" 2>/dev/null)
+	colours=$(/usr/share/vinix/surface-probe colors "$surface/Xvfb_screen0" 2>/dev/null)
 	[ -n "$colours" ] || colours=0
 	if [ "$colours" -gt 8 ]; then
 		painted=true

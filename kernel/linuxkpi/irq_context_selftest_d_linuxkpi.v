@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 @[has_globals]
 @[manualfree]
 module linuxkpi
@@ -23,6 +24,7 @@ import x86.idt
 fn C.vinix_linuxkpi_irq_probe(u32) i32
 fn C.vinix_linuxkpi_test_thread_reap_ready(voidptr) bool
 fn C.faulthandler_disabled() bool
+fn C.vinix_linuxkpi_conditional_irq_fixture() i32
 
 const irq_test_cpus = 4
 const irq_test_rounds = u64(8)
@@ -100,8 +102,20 @@ fn irq_test_task_zero(index u32) bool {
 fn irq_test_handler_queries(expected u32) bool {
 	// Deliberately observe with IF enabled. IF alone must not permit sleeping
 	// or waiting while the actual THUNK entry remains on this CPU's stack.
-	return cpu.interrupt_state() && cpulocal.maskable_irq_depth() == expected
-		&& !may_sleep() && !event.may_wait() && C.faulthandler_disabled()
+	entry_irq := cpu.interrupt_toggle(false)
+	local := cpulocal.current()
+	index := local.cpu_number
+	entry_pins := preempt_depth[index]
+	owner := proc.current_thread()
+	cpu.interrupt_toggle(entry_irq)
+	result := C.vinix_linuxkpi_conditional_irq_fixture()
+	observed_irq := cpu.interrupt_toggle(false)
+	after := cpulocal.current()
+	stable := result == 0 && entry_irq && observed_irq == entry_irq
+		&& after.cpu_number == index && preempt_depth[index] == entry_pins
+		&& voidptr(proc.current_thread()) == voidptr(owner) && after.maskable_irq_depth == expected
+	cpu.interrupt_toggle(entry_irq)
+	return stable && !may_sleep() && !event.may_wait() && C.faulthandler_disabled()
 }
 
 fn irq_test_inner(vector u32, frame &cpulocal.GPRState) {
@@ -269,7 +283,7 @@ fn irq_test_observer(index u32) {
 }
 
 fn irq_test_actor(argument voidptr) {
-	token := u32(usize(argument) - 1)
+	token := u32(uint(argument) - 1)
 	index := token / 2
 	observer := token & 1 != 0
 	mut state := unsafe { &irq_test_ledger[index] }
@@ -376,7 +390,7 @@ fn irq_test_lifecycle() bool {
 		irq_test_ledger[i].rejected_wait.pending = 1
 	}
 	for i in 0 .. irq_test_cpus * 2 {
-		mut actor := sched.try_new_kernel_thread(voidptr(irq_test_actor), voidptr(usize(i + 1))) or {
+		mut actor := sched.try_new_kernel_thread(voidptr(irq_test_actor), voidptr(uint(i + 1))) or {
 			return irq_test_require(false, c'IRQ actor creation')
 		}
 		proc.pin_thread(actor)
@@ -433,11 +447,17 @@ fn irq_test_lifecycle() bool {
 
 fn irq_test_snapshot(_snapshot &IrqTestSnapshot) bool {
 	mut snapshot := unsafe { _snapshot }
-	mut classes := memory.heap_classes() @[freed]
-	defer { unsafe { classes.free() } }
-	if classes.len > snapshot.live.len { return irq_test_require(false, c'heap snapshot capacity') }
-	snapshot.count = classes.len
-	for i, class in classes { snapshot.sizes[i] = class.size; snapshot.live[i] = class.live }
+	mut classes := [64]memory.HeapClass{}
+	count := memory.heap_classes_into(unsafe { &classes[0] }, classes.len)
+	if count < 0 || count > snapshot.live.len {
+		return irq_test_require(false, c'heap snapshot capacity')
+	}
+	snapshot.count = count
+	for i in 0 .. count {
+		class := classes[i]
+		snapshot.sizes[i] = class.size
+		snapshot.live[i] = class.live
+	}
 	return true
 }
 

@@ -11,7 +11,7 @@ captures and failed targets. The
 kernel allocator comparison and qualify the old user-space timings.
 
 `benchcore/core.v` supplies identical single-thread workloads on both guests.
-`compile-v-bench.py` emits their C build artifact and native declaration header.
+`compile-v-bench` emits their C build artifact and native declaration header.
 Compile that artifact with genuine GNU GCC: Apple's `/usr/bin/gcc` is Clang,
 and the benchmark records that distinction. Results count an allocation/free
 pair, a map/unmap pair, or a pipe/create/close pair, rather than counting each
@@ -27,7 +27,7 @@ architecture, native page size, clock resolution, counts, size distribution,
 and access stride.
 Both runners record the V source hashes, V compiler version/hash, generated
 artifact hash and native header hash, then compile inside the guest with the
-same GCC flags as before. `test_v_bench.py --original-reference /outside/bench.c`
+same GCC flags as before. `test-v-bench --original-reference /outside/bench.c`
 compares the immutable original C under ASan/UBSan, using a deterministic clock
 and fault provider to check sample ordering, all mixed-batch OOM prefixes,
 syscall failures, both pipe closes and restoration of the first close's errno.
@@ -42,7 +42,7 @@ These are useful allocation workloads, but none directly times XNU's `kalloc`
 or Vinix's kernel slab allocator.
 
 `kernel/heapbench/core.v` supplies a separate, shared kernel workload.
-`compile-v-sampler.py` emits one freestanding C artifact for both platforms;
+`compile-v-sampler` emits one freestanding C artifact for both platforms;
 its header selects native allocation/logging symbols and compiler metadata. It
 calls Vinix's kernel `malloc/free` and macOS's exported
 `kern_os_malloc/kern_os_free` through a diagnostic kext. Both must return
@@ -56,7 +56,7 @@ including Vinix's poison checks, remain enabled.
 `samplerfixture/core.v` independently checks the sampler's checksum, exact
 674,496 success allocations/frees, allocation failure and poisoned-zeroing
 rollback in each phase, a constant clock, and kext start/stop results.
-`python3 tests/alloc-bench/test_v_sampler.py` runs it under ASan/UBSan.
+`tests/alloc-bench/test-v-sampler` runs it under ASan/UBSan.
 The original calloc/free pair remains explicit. Native assembly captures the
 complete variadic register banks for the bounded libc log buffer; those three
 original va-list capture lines receive no V algorithm credit. Original C/V
@@ -102,7 +102,7 @@ VINIX_AMD64_USERLAND_BUILD_DIR="$PWD/build/alloc-userland" \
 Then run:
 
 ```sh
-python3 tests/alloc-bench/run-vinix.py \
+tests/alloc-bench/run-vinix \
   --kernel /absolute/worktree/kernel/bin/vinix \
   --sysroot build/alloc-userland/staging \
   --state-dir build/alloc-vinix \
@@ -141,7 +141,7 @@ outliers. Other sessions on the host can still introduce noise.
 With GNU GCC and Apple's development tools inside macOS:
 
 ```sh
-python3 tests/alloc-bench/run-macos.py \
+tests/alloc-bench/run-macos \
   --port 22322 --user vinix --identity /path/to/private-guest-key \
   --gcc /opt/local/bin/gcc-mp-14 \
   --vm-config /path/to/actual-qemu-config.json \
@@ -198,7 +198,7 @@ the compiler command and verify the kernel came from that build. The runner
 validates the complete three-phase sampler output before reporting success.
 
 ```sh
-python3 tests/alloc-bench/run-kernel-vinix.py \
+tests/alloc-bench/run-kernel-vinix \
   --kernel /absolute/worktree/kernel/bin/vinix \
   --cc /path/to/x86_64-linux-musl-gcc \
   --state-dir build/kernel-alloc-vinix
@@ -214,7 +214,7 @@ generated sampler hash, ABI-header hash, kernel hash, common compiler flags,
 and execution context. Comparisons reject a mismatched generated artifact
 or header.
 On macOS, the generated V sampler supplies kext start/stop functions.
-`compile-v-sampler.py --header /path/to/sampler.h /path/to/sampler.c` derives
+`compile-v-sampler --header /path/to/sampler.h /path/to/sampler.c` derives
 their public declarations directly from those V exports. The old five-line
 declaration-only C input is retired with zero algorithm credit.
 `kmodmeta/core.v` supplies the kmod ABI descriptor. Its generator promotes
@@ -222,11 +222,11 @@ the compiler's fixed aggregate initializer to static native data, since the
 loader reads the descriptor before any V constructor. The 196-byte record,
 four-byte alignment and original start/stop symbol relocations are preserved;
 this metadata removal receives zero algorithm credit.
-`build-macos-kext.py` creates the bundle and records exact build commands and
+`build-macos-kext` creates the bundle and records exact build commands and
 both metadata source and generated-artifact hashes:
 
 ```sh
-python3 tests/alloc-bench/build-macos-kext.py \
+tests/alloc-bench/build-macos-kext \
   --gcc /opt/local/bin/gcc-mp-14 \
   --vm-config /path/to/actual-one-cpu-qemu-config.json \
   --state-dir build/kernel-alloc-macos
@@ -234,7 +234,7 @@ python3 tests/alloc-bench/build-macos-kext.py \
 
 This packager needs Apple's assembler/linker. If those are available only on
 the host, generate the sampler once and compile it plus the unchanged kmod ABI
-descriptor generated by `compile-v-kmod-info.py` to assembly with the guest's GCC and the
+descriptor generated by `compile-v-kmod-info` to assembly with the guest's GCC and the
 recorded common flags, transfer assembly while the guest disk is unmounted,
 then assemble/link on the host and return the kext to the disposable guest.
 Record target-specific assembly/link flags separately from common C flags.
@@ -244,7 +244,7 @@ On macOS, compare an immutable original descriptor with the maintained V
 metadata using:
 
 ```sh
-python3 tests/alloc-bench/test_kmod_info.py \
+tests/alloc-bench/test-kmod-info \
   --original-reference /path/to/immutable/macos-kext-info.c \
   --state-dir /path/to/new/kmod-validation
 ```
@@ -279,3 +279,10 @@ prints explicitly diagnostic ratios and still returns a failing status.
 Configuration validation checks recorded values; it cannot authenticate a
 hand-written manifest. TCG ratios are measurements of these workloads in the
 emulator, not native CPU cycles or universal allocator performance.
+
+Fixture and benchmark generators now use native V entry points. See
+[native generator qualification](../native-generators/README.md) for the
+compiler, descriptor and interrupt checks.
+
+The allocation controllers and host tests now run in native V. See
+[native controller qualification](../native-allocation-tools/README.md).

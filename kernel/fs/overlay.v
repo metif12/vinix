@@ -32,11 +32,17 @@ module fs
 
 import errno
 import kbudget
+import katomic
 import klock
+import lib
 import proc
 import resource
 import security
 import stat
+
+// Bound lazy layer population and other callbacks through stacked overlays.
+const overlay_max_layer_depth = 8
+const namespace_overlay_flags = ms_nosuid | ms_nodev | ms_noexec
 
 struct OverlayFS {
 mut:
@@ -44,6 +50,12 @@ mut:
 	upper  &VFSNode = unsafe { nil }
 	work   &VFSNode = unsafe { nil }
 	lowers []&VFSNode
+	staging_serial u64
+	staging_owner u32
+	staging_group u32
+	private_layers bool
+	work_next &OverlayFS = unsafe { nil }
+	layer_depth int
 }
 
 // What an overlay node is made of.
@@ -55,6 +67,7 @@ mut:
  // Kept until generic identity/ACL initialization commits the creation.
  rollback_whiteout &VFSNode = unsafe { nil }
  uncommitted bool
+ staged bool
 	// A directory's lower directories, highest first, down to the first
 	// opaque one; for anything else, the lower file it shows while it has no
 	// upper copy.
@@ -63,6 +76,12 @@ mut:
 	has_lower bool
 	// A directory's merged entries have been worked out.
 	populated bool
+	// One node and resource reference for every upper/lower pointer.
+	retained bool
+	// A backing alias can copy up later. Release the exact resource acquired,
+	// rather than whichever resource its node then happens to expose.
+	upper_resource &resource.Resource = unsafe { nil }
+	lower_resources []&resource.Resource
 }
 
 // One name while a directory is merged.
@@ -131,7 +150,7 @@ fn (mut this OverlayFS) rename(old_parent &VFSNode, old_name string, new_parent 
 
 // ── Layers ───────────────────────────────────────────────────────────────────
 
-fn is_whiteout(node &VFSNode) bool {
+pub fn is_whiteout(node &VFSNode) bool {
 	return node != unsafe { nil } && node.resource != unsafe { nil }
 		&& node.resource.stat.mode & stat.ifmt == stat.ifchr && node.resource.stat.rdev == 0
 }
@@ -141,14 +160,15 @@ fn is_opaque(node &VFSNode) bool {
 		|| !stat.isdir(node.resource.stat.mode) {
 		return false
 	}
-	return xattr_equals(node.resource, 'trusted.overlay.opaque', 'y')
+	// An unreadable marker must never turn into permission to merge lower data.
+	return xattr_equals(node.resource, 'trusted.overlay.opaque', 'y') or { true }
 }
 
 // A name in a real directory, made as the kernel makes it, without the
 // caller's permission checks: a copy up is done for the caller, whoever it is.
 fn overlay_real_create(mut dir VFSNode, name string, mode u32, label_source &resource.Resource) ?&VFSNode {
  real := overlay_prepare_real_create(mut dir, name, mode, label_source)?
- unsafe { dir.children[name] = real }
+ publish_child(dir, name, real)
  return real
 }
 
@@ -185,7 +205,7 @@ fn overlay_prepare_real_create(mut dir VFSNode, name string, mode u32, label_sou
 
 fn overlay_real_symlink(mut dir VFSNode, dest string, name string, label_source &resource.Resource) ?&VFSNode {
  real := overlay_prepare_real_symlink(mut dir, dest, name, label_source)?
- unsafe { dir.children[name] = real }
+ publish_child(dir, name, real)
  return real
 }
 
@@ -218,24 +238,36 @@ fn overlay_prepare_real_symlink(mut dir VFSNode, dest string, name string, label
 }
 
 // Take `name` out of a real directory. A directory is left with its entries
-// map, which only whiteouts can still be in, and its resource too while
-// `held`: something stands in the overlay directory that leads to it.
-fn overlay_dispose_real(mut real VFSNode, held bool) {
+// map, which only whiteouts can still be in, and its namespace resource until
+// node retirement. Overlay entries retain their own backing references.
+fn overlay_dispose_real(mut real VFSNode) {
  if real.resource == unsafe { nil } { return }
  mut res := real.resource
- mode := res.stat.mode
  // A failed disk unlink may still leave this inode named. Keep its
  // reference and reservation until a safe cleanup is possible.
  res.unlink(voidptr(real)) or { return }
- if stat.isdir(mode) { real.removed = true; res.stat.nlink = 0 }
- if !held { res.unref(unsafe { nil }) or {} }
+ overlay_release_unlinked_real(mut real)
+}
+
+// A successful backend rename already removed the replaced name. Share its
+// ordinary retirement path without unlinking that name a second time.
+fn overlay_release_unlinked_real(mut real VFSNode) {
+ mut res := real.resource
+ mode := res.stat.mode
+ if stat.isdir(mode) {
+  overlay_detach_work_locked(mut real)
+  real.removed = true
+  res.stat.nlink = 0
+  real.directory_resource = true
+ } else { release_resource_after_grace(res) }
  orphan_node(mut real, mode)
 }
-fn overlay_drop_real_locked(mut dir VFSNode, name string, held bool) {
+fn overlay_drop_real_locked(mut dir VFSNode, name string) {
  if name !in dir.children { return }
  mut real := unsafe { dir.children[name] }
- dir.children.delete(name)
- if real != unsafe { nil } { overlay_dispose_real(mut real, held) }
+ if real != unsafe { nil } { hold_parent(mut real) }
+ remove_child(dir, name)
+ if real != unsafe { nil } { overlay_dispose_real(mut real) }
 }
 
 // Drop the whiteouts an upper directory holds, before the directory goes.
@@ -250,7 +282,7 @@ fn overlay_drop_whiteouts_locked(mut dir VFSNode) {
 	for name in names {
 		child := unsafe { dir.children[name] }
 		if is_whiteout(child) {
-			overlay_drop_real_locked(mut dir, name, false)
+			overlay_drop_real_locked(mut dir, name)
 		}
 	}
 }
@@ -265,9 +297,102 @@ fn overlay_whiteout_locked(mut dir VFSNode, name string) ? {
 }
 
 fn overlay_prepare_whiteout(mut dir VFSNode, name string) ?&VFSNode {
+ mut upper := dir.overlay.upper
+ if overlay_persistent_storage(mut upper.filesystem) {
+  return overlay_stage_create(mut dir, stat.ifchr, '', false)
+ }
  backing := device_by_name('null')
  if backing == unsafe { nil } { errno.set(errno.eio); return none }
- return prepare_device_node(mut dir, name, stat.ifchr, 0, backing)
+ return prepare_device_node(mut upper, name, stat.ifchr, 0, backing)
+}
+
+// Staged inodes have real disk names, but remain outside the merged tree until
+// their metadata and final backing rename succeed. Old whiteouts stay named.
+fn overlay_staging_work(dir &VFSNode) ?&VFSNode {
+ work := dir.overlay.fs.work
+ if work == unsafe { nil } || work.removed { errno.set(errno.enoent); return none }
+ return overlay_work_child(work, dir.overlay.fs.upper, dir.overlay.fs.staging_owner, true)
+}
+
+// A named work directory stays owned by its namespace. On removal, sever all
+// raw overlay pointers before normal FD/CWD/grace retirement can reclaim it.
+// Do not make it an upper/lower pin: that would retain a deleted disk inode.
+fn overlay_detach_work(mut node VFSNode) {
+ if node.overlay_work_owners == unsafe { nil } { return }
+ overlay_lock.acquire()
+ defer { overlay_lock.release() }
+ overlay_detach_work_locked(mut node)
+}
+
+fn overlay_detach_work_locked(mut node VFSNode) {
+ mut owner := node.overlay_work_owners
+ node.overlay_work_owners = unsafe { nil }
+ for owner != unsafe { nil } {
+  next := owner.work_next
+  owner.work = unsafe { nil }
+  owner.work_next = unsafe { nil }
+  owner = next
+ }
+}
+
+fn overlay_work_child(work &VFSNode, upper &VFSNode, owner u32, private bool) ?&VFSNode {
+ child := lookup_child_synced(work, 'work')
+ if child == unsafe { nil } || child.removed { errno.set(errno.enoent); return none }
+ // Staging names are checked against what it holds.
+ if !ensure_loaded(child) { return none }
+ if child.resource == unsafe { nil } || !stat.isdir(child.resource.stat.mode)
+  || child.redir != unsafe { nil } || child.mountpoint != unsafe { nil }
+  || child.ns_mounts > 0 || !same_filesystem(child, upper) {
+  errno.set(errno.einval); return none
+ }
+ if private && (child.resource.stat.mode & 0o777 != 0 || child.resource.stat.uid != owner) {
+  errno.set(errno.eacces); return none
+ }
+ return child
+}
+
+fn overlay_staging_name(mut ofs OverlayFS, work &VFSNode) ?string {
+ for {
+  if ofs.staging_serial == ~u64(0) { errno.set(errno.eoverflow); return none }
+  ofs.staging_serial++
+  mut text := lib.new_text(40)
+  text.add('.vinix-stage-')
+  text.add_unsigned(ofs.staging_serial)
+  name := lib.finish_text(text)
+  if name !in work.children { return name }
+  unsafe { name.free() }
+ }
+ return none
+}
+
+fn overlay_stage_create(mut dir VFSNode, mode u32, dest string, symlink bool) ?&VFSNode {
+ mut work := overlay_staging_work(dir)?
+ name := overlay_staging_name(mut dir.overlay.fs, work)?
+ defer { unsafe { name.free() } }
+ mut real := if symlink {
+  overlay_prepare_real_symlink(mut work, dest, name, dir.resource)?
+ } else { overlay_prepare_real_create(mut work, name, mode, dir.resource)? }
+ // Directory setgid belongs to the final parent, not the private work
+ // directory. Generic creation persists the final ACL/mode before commit.
+ if stat.isdir(mode) { real.resource.stat.mode = mode & ~u32(0o2000) }
+ apply_creation_identity(mut real, dir.overlay.upper) or {
+  failure := errno.get()
+  discard_created_node(mut real, work)
+  errno.set(failure)
+  return none
+ }
+ publish_child(work, name, real)
+ return real
+}
+
+fn overlay_discard_whiteout(mut node VFSNode) {
+ mut parent := node.parent
+ mut res := node.resource
+ res.unlink(voidptr(node)) or { return }
+ if node.name in parent.children && unsafe { voidptr(parent.children[node.name]) == voidptr(node) } {
+  remove_child(parent, node.name)
+ }
+ overlay_release_unlinked_real(mut node)
 }
 
 // ── Merging ──────────────────────────────────────────────────────────────────
@@ -287,25 +412,102 @@ fn overlay_node(parent &VFSNode, name string, real &VFSNode, entry &OverlayEntry
 	return node
 }
 
-// The real nodes an overlay entry is made of are never freed: the entry holds
-// them without a count. See removed.v.
+// A committed entry owns its backing pointers and resources, including after
+// unlink while a descriptor, cwd or lockless reader still uses the alias.
 fn mark_overlaid(entry &OverlayEntry) {
+	mut owned := unsafe { entry }
+	if owned.retained { return }
+	owned.retained = true
 	if entry.upper != unsafe { nil } {
-		mut upper := entry.upper
-		upper.overlaid = true
+		owned.upper_resource = overlay_retain_node(entry.upper)
 	}
+	owned.lower_resources = []&resource.Resource{cap: entry.lowers.len} @[freed]
 	for lower in entry.lowers {
-		mut layer := unsafe { lower }
-		layer.overlaid = true
+		owned.lower_resources << overlay_retain_node(lower)
 	}
+}
+
+fn overlay_retain_node(node &VFSNode) &resource.Resource {
+	mut backing := unsafe { node }
+	mut res := backing.resource
+	resource.retain_resource(mut res)
+	katomic.inc(mut &backing.overlay_refs)
+	return res
+}
+
+// Called by the reaper, after the alias or a removed layer pointer's grace.
+// Dropping the last pin starts the backing node's own retirement grace.
+fn overlay_release_node(node &VFSNode) {
+	mut backing := unsafe { node }
+	if !katomic.dec(mut &backing.overlay_refs) && backing.orphan {
+		retire_node(mut backing)
+	}
+}
+
+fn overlay_release_entry(entry &OverlayEntry) {
+	if !entry.retained { return }
+	if entry.upper != unsafe { nil } {
+		overlay_release_node(entry.upper)
+		mut res := entry.upper_resource
+		resource.release_resource(mut res)
+	}
+	for index, lower in entry.lowers {
+		overlay_release_node(lower)
+		mut res := entry.lower_resources[index]
+		resource.release_resource(mut res)
+	}
+}
+
+// bind(2) adopts a socket's namespace reference after generic creation has
+// committed its placeholder. Transfer the entry's separate resource pin too.
+fn overlay_replace_resource(mut node VFSNode, res &resource.Resource) {
+	overlay_lock.acquire()
+	defer { overlay_lock.release() }
+	mut entry := node.overlay
+	if entry.upper != unsafe { nil } {
+		mut real := entry.upper
+		if entry.retained {
+			mut target := unsafe { res }
+			resource.retain_resource(mut target)
+			replaced := entry.upper_resource
+			entry.upper_resource = unsafe { res }
+			release_resource_after_grace(replaced)
+		}
+		real.resource = unsafe { res }
+	}
+	node.resource = unsafe { res }
+}
+
+fn overlay_orphan_alias(mut node VFSNode) {
+	mode := node.resource.stat.mode
+	if stat.isdir(mode) {
+		overlay_detach_work_locked(mut node)
+		node.removed = true
+	}
+	orphan_node(mut node, mode)
 }
 
 // Work out a directory's entries from its layers, the first time it is
 // looked in.
-fn overlay_populate_locked(mut dir VFSNode) {
+// False when a layer could not be read, errno saying why: the merge is left to
+// be made again, and the caller must not take the directory for empty, nor a
+// name in it for absent.
+fn overlay_populate_locked(mut dir VFSNode) bool {
 	mut entry := dir.overlay
 	if entry == unsafe { nil } || entry.populated || dir.children == unsafe { nil } {
-		return
+		return true
+	}
+	// An ext2 layer reads its entries in when first looked in, and a lower
+	// overlay directory is merged when first looked in: every layer is made
+	// ready before the merge is, or it is not made.
+	if entry.upper != unsafe { nil } && !ensure_loaded(entry.upper) {
+		return false
+	}
+	for lower in entry.lowers {
+		mut layer := unsafe { lower }
+		if !ensure_loaded(layer) || !overlay_populate_locked(mut layer) {
+			return false
+		}
 	}
 	entry.populated = true
 
@@ -324,6 +526,10 @@ fn overlay_populate_locked(mut dir VFSNode) {
 
 	mut merged := map[string]&OverlayMerge{}
 	for index, layer in layers {
+		// A lower overlay directory can still be lazy. Materialize its merged
+		// children before collecting this layer, using the already-held lock.
+		mut populated_layer := unsafe { layer }
+		overlay_populate_locked(mut populated_layer)
 		if layer.children == unsafe { nil } {
 			continue
 		}
@@ -395,7 +601,7 @@ fn overlay_populate_locked(mut dir VFSNode) {
 				child.create_dotentries(dir)
 			}
 			unsafe {
-				dir.children[name] = child
+				publish_child(dir, name, child)
 			}
 		}
 		unsafe {
@@ -407,19 +613,21 @@ fn overlay_populate_locked(mut dir VFSNode) {
 		merged_names.free()
 		merged.free()
 	}
+	return true
 }
 
-// A directory's entries, made ready before a lookup or a listing in it.
-pub fn overlay_lookup_refresh(node &VFSNode) {
+// A directory's entries, made ready before a lookup or a listing in it. False
+// when they could not be; see overlay_populate_locked().
+pub fn overlay_lookup_refresh(node &VFSNode) bool {
 	if node == unsafe { nil } || node.overlay == unsafe { nil } || node.overlay.populated {
-		return
+		return true
 	}
 	overlay_lock.acquire()
 	defer {
 		overlay_lock.release()
 	}
 	mut dir := unsafe { node }
-	overlay_populate_locked(mut dir)
+	return overlay_populate_locked(mut dir)
 }
 
 // ── Copying up ───────────────────────────────────────────────────────────────
@@ -454,6 +662,9 @@ fn overlay_copy_up_locked(mut node VFSNode) ? {
 	if entry == unsafe { nil } || entry.upper != unsafe { nil } {
 		return
 	}
+	// A held lower alias can outlive unlink or replacement. Its old name
+	// must never publish another inode or replace a whiteout/new destination.
+	if node.orphan || node.removed { errno.set(errno.enoent); return none }
 	if entry.fs.upper == unsafe { nil } {
 		errno.set(errno.erofs)
 		return none
@@ -463,13 +674,23 @@ fn overlay_copy_up_locked(mut node VFSNode) ? {
 		errno.set(errno.eio)
 		return none
 	}
-	mut parent := node.parent
-	overlay_copy_up_locked(mut parent)?
-	mut upper_dir := parent.overlay.upper
 	lower := entry.lowers[0]
 	mut from := lower.resource
 	mode := from.stat.mode
 	name := node.name
+	if entry.fs.private_layers {
+		// Copy-up writes to an independently reachable directory and carries
+		// the original inode metadata. Confine this to the mounting identity.
+		if from.stat.uid != entry.fs.staging_owner || from.stat.gid != entry.fs.staging_group
+			|| mode & stat.ifmt in [stat.ifchr, stat.ifblk]! {
+			errno.set(errno.eperm)
+			return none
+		}
+		if stat.isreg(mode) { require_access(lower, access_read)? }
+	}
+	mut parent := node.parent
+	overlay_copy_up_locked(mut parent)?
+	mut upper_dir := parent.overlay.upper
 
 	mut real := &VFSNode(unsafe { nil })
 	match mode & stat.ifmt {
@@ -478,7 +699,7 @@ fn overlay_copy_up_locked(mut node VFSNode) ? {
 			if stat.isreg(mode) {
 				mut to := real.resource
 				overlay_copy_data(mut from, mut to) or {
-					overlay_drop_real_locked(mut upper_dir, name, false)
+					overlay_drop_real_locked(mut upper_dir, name)
 					return none
 				}
 			}
@@ -506,18 +727,34 @@ fn overlay_copy_up_locked(mut node VFSNode) ? {
 	to.stat.mtim = from.stat.mtim
 	copy_xattrs(from, to, 'trusted.overlay.') or {
 		failure := errno.get()
-		overlay_drop_real_locked(mut upper_dir, name, false)
+		overlay_drop_real_locked(mut upper_dir, name)
 		errno.set(failure)
 		return none
 	}
 	resource.persist_metadata(mut to) or {
 		failure := errno.get()
-		overlay_drop_real_locked(mut upper_dir, name, false)
+		overlay_drop_real_locked(mut upper_dir, name)
 		errno.set(failure)
 		return none
 	}
+	// Finish data and metadata before installing protections; otherwise the
+	// internal copy could be refused. Publish the merged alias only afterwards.
+	bits := resource.attributes(mut from) & resource.attributes_kept
+	if bits != 0 {
+		if !resource.can_have_attributes(mut to) {
+			overlay_drop_real_locked(mut upper_dir, name)
+			errno.set(errno.enotsup)
+			return none
+		}
+		resource.set_attributes(mut to, bits) or {
+			failure := errno.get()
+			overlay_drop_real_locked(mut upper_dir, name)
+			errno.set(failure)
+			return none
+		}
+	}
 	entry.upper = real
-	mark_overlaid(entry)
+	if entry.retained { entry.upper_resource = overlay_retain_node(real) } else { mark_overlaid(entry) }
 	node.resource = real.resource
 }
 
@@ -537,7 +774,12 @@ pub fn overlay_copy_up(node &VFSNode) ? {
 // upper layer's copy, made first if there is none yet.
 fn resource_to_change(node &VFSNode) ?&resource.Resource {
 	overlay_copy_up(node)?
-	return node.resource
+	res := node.resource
+	if res != unsafe { nil } && voidptr(res) == voidptr(retired_mqueue_resource) {
+		errno.set(errno.enoent)
+		return none
+	}
+	return res
 }
 
 // The same for a change made through an open file.
@@ -591,23 +833,38 @@ fn overlay_create_locked(mut dir VFSNode, name string, mode u32) ?&VFSNode {
  replaced_whiteout := overlay_prepare_name_locked(mut dir, name)?
 	mut upper_dir := dir.overlay.upper
   mut previous := if replaced_whiteout { unsafe { upper_dir.children[name] } } else { &VFSNode(unsafe { nil }) }
-	real := overlay_prepare_real_create(mut upper_dir, name, mode, dir.resource)?
+	staged := previous != unsafe { nil } && overlay_persistent_storage(mut upper_dir.filesystem)
+	real := if staged { overlay_stage_create(mut dir, mode, '', false)? }
+ else { overlay_prepare_real_create(mut upper_dir, name, mode, dir.resource)? }
+	mut node := overlay_new_node(dir, name, real, replaced_whiteout, previous)
+ node.overlay.staged = staged
 	// A directory made where a lower one was removed must not show what that
 	// one held.
 	if stat.isdir(mode) && replaced_whiteout {
-		install_opaque_xattr(real.resource, marker)
+		install_opaque_xattr(real.resource, marker) or {
+   failure := errno.get()
+   // The factory returns nil, so generic creation still owns this name.
+   node.name = ''
+   overlay_discard_created_locked(mut dir, mut node)
+   errno.set(failure)
+   return none
+  }
   marker = unsafe { nil }
 	}
 	// internal_create() adds `.` and `..` to a new directory and links it in.
-	return overlay_new_node(dir, name, real, replaced_whiteout, previous)
+ return node
 }
 
 fn overlay_symlink_locked(mut dir VFSNode, dest string, name string) ?&VFSNode {
 	replaced_whiteout := overlay_prepare_name_locked(mut dir, name)?
 	mut upper_dir := dir.overlay.upper
   mut previous := if replaced_whiteout { unsafe { upper_dir.children[name] } } else { &VFSNode(unsafe { nil }) }
-	real := overlay_prepare_real_symlink(mut upper_dir, dest, name, dir.resource)?
-	return overlay_new_node(dir, name, real, replaced_whiteout, previous)
+	staged := previous != unsafe { nil } && overlay_persistent_storage(mut upper_dir.filesystem)
+ real := if staged { overlay_stage_create(mut dir, stat.iflnk | 0o777, dest, true)? }
+ else { overlay_prepare_real_symlink(mut upper_dir, dest, name, dir.resource)? }
+ mut node := overlay_new_node(dir, name, real, replaced_whiteout, previous)
+ node.overlay.staged = staged
+ return node
 }
 
 fn overlay_link_locked(mut dir VFSNode, name string, mut old_node VFSNode) ?&VFSNode {
@@ -620,14 +877,18 @@ fn overlay_link_locked(mut dir VFSNode, name string, mut old_node VFSNode) ?&VFS
 	mut upper_dir := dir.overlay.upper
   mut previous := if replaced_whiteout { unsafe { upper_dir.children[name] } } else { &VFSNode(unsafe { nil }) }
 	mut old_real := old_node.overlay.upper
+	staged := previous != unsafe { nil } && overlay_persistent_storage(mut upper_dir.filesystem)
+ mut real_parent := if staged { overlay_staging_work(dir)? } else { upper_dir }
 	charge := proc.reserve_kernel(.file, 4096 + u64(name.len) * 2)?
- real_name := name.clone()
- real := upper_dir.filesystem.link(upper_dir, real_name, mut old_real) or { unsafe { real_name.free() }; kbudget.release(charge); return none }
+ real_name := if staged { overlay_staging_name(mut dir.overlay.fs, real_parent) or { kbudget.release(charge); return none } } else { name.clone() }
+ real := real_parent.filesystem.link(real_parent, real_name, mut old_real) or { unsafe { real_name.free() }; kbudget.release(charge); return none }
  mut charged_real := unsafe { real }; charged_real.kernel_charge = charge
 	unsafe {
-		upper_dir.children[name] = real
+		publish_child(real_parent, real_name, real)
 	}
-	return overlay_new_node(dir, name, real, replaced_whiteout, previous)
+	mut node := overlay_new_node(dir, name, real, replaced_whiteout, previous)
+ node.overlay.staged = staged
+ return node
 }
 
 // mknod(2) in an overlay directory: a FIFO or a device node in the upper
@@ -645,12 +906,12 @@ pub fn overlay_mknod(mut dir VFSNode, name string, mode u32, rdev u64) ? {
 	} else {
 		make_device_node(mut upper_dir, name, mode, rdev)?
 	}
-	if previous != unsafe { nil } { overlay_dispose_real(mut previous, false) }
+	if previous != unsafe { nil } { overlay_dispose_real(mut previous) }
  mut node := overlay_new_node(dir, name.clone(), real, replaced_whiteout, unsafe { nil })
  node.overlay.uncommitted = false
  mark_overlaid(node.overlay)
 	unsafe {
-		dir.children[name] = node
+		publish_child(dir, name, node)
 	}
 }
 
@@ -663,7 +924,7 @@ fn overlay_unlink(mut dir VFSNode, mut node VFSNode, name string) ? {
 	}
 	is_dir := stat.isdir(node.resource.stat.mode)
 	if is_dir {
-		overlay_populate_locked(mut node)
+		if !overlay_populate_locked(mut node) { return none }
 		if node.children.len > 2 {
 			errno.set(errno.enotempty)
 			return none
@@ -672,24 +933,50 @@ fn overlay_unlink(mut dir VFSNode, mut node VFSNode, name string) ? {
 	overlay_copy_up_locked(mut dir)?
 	mut upper_dir := dir.overlay.upper
  mut whiteout := &VFSNode(unsafe { nil })
- if node.overlay.has_lower { whiteout = overlay_prepare_whiteout(mut upper_dir, name)? }
- defer { if whiteout != unsafe { nil } { discard_created_node(mut whiteout, upper_dir) } }
-	held := is_dir && proc.directory_in_use(voidptr(node))
+ if node.overlay.has_lower { whiteout = overlay_prepare_whiteout(mut dir, name)? }
+ defer { if whiteout != unsafe { nil } { overlay_discard_whiteout(mut whiteout) } }
+	if whiteout != unsafe { nil } && voidptr(whiteout.parent) != voidptr(upper_dir) {
+  mut work := whiteout.parent
+  final_name := name.clone()
+  mut adopted := false
+  defer { if !adopted { unsafe { final_name.free() } } }
+  guarded := rename_before_publish(mut work.filesystem, work, whiteout.name, whiteout,
+   upper_dir, name, lookup_child(upper_dir, name), 0)?
+  mut previous := node.overlay.upper
+  children_lock.acquire()
+  unsafe {
+   if name in upper_dir.children { mut slot := &upper_dir.children[name]; *slot = whiteout }
+   else { upper_dir.children[name] = whiteout }
+   work.children.delete(whiteout.name)
+   dir.children.delete(name)
+  }
+  children_lock.release()
+  adopt(mut whiteout, mut upper_dir, final_name)
+  rename_after_publish(mut work.filesystem, guarded)
+  adopted = true
+  whiteout = unsafe { nil }
+  if previous != unsafe { nil } {
+   if is_dir { overlay_drop_whiteouts_locked(mut previous) }
+   if previous.resource.stat.nlink > 0 { previous.resource.stat.nlink-- }
+   overlay_release_unlinked_real(mut previous)
+  }
+  overlay_orphan_alias(mut node)
+  return
+ }
 	if node.overlay.upper != unsafe { nil } {
 		if is_dir {
 			mut real := node.overlay.upper
 			overlay_drop_whiteouts_locked(mut real)
 		}
-		overlay_drop_real_locked(mut upper_dir, name, held)
+		overlay_drop_real_locked(mut upper_dir, name)
 	}
 	if node.overlay.has_lower {
-		unsafe { upper_dir.children[name] = whiteout }
+		publish_child(upper_dir, name, whiteout)
   whiteout = unsafe { nil }
 	}
-	dir.children.delete(name)
-	if is_dir {
-		node.removed = true
-	}
+	hold_parent(mut node)
+	remove_child(dir, name)
+	overlay_orphan_alias(mut node)
 }
 
 // rename(2) within one overlay, after the checks every filesystem gets.
@@ -705,7 +992,7 @@ fn overlay_rename(mut old_dir VFSNode, old_name string, mut old_node VFSNode, mu
 	}
 	mut replaced := unsafe { new_node }
 	if replaced != unsafe { nil } && stat.isdir(replaced.resource.stat.mode) {
-		overlay_populate_locked(mut replaced)
+		if !overlay_populate_locked(mut replaced) { return none }
 		if replaced.children.len > 2 {
 			errno.set(errno.enotempty)
 			return none
@@ -717,8 +1004,8 @@ fn overlay_rename(mut old_dir VFSNode, old_name string, mut old_node VFSNode, mu
 	mut new_upper := new_dir.overlay.upper
 	mut real := old_node.overlay.upper
  mut old_whiteout := &VFSNode(unsafe { nil })
- if old_node.overlay.has_lower { old_whiteout = overlay_prepare_whiteout(mut old_upper, old_name)? }
- defer { if old_whiteout != unsafe { nil } { discard_created_node(mut old_whiteout, old_upper) } }
+ if old_node.overlay.has_lower { old_whiteout = overlay_prepare_whiteout(mut old_dir, old_name)? }
+ defer { if old_whiteout != unsafe { nil } { overlay_discard_whiteout(mut old_whiteout) } }
 
 	// What the new name hides below it, which the moved one has to keep
 	// hiding.
@@ -729,53 +1016,88 @@ fn overlay_rename(mut old_dir VFSNode, old_name string, mut old_node VFSNode, mu
  // This directory has no lower layer at its old name; an opacity marker
  // installed here does not alter its contents if the later rename fails.
  if is_dir && hides_lower { xattr_put(real.resource, 'trusted.overlay.opaque', 'y')? }
-	if replaced != unsafe { nil } {
-		hides_lower = replaced.overlay.has_lower
-		replaced_is_dir := stat.isdir(replaced.resource.stat.mode)
-		held := replaced_is_dir && proc.directory_in_use(voidptr(replaced))
-		if replaced.overlay.upper != unsafe { nil } {
-			if replaced_is_dir {
-				mut replaced_real := replaced.overlay.upper
-				overlay_drop_whiteouts_locked(mut replaced_real)
-			}
-			overlay_drop_real_locked(mut new_upper, new_name, held)
-		}
-		new_dir.children.delete(new_name)
-		if replaced_is_dir {
-			replaced.removed = true
-		}
-	} else if new_name in new_upper.children {
-		if is_whiteout(unsafe { new_upper.children[new_name] }) {
-			overlay_drop_real_locked(mut new_upper, new_name, false)
-			hides_lower = true
-		}
-	}
+	mut replaced_real := &VFSNode(unsafe { nil })
+	if new_name in new_upper.children { replaced_real = unsafe { new_upper.children[new_name] } }
+	replaced_is_dir := replaced != unsafe { nil } && stat.isdir(replaced.resource.stat.mode)
+	// Keep both destination slots and their resources until the backend has
+	// committed. In particular, a rejected disk name must leave the lower
+	// destination visible and an existing upper inode must be replaced by
+	// the backend transaction, rather than a separate destructive unlink.
+	upper_name := new_name.clone()
+	merged_name := new_name.clone()
+	whiteout_name := if old_whiteout != unsafe { nil } && voidptr(old_whiteout.parent) != voidptr(old_upper) { old_name.clone() } else { '' }
+	mut names_adopted := false
+	defer { if !names_adopted { unsafe { upper_name.free(); merged_name.free(); whiteout_name.free() } } }
 
-	old_upper.filesystem.rename(old_upper, old_name, new_upper, new_name, 0)?
-	old_upper.children.delete(old_name)
+	guarded := overlay_storage_rename(mut old_upper.filesystem, old_upper, old_name, real,
+		new_upper, new_name, replaced_real, old_whiteout)?
+	// Upper and merged paths publish together, with no destination deletion.
+	// Readers copy child pointers under this same lock; backend callbacks and
+	// retirement remain outside it.
+	children_lock.acquire()
 	unsafe {
-		new_upper.children[new_name] = real
+		if replaced_real != nil {
+			mut slot := &new_upper.children[new_name]
+			*slot = real
+		} else { new_upper.children[new_name] = real }
+		old_upper.children.delete(old_name)
+		if old_whiteout != nil {
+   if voidptr(old_whiteout.parent) != voidptr(old_upper) { old_whiteout.parent.children.delete(old_whiteout.name) }
+   old_upper.children[old_name] = old_whiteout
+  }
+		if replaced != nil {
+			mut slot := &new_dir.children[new_name]
+			*slot = old_node
+		} else { new_dir.children[new_name] = old_node }
+		old_dir.children.delete(old_name)
 	}
-	adopt(mut real, mut new_upper, new_name)
+	children_lock.release()
+	adopt(mut real, mut new_upper, upper_name)
+	adopt(mut old_node, mut new_dir, merged_name)
+	if old_whiteout != unsafe { nil } && voidptr(old_whiteout.parent) != voidptr(old_upper) {
+  adopt(mut old_whiteout, mut old_upper, whiteout_name)
+ }
+	rename_after_publish(mut old_upper.filesystem, guarded)
+	names_adopted = true
 	if old_node.overlay.has_lower {
-		unsafe { old_upper.children[old_name] = old_whiteout }
   old_whiteout = unsafe { nil }
 	}
 	old_node.overlay.has_lower = hides_lower
-	unsafe { old_node.overlay.lowers.free() }
-	old_node.overlay.lowers = []&VFSNode{}
-
-	old_dir.children.delete(old_name)
-	unsafe {
-		new_dir.children[new_name] = old_node
+	for index, lower in old_node.overlay.lowers {
+		overlay_release_after_grace(lower, old_node.overlay.lower_resources[index])
 	}
-	adopt(mut old_node, mut new_dir, new_name)
+	overlay_retire_lower_arrays(old_node.overlay.lowers, old_node.overlay.lower_resources)
+	old_node.overlay.lowers = []&VFSNode{}
+	old_node.overlay.lower_resources = []&resource.Resource{}
+
+	if replaced_real != unsafe { nil } {
+		if replaced_is_dir { overlay_drop_whiteouts_locked(mut replaced_real) }
+		hold_parent(mut replaced_real)
+		if replaced_real.resource.stat.nlink > 0 { replaced_real.resource.stat.nlink-- }
+		overlay_release_unlinked_real(mut replaced_real)
+	}
+	if replaced != unsafe { nil } {
+		overlay_orphan_alias(mut replaced)
+	}
 }
 
 // ── Mounting ─────────────────────────────────────────────────────────────────
 
-fn overlay_directory(parent &VFSNode, path string) ?&VFSNode {
-	node := get_node(parent, path, true)?
+fn overlay_directory(parent &VFSNode, path string, private_mount &Mount, writable bool) ?&VFSNode {
+	node := if private_mount == unsafe { nil } {
+		get_node(parent, path, true)?
+	} else {
+		identity := unsafe { &lib.MountContext(C.vinix_stack_alloc(sizeof(lib.MountContext))) }
+		resolved := get_node_and_mount(parent, path, true, identity)?
+		if voidptr(namespace_mount(lib.mount_context_top(identity))) != voidptr(private_mount)
+			|| !same_filesystem(resolved, private_mount.root) || !is_ancestor(private_mount.root, resolved) {
+			errno.set(errno.exdev)
+			return none
+		}
+		validate_private_overlay_directory(resolved, identity, writable)?
+		resolved
+	}
+	require_linked(node)?
 	if node.resource == unsafe { nil } || !stat.isdir(node.resource.stat.mode) {
 		errno.set(errno.enotdir)
 		return none
@@ -783,21 +1105,87 @@ fn overlay_directory(parent &VFSNode, path string) ?&VFSNode {
 	return node
 }
 
+fn validate_private_overlay_directory(node &VFSNode, identity &lib.MountContext, writable bool) ? {
+	if node.resource == unsafe { nil } || !stat.isdir(node.resource.stat.mode) {
+		errno.set(errno.enotdir)
+		return none
+	}
+	require_linked(node)?
+	if node.resource.stat.uid != calling_process().fsuid {
+		errno.set(errno.eacces)
+		return none
+	}
+	if writable {
+		if read_only_on_mount(node, identity) { errno.set(errno.erofs); return none }
+		if !attr_allows_dir_remove(node) { return none }
+	}
+	require_access(node, access_read | access_exec | if writable { access_write } else { u32(0) })?
+}
+
+fn mount_namespace_overlay(parent &VFSNode, mount_parent &VFSNode, mut target VFSNode, component string,
+	source string, flags u64, options string, identity &lib.MountContext, mut table MountTable) ? {
+	caller := calling_process()
+	owner := proc.user_namespace_of(caller)
+	mut namespace := proc.mount_namespace_of(caller)
+	// Keep the table live through publication, even if a thread using the
+	// process-wide mount namespace changes its attachment concurrently.
+	if namespace == unsafe { nil } || namespace.owner_user != owner || namespace.data != voidptr(table)
+		|| !proc.try_get_namespace(mut namespace) {
+		errno.set(errno.eperm)
+		return none
+	}
+	defer { release_namespace(mut namespace) }
+	backing := attached_namespace_mount(mut table, lib.mount_context_top(identity))
+	if backing == unsafe { nil } || backing.fstype != 'tmpfs' || backing.options == 'bind'
+		|| voidptr(target) == voidptr(backing.root) || !same_filesystem(&target, backing.root)
+		|| !is_ancestor(backing.root, &target) {
+		errno.set(errno.eperm)
+		return none
+	}
+	filesystem := backing.root.filesystem
+	if filesystem is TmpFS {
+		if filesystem.user_namespace != owner { errno.set(errno.eperm); return none }
+	} else {
+		errno.set(errno.eperm)
+		return none
+	}
+	validate_private_overlay_directory(&target, identity, true)?
+	name := component.clone()
+	mut root := overlay_mount_locked(parent, mount_parent, name, options, backing, &target) or {
+		unsafe { name.free() }
+		return none
+	}
+	root.create_dotentries(mount_parent)
+	shown_source := if source.len == 0 { 'overlay' } else { source }
+	publish_mount_attachment(mut table, mut target, root, shown_source, 'overlay',
+		flags | namespace_overlay_flags, options, identity, unsafe { nil })?
+}
+
 // The root of a new overlay mount, from the options mount(2) was given.
 // Relative layer paths are taken from `parent`, the caller's directory:
 // Docker gives them so when the absolute ones would not fit in a page.
 fn overlay_mount(parent &VFSNode, mount_parent &VFSNode, name string, options string) ?&VFSNode {
+	// Keep layer resolution and work-owner registration together so rmdir
+	// cannot queue a resolved work node before its owner is attached.
+	vfs_lock.acquire()
+	defer { vfs_lock.release() }
+	return overlay_mount_locked(parent, mount_parent, name, options, unsafe { nil }, unsafe { nil })
+}
+
+fn overlay_mount_locked(parent &VFSNode, mount_parent &VFSNode, name string, options string,
+	private_mount &Mount, target &VFSNode) ?&VFSNode {
+	private_layers := private_mount != unsafe { nil }
 	mut lower_spec := ''
 	mut upper_path := ''
 	mut work_path := ''
-	// Docker mounts one of these for every container. split() and the halves
-	// of each option were copies nothing freed; the list is freed here and
-	// the halves are views into it.
-	option_list := options.split(',')
-	defer {
-		unsafe { option_list.free() }
-	}
-	for option in option_list {
+	// View each option in place. Mount failure only needs to release the
+	// backing directory array, even for a long list of options.
+	mut start := 0
+	for start < options.len {
+		mut end := start
+		for end < options.len && options[end] != `,` { end++ }
+		option := unsafe { tos(options.str + start, end - start) }
+		start = end + 1
 		if option.len == 0 {
 			continue
 		}
@@ -827,35 +1215,81 @@ fn overlay_mount(parent &VFSNode, mount_parent &VFSNode, name string, options st
 		errno.set(errno.einval)
 		return none
 	}
-	mut lowers := []&VFSNode{}
-	lower_paths := lower_spec.split(':')
-	defer {
-		unsafe { lower_paths.free() }
+	if private_layers && (upper_path.len == 0 || lower_spec.index_u8(`:`) >= 0) {
+		errno.set(errno.einval)
+		return none
 	}
-	for path in lower_paths {
+	mut lowers := []&VFSNode{}
+	mut layer_depth := 1
+	mut layers_assigned := false
+ defer { if !layers_assigned { unsafe { lowers.free() } } }
+	start = 0
+	for start <= lower_spec.len {
+		mut end := start
+		for end < lower_spec.len && lower_spec[end] != `:` { end++ }
+		path := unsafe { tos(lower_spec.str + start, end - start) }
+		start = end + 1
 		if path.len == 0 {
 			errno.set(errno.einval)
 			return none
 		}
-		lowers << overlay_directory(parent, path)?
+		layer := overlay_directory(parent, path, private_mount, false)?
+		depth := overlay_layer_depth(layer)
+		if depth > overlay_max_layer_depth { errno.set(errno.eloop); return none }
+		if depth > layer_depth { layer_depth = depth }
+		lowers << layer
 	}
 	mut upper := &VFSNode(unsafe { nil })
 	mut work := &VFSNode(unsafe { nil })
 	if upper_path.len > 0 {
-		upper = overlay_directory(parent, upper_path)?
-		work = overlay_directory(parent, work_path)?
-		// Linux keeps its own directory in the work directory, and Docker
-		// chowns it right after mounting.
+		upper = overlay_directory(parent, upper_path, private_mount, true)?
+		work = overlay_directory(parent, work_path, private_mount, true)?
+		for layer in [upper, work]! {
+			depth := overlay_layer_depth(layer)
+			if depth > overlay_max_layer_depth { errno.set(errno.eloop); return none }
+			if depth > layer_depth { layer_depth = depth }
+		}
+		if !same_filesystem(upper, work) { errno.set(errno.exdev); return none }
+  if upper.resource.stat.ino == work.resource.stat.ino
+   || is_ancestor(upper, work) || is_ancestor(work, upper) { errno.set(errno.einval); return none }
+		// An ext2 upper or work directory reads its entries in when first
+		// looked in; what follows looks at them directly.
+		if !ensure_loaded(upper) || !ensure_loaded(work) { return none }
+	}
+	if private_layers {
+		// Every layer and the mount point must have an independent subtree.
+		directories := [lowers[0], upper, work, target]!
+		for i, first in directories {
+			for j in i + 1 .. directories.len {
+				second := directories[j]
+				if is_ancestor(first, second) || is_ancestor(second, first) {
+					errno.set(errno.einval)
+					return none
+				}
+			}
+		}
+		// tmpfs commits directly and does not need a persistent staging inode.
+		if work.children.len > 2 { errno.set(errno.enotempty); return none }
+	} else if work != unsafe { nil } {
+		// Persistent staging stays in a mode-zero directory owned by the
+		// mount creator. Validate preexisting directories before trusting them.
 		if 'work' !in work.children {
 			overlay_real_create(mut work, 'work', stat.ifdir, work.resource)?
 		}
+  overlay_work_child(work, upper, proc.current_thread().process.euid,
+   overlay_persistent_storage(mut upper.filesystem))?
 	}
 	mut ofs := &OverlayFS{
 		dev_id: resource.create_dev_id()
 		upper:  upper
 		work:   work
 		lowers: lowers.clone()
+		layer_depth: layer_depth
+  staging_owner: proc.current_thread().process.euid
+		staging_group: proc.current_thread().process.fsgid
+		private_layers: private_layers
 	}
+	if private_layers { ofs.staging_owner = calling_process().fsuid }
 	mut root := create_node(ofs, mount_parent, name, true)
 	root.resource = if upper != unsafe { nil } { upper.resource } else { lowers[0].resource }
 	root.read_only = upper == unsafe { nil }
@@ -865,7 +1299,20 @@ fn overlay_mount(parent &VFSNode, mount_parent &VFSNode, name string, options st
 		lowers: lowers
 	}
 	mark_overlaid(root.overlay)
+ if work != unsafe { nil } {
+  overlay_lock.acquire()
+  ofs.work_next = work.overlay_work_owners
+  work.overlay_work_owners = ofs
+  overlay_lock.release()
+ }
+ layers_assigned = true
 	return root
+}
+
+// Each alias carries its filesystem's maximum accepted backing depth. Layer
+// pointers stay fixed for that mount, so admission needs no recursive walk.
+fn overlay_layer_depth(node &VFSNode) int {
+	return if node.overlay == unsafe { nil } { 1 } else { node.overlay.fs.layer_depth + 1 }
 }
 
 // Generic VFS creation performs identity and ACL checks after filesystem.create.
@@ -873,6 +1320,10 @@ fn overlay_mount(parent &VFSNode, mount_parent &VFSNode, name string, options st
 fn overlay_discard_created(mut dir VFSNode, mut node VFSNode) {
  overlay_lock.acquire()
  defer { overlay_lock.release() }
+ overlay_discard_created_locked(mut dir, mut node)
+}
+
+fn overlay_discard_created_locked(mut dir VFSNode, mut node VFSNode) {
  mut real := node.overlay.upper
  assert node.overlay.uncommitted
  // Generic creation has not published this real or alias in either tree.
@@ -882,12 +1333,14 @@ fn overlay_discard_created(mut dir VFSNode, mut node VFSNode) {
   // A failed disk unlink may still leave this inode named. Keep its
  // reference and reservation until a safe cleanup is possible.
  res.unlink(voidptr(real)) or { return }
+  if node.overlay.staged { remove_child(real.parent, real.name) }
   res.stat.nlink = 0
   real.removed = true
   real.orphan = true
-  real.discarded_directory = true
+  real.directory_resource = true
   retire_node(mut real)
- } else { overlay_dispose_real(mut real, false) }
+ } else if node.overlay.staged { overlay_discard_whiteout(mut real) }
+ else { overlay_dispose_real(mut real) }
  // The previous whiteout never left its upper slot.
  node.overlay.rollback_whiteout = unsafe { nil }
  if node.children != unsafe { nil } && node.children.len == 0 {
@@ -896,18 +1349,45 @@ fn overlay_discard_created(mut dir VFSNode, mut node VFSNode) {
  retire_node(mut node)
 }
 
-fn overlay_commit_created(node &VFSNode) {
+fn overlay_commit_created(node &VFSNode) ? {
  if node.overlay == unsafe { nil } { return }
  overlay_lock.acquire()
+ defer { overlay_lock.release() }
  mut entry := node.overlay
  mut previous := entry.rollback_whiteout
+ if entry.staged {
+  mut real := entry.upper
+  mut work := real.parent
+  mut upper := node.parent.overlay.upper
+  final_name := node.name.clone()
+  mut adopted := false
+  defer { if !adopted { unsafe { final_name.free() } } }
+  guarded := rename_before_publish(mut work.filesystem, work, real.name, real,
+   upper, node.name, lookup_child(upper, node.name), 0)?
+  children_lock.acquire()
+  unsafe {
+   mut slot := &upper.children[node.name]
+   *slot = real
+   work.children.delete(real.name)
+  }
+  children_lock.release()
+  adopt(mut real, mut upper, final_name)
+  rename_after_publish(mut work.filesystem, guarded)
+  adopted = true
+  entry.staged = false
+  entry.uncommitted = false
+  if previous != unsafe { nil } {
+   if previous.resource.stat.nlink > 0 { previous.resource.stat.nlink-- }
+   overlay_release_unlinked_real(mut previous)
+   previous = unsafe { nil }
+  }
+ }
  entry.rollback_whiteout = unsafe { nil }
  if entry.uncommitted {
   mut parent := entry.upper.parent
-  unsafe { parent.children[entry.upper.name] = entry.upper }
+  publish_child(parent, entry.upper.name, entry.upper)
  }
  entry.uncommitted = false
  mark_overlaid(entry)
- if previous != unsafe { nil } { overlay_dispose_real(mut previous, false) }
- overlay_lock.release()
+ if previous != unsafe { nil } { overlay_dispose_real(mut previous) }
 }

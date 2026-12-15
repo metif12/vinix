@@ -7,6 +7,7 @@ import limine
 import klock
 import event.eventstruct
 import katomic
+import resource
 
 fn C.text_start()
 
@@ -130,9 +131,23 @@ pub fn locked_bytes(pagemap &Pagemap) u64 {
 
 pub struct Pagemap {
 pub mut:
+	// Linux membarrier registration belongs to the shared address space.
+	membarrier_registrations u32
 	kernel_owner kbudget.Owner
 	kernel_charge kbudget.Charge
 	l           klock.Lock
+	// Process owners, including non-thread CLONE_VM children. Inspection pins
+	// are separate: only the final process release may destroy this map.
+	owners      u64 = 1
+	// The main executable's write denial belongs to the shared address space.
+	executable &resource.Resource = unsafe { nil }
+	executable_access resource.TextAccess
+	executable_node voidptr
+	// The program break belongs to the address space, not a process sharing it.
+	mapping_busy    bool
+	mapping_changed eventstruct.Event
+	brk_base    u64
+	brk_current u64
 	// MCL_FUTURE belongs to the address space shared by CLONE_VM threads.
 	lock_future bool
 	// Resident user-address leaf mappings only; writers hold l, observers use atomics.
@@ -140,9 +155,17 @@ pub mut:
 	resident_bytes u64
 	peak_resident_bytes u64
 	top_level   &u64 = unsafe { nil }
+	// A small shadow map's entries in one array; see shadow_flat_arm64.v.
+	flat_shadow bool
+	flat_base   u64
+	flat_count  u64
+	flat_slots  u64
 	mmap_ranges []voidptr
 	// Search tree for mmap ranges; its nodes are owned by mmap_ranges.
 	mmap_root   voidptr
+	// Temporary reverse-order lock list for inode truncation, protected
+	// by the VM's file mapping registry lock.
+	truncate_next &Pagemap = unsafe { nil }
 	// Being torn down: no CPU runs it any more, retained translations were
 	// invalidated before its pages/tables are returned to the allocator.
 	dying bool
@@ -151,8 +174,8 @@ pub mut:
 	inspection_refs int
 	pageout_cursor u64
 	inspection_drained eventstruct.Event
-	// ARM64: exclusive ownership of a nonzero 8-bit ASID until destruction.
-	// Zero uses the conservative flush-on-switch path; x86 does not use it.
+	// Exclusive ARM ASID or x86 PCID ownership until destruction. Zero uses
+	// conservative flush-on-switch behavior when unavailable or exhausted.
 	tlb_tag u16
 }
 
@@ -195,6 +218,13 @@ fn map_kernel_span(virt u64, phys u64, len u64, flags u64) {
 	for i := u64(0); i < aligned_len; i += kernel_page_size {
 		kernel_pagemap.map_page(virt + i, phys + i, flags) or { panic('vmm init failure') }
 	}
+}
+
+// Snapshot the same resident set for procfs and the process device without
+// taking the pagemap lock. The caller keeps the pagemap alive.
+pub fn (pagemap &Pagemap) resident_size() u64 {
+	if pagemap == unsafe { nil } { return 0 }
+	return katomic.load(&pagemap.resident_bytes)
 }
 
 // Called under pagemap.l, or while constructing an unpublished fork map,

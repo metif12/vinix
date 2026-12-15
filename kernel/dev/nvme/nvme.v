@@ -2,16 +2,18 @@
 module nvme
 
 import pci
+import devcore
+import dma
 import proc
 import memory
 import lib
-import x86.idt
 import bitmap
 import stat
 import klock
 import event.eventstruct
 import resource
 import errno
+import block.fence
 import block.partition
 import fs
 import katomic
@@ -36,6 +38,7 @@ const opcode_format_cmd = 0x80
 // lock. One I/O queue also works with the specification's default queue grant.
 const nvme_io_queue_cnt = 1
 const opcode_flush = u8(0)
+const opcode_dataset_management = u8(9)
 const command_timeout_ns = u64(30_000_000_000)
 const max_transfer = u64(128 * 1024)
 const command_failed = u16(0xffff)
@@ -143,6 +146,26 @@ pub mut:
 	appmask  u16
 }
 
+@[packed]
+struct NVMECommandDataset {
+pub mut:
+	nsid u32
+	reserved1 [2]u64
+	prp1 u64
+	prp2 u64
+	ranges u32
+	attributes u32
+	reserved2 [4]u32
+}
+
+@[packed]
+struct NVMEDiscardRange {
+mut:
+	attributes u32
+	blocks u32
+	start u64
+}
+
 union NVMECommandPrivate {
 pub mut:
 	create_cq    NVMECommandCreateCQ
@@ -151,7 +174,9 @@ pub mut:
 	abort        NVMECommandAbort
 	features     NVMECommandFeatures
 	identify     NVMECommandIdentify
+	get_log      NVMECommandGetLog
 	rw           NVMECommandRW
+	dataset      NVMECommandDataset
 }
 
 @[packed]
@@ -286,6 +311,8 @@ pub mut:
 	l             klock.Lock
 	failed        bool
 	dma_quiesced  bool
+	// Put down for a sleep; see power.v.
+	asleep        bool
 	pci_bar       pci.PCIBar
 	volatile regs          &NVMERegisters
 	volatile controller_id &NVMEControllerID
@@ -337,6 +364,7 @@ pub mut:
 	event    eventstruct.Event
 	status   int
 	can_mmap bool
+	metrics resource.BlockMetrics
 
 	max_prps u64
 	nsid     u64
@@ -350,10 +378,21 @@ __global (
 )
 
 fn (mut dev NVMENamespace) read(_handle voidptr, buffer voidptr, loc u64, count u64) ?i64 {
+	result := dev.read_tracked_inner(_handle, buffer, loc, count) or { dev.metrics.failed(); return none }
+	if result > 0 { dev.metrics.completed(u64(result), false) }
+	return result
+}
+fn (mut dev NVMENamespace) read_tracked_inner(_handle voidptr, buffer voidptr, loc u64, count u64) ?i64 {
 	return dev.transfer(buffer, loc, count, false)
 }
 
 fn (mut dev NVMENamespace) write(_handle voidptr, buffer voidptr, loc u64, count u64) ?i64 {
+	if !fence.before_write() { errno.set(errno.eio); dev.metrics.failed(); return none }
+	result := dev.write_tracked_inner(_handle, buffer, loc, count) or { dev.metrics.failed(); return none }
+	if result > 0 { dev.metrics.completed(u64(result), true) }
+	return result
+}
+fn (mut dev NVMENamespace) write_tracked_inner(_handle voidptr, buffer voidptr, loc u64, count u64) ?i64 {
 	return dev.transfer(buffer, loc, count, true)
 }
 
@@ -390,6 +429,18 @@ fn (mut dev NVMENamespace) transfer(buffer voidptr, loc u64, count u64, write bo
 		chunk := if count - done < most { count - done } else { most }
 		caller := voidptr(u64(buffer) + done)
 		if write { unsafe { C.memcpy(bounce, caller, chunk) } }
+		// A write that waited, for a controller put down for a sleep, while
+		// an image of memory was taken is held like one that begins now.
+		// Not as surely as on SATA, where this is asked with the disk's
+		// lock held: the command is queued further down, under the
+		// controller's.
+		if write && fence.closed() {
+			if fence.mine() {
+				errno.set(errno.eio)
+				return none
+			}
+			fence.wait_open()
+		}
 		result := dev.rw_lba(bounce, (loc + done) / u64(dev.stat.blksize), chunk / u64(dev.stat.blksize), write)
 		if result != 0 {
 			owned = result == -2
@@ -405,7 +456,12 @@ fn (mut dev NVMENamespace) transfer(buffer voidptr, loc u64, count u64, write bo
 }
 
 fn (mut dev NVMENamespace) sync(_handle voidptr) ? {
-	mut command := NVMECommand{}
+	mut completed := false
+	defer { if completed { dev.metrics.flushed() } else { dev.metrics.failed() } }
+	// Submission copies the command into the permanent queue. Keep the
+	// borrowed command on this stack even if disable cannot stop payload DMA.
+	mut command := unsafe { &NVMECommand(C.vinix_stack_alloc(sizeof(NVMECommand))) }
+	unsafe { *command = NVMECommand{} }
 	command.opcode = opcode_flush
 	unsafe { command.private.rw.nsid = u32(dev.nsid) }
 	// All requests share the controller lock, so the barrier cannot pass a
@@ -414,6 +470,50 @@ fn (mut dev NVMENamespace) sync(_handle voidptr) ? {
 		errno.set(errno.eio)
 		return none
 	}
+	completed = true
+}
+
+fn (mut dev NVMENamespace) discard(offset u64, bytes u64) ? {
+	mut completed := false
+	defer { if !completed { dev.metrics.failed() } }
+	if !fence.before_write() { errno.set(errno.eio); return none }
+	if !resource.discard_range_valid(u64(dev.stat.size), u64(dev.stat.blksize), offset, bytes) {
+		errno.set(errno.einval); return none
+	}
+	if dev.parent_controller.failed { errno.set(errno.enodev); return none }
+	if dev.parent_controller.controller_id.oncs & (1 << 2) == 0 {
+		errno.set(errno.eopnotsupp); return none
+	}
+	physical := memory.pmm_alloc_nozero_fallible(1) @[freed]
+	if physical == unsafe { nil } { errno.set(errno.enomem); return none }
+	mut owned := false
+	defer { if !owned { memory.pmm_free(physical, 1) } }
+	mut range := unsafe { &NVMEDiscardRange(u64(physical) + higher_half) }
+	mut command := unsafe { &NVMECommand(C.vinix_stack_alloc(sizeof(NVMECommand))) }
+	mut start := offset / u64(dev.stat.blksize)
+	mut left := bytes / u64(dev.stat.blksize)
+	for left != 0 {
+		blocks := if left < u32(-1) { u32(left) } else { u32(-1) }
+		range.attributes = 0
+		range.blocks = blocks
+		range.start = start
+		unsafe {
+			*command = NVMECommand{}
+			command.opcode = opcode_dataset_management
+			command.private.dataset.nsid = u32(dev.nsid)
+			command.private.dataset.prp1 = u64(physical)
+			command.private.dataset.ranges = 0 // One range, zero based.
+			command.private.dataset.attributes = 1 << 2 // Deallocate.
+		}
+		status := dev.parent_controller.queue_list[0].send_cmd_and_wait(mut command, -1)
+		if status != 0 {
+			owned = status == command_dma_owned
+			errno.set(errno.eio); return none
+		}
+		start += blocks
+		left -= blocks
+	}
+	completed = true
 }
 
 fn (mut dev NVMENamespace) ioctl(handle voidptr, request u64, argp voidptr) ?int {
@@ -434,6 +534,15 @@ fn (mut dev NVMENamespace) unlink(_handle voidptr) ? {
 
 fn (mut dev NVMENamespace) grow(_handle voidptr, _new_size u64) ? {
 	return none
+}
+
+fn (mut dev NVMENamespace) block_status() resource.BlockStatus {
+	dev.l.acquire()
+	defer { dev.l.release() }
+	mut flags := resource.block_flush
+	if dev.parent_controller.failed { flags |= resource.block_offline }
+	if dev.parent_controller.controller_id.oncs & (1 << 2) != 0 { flags |= resource.block_discard }
+	return dev.metrics.snapshot(u64(dev.stat.size), u64(dev.stat.blksize), flags, dev.block_identity())
 }
 
 fn (dev &NVMENamespace) block_identity() resource.BlockIdentity {
@@ -480,7 +589,7 @@ pub fn (mut namespace NVMENamespace) initialise(mut parent_controller NVMEContro
 	namespace.stat.blksize = 1 << u64(namespace.identity.lbaf_list[format].ds)
 	namespace.stat.size = namespace.stat.blocks * namespace.stat.blksize
 	namespace.stat.rdev = resource.create_dev_id()
-	namespace.stat.mode = 0o644 | stat.ifblk
+	namespace.stat.mode = 0o600 | stat.ifblk
 
 	return 0
 }
@@ -544,7 +653,8 @@ pub fn (mut pair NVMEQueuePair) initialise(mut parent_controller NVMEController,
 		create_cq_command.private.create_cq.cqid = u16(qid)
 		create_cq_command.private.create_cq.qsize = u16(pair.entry_cnt - 1)
 		create_cq_command.private.create_cq.irq_vector = u16(irq)
-		create_cq_command.private.create_cq.cq_flags = (1 << 0) | (1 << 1)
+		// This driver polls completions; no interrupt handler owns the queue.
+		create_cq_command.private.create_cq.cq_flags = 1 << 0
 	}
 	if parent_controller.admin_queue.send_cmd_and_wait(mut create_cq_command, -1) != 0 {
 		print('nvme: unable to create completion queue\n')
@@ -635,8 +745,21 @@ pub fn (mut pair NVMEQueuePair) send_cmd_and_wait(mut submission NVMECommand, ci
 	// Serialize every queue, including admin, through reset/disable. A queue
 	// lock alone allows a timed-out controller to DMA into another caller's
 	// already released buffers while that caller believes its command failed.
-	controller.l.acquire()
+	// A controller put down for a sleep takes nothing until it is back; it is
+	// looked at again with the lock, since a sleep may begin in between.
+	for {
+		controller.wait_awake()
+		controller.l.acquire()
+		if !controller.asleep { break }
+		controller.l.release()
+	}
 	defer { controller.l.release() }
+	return pair.exchange(mut submission, cid)
+}
+
+// One command and its completion. The caller holds the controller lock.
+fn (mut pair NVMEQueuePair) exchange(mut submission NVMECommand, cid int) u16 {
+	mut controller := pair.parent_controller
 	if controller.failed { return command_failed }
 	if pair.send_cmd(mut submission, cid) == -1 { return command_failed }
 	deadline := hpet_clock.nanoseconds() + command_timeout_ns
@@ -675,7 +798,9 @@ pub fn (mut ns NVMENamespace) rw_lba(buffer voidptr, start u64, cnt u64, rw bool
 	if cnt == 0 || cnt > 65536 || bytes > ns.max_prps * page_size || bytes > max_transfer {
 		return -1
 	}
-	mut new_command := NVMECommand{}
+	// Only PRPs reference DMA memory; the command itself is copied by send_cmd.
+	mut new_command := unsafe { &NVMECommand(C.vinix_stack_alloc(sizeof(NVMECommand))) }
+	unsafe { *new_command = NVMECommand{} }
 	mut prp_list := voidptr(unsafe { nil })
 	if bytes > page_size * 2 {
 		// One PRP list page, without chaining, is enough for our bounded
@@ -736,8 +861,10 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 	}
 
 	c.pci_bar = pci_device.get_bar(0x0)
-
-	c.regs = unsafe { &NVMERegisters(c.pci_bar.base + higher_half) }
+	if !c.pci_bar.is_mmio || c.pci_bar.size < page_size + 16 { return -1 }
+	registers := memory.map_mmio(c.pci_bar.base, page_size)
+	if registers == 0 { return -1 }
+	c.regs = unsafe { &NVMERegisters(registers) }
 
 	major_version := (c.regs.vs >> 16) & 0xffff
 	minor_version := (c.regs.vs >> 8) & 0xff
@@ -766,28 +893,14 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 		klock.spin_hint()
 	}
 
-	mut vect := u8(0)
-
-	if pci_device.msi_support == true {
-		print('nvme: device is msi capable\n')
-
-		vect = idt.allocate_vector()
-		pci_device.set_msi(vect)
-	} else if pci_device.msix_support == true {
-		print('nvme: device is msix capable\n')
-
-		vect = idt.allocate_vector()
-		pci_device.set_msix(vect)
-	} else {
-		print('nvme: device is not msi or msix capable\n')
-		return -1
-	}
-
 	// CAP.MQES is zero-based; AQA permits at most 4096 admin entries.
 	c.queue_entries = (c.regs.cap & 0xffff) + 1
 	if c.queue_entries > 256 { c.queue_entries = 256 }
 	if c.queue_entries < 2 { return -1 }
 	c.strides = (c.regs.cap >> 32) & 0xf
+	// Map the admin and single I/O queue's doorbells as well as registers.
+	// A 64-bit BAR can lie outside the direct map's initial 4 GiB span.
+	if !map_doorbells(c.pci_bar.base, c.pci_bar.size, c.strides) { return -1 }
 
 	c.qid_bitmap.initialise(0xffff)
 
@@ -799,7 +912,7 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 		submission_doorbell: unsafe { nil }
 	}
 
-	if c.admin_queue.initialise(mut c, vect, 0, true) != 0 {
+	if c.admin_queue.initialise(mut c, 0, 0, true) != 0 {
 		print('nvme: failed to create an admin queue\n')
 		return -1
 	}
@@ -851,8 +964,6 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 		return -1
 	}
 
-	mut irq_count := u64(0)
-
 	c.io_queue_bitmap.initialise(nvme_io_queue_cnt)
 
 	for i := 0; i < nvme_io_queue_cnt; i++ {
@@ -864,13 +975,7 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 			completion_doorbell: unsafe { nil }
 		}
 
-		if pci_device.msix_support == true {
-			vect = idt.allocate_vector()
-			pci_device.set_msix(vect)
-			irq_count++
-		}
-
-		if new_io_queue.initialise(mut c, vect, irq_count, false) != 0 { return -1 }
+		if new_io_queue.initialise(mut c, 0, 0, false) != 0 { return -1 }
 
 		c.queue_list << new_io_queue
 	}
@@ -893,6 +998,9 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 			C.kprintf(c'nvme: lba size: %llx\n', u64(new_namespace.stat.blksize))
 			C.kprintf(c'nvme: max prps: %llx\n', u64(new_namespace.max_prps))
 
+			// The device node and the partitions on the namespace keep this
+			// box for good.
+			box := &resource.Resource(new_namespace)
 			// The device node keeps the name; the partitions' names are made
 			// from the prefix, which goes afterwards.
 			mut name := lib.new_text(16)
@@ -900,7 +1008,7 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 			name.add_decimal(controller_list.len)
 			name.add_byte(`n`)
 			name.add_unsigned(i)
-			fs.devtmpfs_add_device(new_namespace, name.str())
+			fs.devtmpfs_add_device(box, name.str())
 			mut prefix_text := lib.new_text(16)
 			prefix_text.add('nvme')
 			prefix_text.add_decimal(controller_list.len)
@@ -908,7 +1016,7 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 			prefix_text.add_unsigned(i)
 			prefix_text.add_byte(`p`)
 			prefix := prefix_text.str()
-			partition.scan_partitions(mut new_namespace, prefix)
+			partition.scan_partitions(box, prefix)
 			unsafe { prefix.free() }
 
 			c.namespace_list << new_namespace
@@ -919,19 +1027,40 @@ pub fn (mut c NVMEController) initialise(pci_device &pci.PCIDevice) int {
 	return 0
 }
 
-pub fn initialise() {
-	for device in scanned_devices {
-		if device.class == nvme_class && device.subclass == nvme_subclass
-			&& device.prog_if == nvme_progif {
-			mut nvme_device := &NVMEController{
-				regs:          unsafe { nil }
-				controller_id: unsafe { nil }
-				admin_queue:   unsafe { nil }
-			}
+fn controller_matches(dev &devcore.Device) bool {
+	return dev.is_pci_class(nvme_class, nvme_subclass, nvme_progif)
+}
 
-			if nvme_device.initialise(device) != -1 {
-				controller_list << nvme_device
-			}
-		}
+fn controller_probe(mut dev devcore.Device) bool {
+	mut nvme_device := &NVMEController{
+		regs:          unsafe { nil }
+		controller_id: unsafe { nil }
+		admin_queue:   unsafe { nil }
 	}
+	// The controller is told physical addresses of this driver's choosing --
+	// its queues, and a request's pages as they come; behind an IOMMU it has
+	// to be allowed all of memory to follow them.
+	dma.allow_all(mut dev)
+	if nvme_device.initialise(dev.pci) == -1 {
+		// A controller that did not come up may still own the memory it was
+		// given; the record is kept with it. See fail_controller().
+		return false
+	}
+	dev.driver_data = voidptr(nvme_device)
+	controller_list << nvme_device
+	return true
+}
+
+// Register with the device core, which hands over every NVMe controller the
+// machine has.
+pub fn initialise() {
+	devcore.register_driver(devcore.Driver{
+		name:     'nvme'
+		bus:      .pci
+		matches:  controller_matches
+		probe:    controller_probe
+		suspend:  controller_suspend
+		resume:   controller_resume
+		shutdown: controller_shutdown
+	}) or { return }
 }

@@ -7,7 +7,8 @@ import memory
 import memory.mmap as mmap_mod
 
 #flag -Dvinix_stack_alloc=__builtin_alloca
-fn C.vinix_stack_alloc(bytes u64) voidptr
+// size_t, as __builtin_alloca has it: V emits a prototype for this name.
+fn C.vinix_stack_alloc(bytes uint) voidptr
 
 const page_size = u64(4096)
 const higher_half = u64(0)
@@ -22,8 +23,12 @@ mut:
 	ctim TestTime
 }
 struct TestTime { mut: tv_sec i64 tv_nsec i64 }
+// This fixture models the existing non-journaled volume path. Unexpected
+// journal transactions must fail the host model rather than appear supported.
+struct TestJournal { mut: failed bool }
 struct EXT2Filesystem {
 mut:
+	journal &TestJournal = unsafe { nil }
 	l klock.Lock
 	bytes [4096]u8
 	fail_read bool
@@ -32,6 +37,21 @@ mut:
 	read_only bool
 	writes int
 	during_write fn () = unsafe { nil }
+}
+fn (mut filesystem EXT2Filesystem) journal_healthy() bool {
+	filesystem.l.acquire()
+	defer { filesystem.l.release() }
+	return filesystem.journal == unsafe { nil } || !filesystem.journal.failed
+}
+fn (mut filesystem EXT2Filesystem) begin_transaction() ? {
+	if filesystem.read_only { return none }
+	assert filesystem.journal == unsafe { nil }
+}
+fn (mut filesystem EXT2Filesystem) abort_transaction() {
+	assert filesystem.journal == unsafe { nil }
+}
+fn (mut filesystem EXT2Filesystem) commit_transaction() ? {
+	assert filesystem.journal == unsafe { nil }
 }
 struct EXT2Inode {
 mut:

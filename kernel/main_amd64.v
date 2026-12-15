@@ -11,6 +11,7 @@ import x86.gdt
 import x86.idt
 import x86.isr
 import x86.smp
+import x86.wake
 import initramfs
 import numa
 import fs
@@ -19,28 +20,45 @@ import proc
 import stat
 import dev.console
 import userland
+import syspower
+import x86.acpihp
+import x86.acpipm
+import x86.acpiec
 import pipe
 import futex
+import ntsync
 import pci
+import devcore
+import fwload
+import cpuidle
+import cpufreq
+import dma
 import dev.ata
 import dev.fbdev
 import dev.fbdev.simple
 import dev.nvme
 import dev.serial
+import dev.virtio_serial
 import dev.streams
 import dev.ahci
 import dev.e1000
+import dev.rtl8169
+import dev.ath10k
+import dev.iwm
 import dev.hda
 import dev.random
 import dev.mouse
+import dev.xhci
 import dev.procdev
 import dev.pty
 import dev.tty
 import syscall.table
 import sysdisk
+import hibernate
 import block.verity
 import socket
 import socket.inet
+import thermal
 import time
 import x86.hpet
 import x86.hypervisor
@@ -52,10 +70,15 @@ import security
 // stack, then run the stack's timers -- DHCP, ARP, TCP retransmission.
 fn poll_network() {
 	e1000.poll()
+	rtl8169.poll()
+	ath10k.poll()
+	iwm.poll()
+	virtio_serial.poll()
 	inet.poll()
 }
 
 fn kmain_thread() {
+	$if largepage_selftest ? { sched.selftest_largepage_smp() }
 	acpisync.scheduler_ready()
 	acpisync.test_native()
 	term.framebuffer_init()
@@ -76,10 +99,22 @@ fn kmain_thread() {
 	table.init_mmap_aslr_syscalls()
 	table.init_security_syscalls()
 	socket.initialise()
-	if e1000.initialise() {
-		sched.set_device_poll_callback(voidptr(poll_network))
-	}
-	pipe.initialise()
+	// Failure reports and removals are carried out by a thread of the core's.
+	devcore.start_worker()
+	// Cards that are put in and taken out while the machine runs. Firmware
+	// says whether it watches the ports itself or hands them over.
+	devcore.start_pci_hotplug(acpihp.initialise())
+	// IOMMUs come before the first driver that does DMA: a unit that is on
+	// decides what every device behind it may reach.
+	dma.initialise()
+	$if linuxkpi_e1000e ? { linuxkpi.e1000e_initialise() }
+	// Polled whether or not a card was found: one can arrive later, in a
+	// slot, and with none the poll costs a test of a flag.
+	e1000.initialise()
+	rtl8169.initialise()
+	$if net_carrier_selftest ? { inet.carrier_selftest() }
+	sched.set_device_poll_callback(voidptr(poll_network))
+	pipe.initialise(voidptr(userland.signal_broken_pipe))
 	futex.initialise()
 	fs.initialise()
 
@@ -93,21 +128,39 @@ fn kmain_thread() {
 	fs.mount(vfs_root, '', '/proc', 'procfs') or {}
 	hypervisor.initialise()
 
-	// A machine booted from an installer image (vinix.disk=auto) keeps its
-	// system on a disk, so the disk drivers come up before the image is
-	// unpacked, and the image goes onto the disk rather than into RAM when
-	// there is one to take it. See sysdisk. IDE and SATA only: the NVMe
-	// driver is not fit for a release kernel yet.
+	// Bring up IDE, SATA and NVMe before selecting a root for the installer
+	// or installed system: most PCs keep their system disk on NVMe.
 	verified_root := verity.requested()
-	disk_requested := sysdisk.requested() || verified_root
+	// A device named to keep an image of memory on is a disk too.
+	image_named := hibernate.device_name().len != 0
+	disk_mode := sysdisk.mode()
+	disk_requested := disk_mode != .none || verified_root || image_named
 	mut outcome := sysdisk.Outcome.in_memory
 	if disk_requested {
 		ata.initialise()
 		ahci.initialise()
+		nvme.initialise()
+		// Here and nowhere later: the disks are up, and nothing on any of
+		// them has been mounted, replayed or written. If the device named
+		// for it holds an image of this machine, taken when it was last
+		// switched off, the kernel in it is gone back into and this call
+		// does not return. That kernel has its filesystems as they were;
+		// had this one mounted them first, it would wake to disks that had
+		// moved on without it. See hibernate/resume_amd64.v.
+		hibernate.resume_at_boot()
+		// Still here. If an image that could yet be gone back into is on a
+		// disk all the same -- on a device this boot was not told of, or
+		// one that could not be read or written -- the system's disk is not
+		// mounted: this kernel would change the filesystem the image holds
+		// in memory. It runs from memory instead, and says why. A verified
+		// root is only read, and is mounted regardless.
+		image_waiting := hibernate.look_for_images()
 		if verified_root {
 			verity.mount_root()
-		} else {
-			outcome = sysdisk.mount_or_install()
+		} else if !image_waiting {
+			outcome = sysdisk.mount_or_install(disk_mode)
+		} else if disk_mode == .installed {
+			panic('sysdisk: an outstanding hibernation image is preventing disk boot')
 		}
 	}
 	if !verified_root {
@@ -122,15 +175,35 @@ fn kmain_thread() {
 	// file on devtmpfs grows as one contiguous allocation.
 	fs.create(vfs_root, '/dev/shm', 0o1777 | stat.ifdir) or {}
 	fs.mount(vfs_root, '', '/dev/shm', 'tmpfs') or {}
+	// The mounted tmpfs root replaces the covered directory's permissions.
+	if mut shm := fs.get_node(vfs_root, '/dev/shm', true) {
+		shm.resource.stat.mode = stat.ifdir | 0o1777
+	}
 
 	// The CPU and memory-node topology, at the paths Linux userspace reads it
 	// from. Mounted after the initramfs has been unpacked so the mount point is
 	// not one of the directories that unpack creates.
 	fs.create(vfs_root, '/sys', 0o555 | stat.ifdir) or {}
 	fs.mount(vfs_root, '', '/sys', 'sysfs') or {}
+	// Devices and drivers so far, and every change from here on.
+	devcore.publish()
+	dma.publish()
+	syspower.publish()
+	fwload.publish()
+	// The idle states of this machine's CPUs, which they use from here on.
+	cpuidle.publish()
+	// And how fast they run.
+	cpufreq.publish()
+	// The processor's temperature sensors and energy counters, and the
+	// thermal zones other drivers registered before /sys was there.
+	thermal.publish()
 
 	streams.initialise()
 	random.initialise()
+	ntsync.initialise()
+	// Firmware-backed Wi-Fi probes after the initramfs and devtmpfs exist.
+	ath10k.initialise()
+	iwm.initialise()
 	procdev.initialise()
 	pty.initialise()
 	fbdev.initialise()
@@ -138,19 +211,36 @@ fn kmain_thread() {
 	console.initialise()
 	tty.initialise()
 	serial.initialise()
+	virtio_serial.initialise()
 	mouse.initialise()
+	// USB keyboards and pointers, where there is an xHCI controller: a PC
+	// need not have a PS/2 port. After the two above, which it reports into.
+	xhci.initialise()
 	hda.initialize()
 
 	$if !prod {
 		if !disk_requested {
 			ata.initialise()
 			ahci.initialise()
+			nvme.initialise()
 		}
-		nvme.initialise()
 	}
 
 	sched.new_kernel_thread(voidptr(maintenance_thread), unsafe { nil }, true)
 	sched.new_kernel_thread(voidptr(writeback_thread), unsafe { nil }, true)
+
+	// Firmware's events and the buttons they report. A power button asks init
+	// first, which the signal code -- above syspower -- does for it.
+	syspower.set_init_signal(userland.signal_init_if_handled)
+	syspower.start()
+	// The embedded controller's events, now that there are threads to take
+	// them; and before the devices whose methods read the controller.
+	acpiec.start()
+	// The batteries, charger, lid and buttons firmware describes.
+	acpipm.initialise()
+	// Its thermal zones and fans.
+	acpipm.initialise_thermal()
+	acpipm.initialise_backlight()
 
 	userland.start_program(false, vfs_root, '/sbin/init', ['/sbin/init'], [], '/dev/console',
 		'/dev/console', '/dev/console') or { panic('Could not start init process') }
@@ -168,6 +258,11 @@ fn kmain() {
 
 	// Initialize the memory allocator.
 	memory.pmm_init()
+	// Before anything allocates: the pages under 1 MiB that a processor
+	// starts on after a suspend to RAM are the first the allocator would
+	// hand out. The count is x86.wake's low_pages_wanted, which like every
+	// constant is not set until the runtime is.
+	memory.reserve_low_pages(8)
 
 	// Call Vinit to initialise the runtime
 	C._vinit(0, 0)
@@ -189,6 +284,11 @@ fn kmain() {
 	_ := stubs.toupper(0)
 
 	memory.vmm_init()
+	$if hv_memory_selftest ? {
+		hypervisor.memory_selftest()
+	}
+	// The real-mode entry a suspend to RAM comes back through, in its page.
+	wake.install()
 
 	// ACPI init
 	acpi.initialise()
@@ -196,6 +296,8 @@ fn kmain() {
 	acpisync.test_boot()
 
 	pci.initialise()
+	// What the scan found becomes devices for drivers to be offered.
+	devcore.enumerate_pci()
 
 	mut uacpi_status := uacpi.UACPIStatus.ok
 
@@ -203,6 +305,10 @@ fn kmain() {
 	if uacpi_status != uacpi.UACPIStatus.ok {
 		panic('uacpi_initialize(): ${C.uacpi_status_to_string(uacpi_status)}')
 	}
+
+	// An embedded controller that firmware describes in a table of its own
+	// is there for the tables about to be loaded to use.
+	acpiec.early()
 
 	uacpi_status = C.uacpi_namespace_load()
 	if uacpi_status != uacpi.UACPIStatus.ok {
@@ -219,6 +325,10 @@ fn kmain() {
 		panic('uacpi_namespace_initialize(): ${C.uacpi_status_to_string(uacpi_status)}')
 	}
 
+	// The embedded controller the namespace describes: from here on the
+	// methods that read a battery or a lid through it work.
+	acpiec.discover()
+
 	// The machine's memory topology, read after ACPI has located the tables that
 	// describe it and before smp hands out the logical CPU numbers its nodes are
 	// matched against.
@@ -228,6 +338,8 @@ fn kmain() {
 
 	// Every logical CPU now exists, so each can be told which node it sits on.
 	numa.attach_cpus()
+	// And room can be made for what each loses in a suspend to RAM.
+	wake.initialise()
 
 	time.initialise()
 

@@ -46,7 +46,7 @@ git apply --check /path/to/vinix-m1-ans-rw-root.patch
 git apply /path/to/vinix-m1-ans-rw-root.patch
 CC=clang SANITIZE=1 ./tests/apple-ans/run.sh
 CC=gcc ./tests/apple-ans/run.sh
-python3 tools/apple-ans/test_verify_reads.py
+tools/apple-ans/test-verify-reads
 make -C kernel ARCH=aarch64 CC=clang
 ```
 
@@ -97,12 +97,20 @@ The read-only root and persistent/writable data options may be combined, but
 their UUIDs must be **different**. The selected read-only root must contain a
 `/root` mountpoint when `vinix.persist` is also used.
 
+The [macOS installer](../installer/macos/README.md) can also prepare a writable
+VJFS root on its own new partition. Its **Vinix on SSD** entry uses
+`vinix.disk=apple-ssd` with `vinix.apple_ans=1` and the exact
+`vinix.ans_rw=PARTUUID=...` for that partition. A new partition carries an
+installer seed that allows first-boot formatting and a retry if it is
+interrupted. Vinix removes the seed durably before starting userspace. A
+subsequent boot requires the installed-system marker and a usable root.
+The installer adds an initramfs recovery entry to the same ESP.
+
 ## Preparing the persistent ext2 volume
 
 Create the filesystem from a trusted OS while the dedicated partition is
-unmounted. A 4 KiB block size gives writable files a limit of about 4 MiB (the
-desktop editor itself limits documents to 64 KiB). Disable metadata features
-that this deliberately small writer does not mutate:
+unmounted. Use the `large_file` feature for regular files of 2 GiB or more. Disable
+metadata features outside the writable driver's supported set:
 
 ```sh
 sudo mke2fs -t ext2 -b 4096 -I 256 \
@@ -115,11 +123,21 @@ Writable mounts accept clean revision-0/1 ext2 with 1/2/4 KiB blocks, FILETYPE,
 sparse-super/large-file read compatibility and optional extended attributes.
 They support regular-file create/read/write/truncate, sparse holes, directories,
 short inline symlinks, hard links, same-directory rename and unlink/rmdir.
-Cross-directory directory rename, indexed directories, files beyond direct plus
-single-indirect addressing, unlinking an open file, persistent chmod/chown/time
-updates and replacing a directory by rename are not supported. Operations whose
-on-disk semantics are implemented return explicit errors instead of becoming
-RAM-only namespace changes.
+Permission bits, owners and times (in whole seconds) are stored, and the names
+of one file share them. Regular files support direct, single-, double- and
+triple-indirect blocks. The block tree and `large_file` feature bound logical
+size. The inode's sector count bounds allocated space. The driver rejects
+cross-directory directory rename, indexed directories, unlinking an open
+file and replacing a directory by rename.
+Reading a file does not change its access time. The last name of a file can stay
+busy for some seconds after another of its names was removed.
+
+Kernels before November 30, 2026 stored no permission bits, owner or times: what
+they made is on the disk as root's, with mode 000 and dated 1970. After a restart its
+user could not open it, and within a session a file became so with its first write.
+A later kernel gives such files and directories mode 600 and 700 when it mounts the
+volume, and `vinix-account init` gives what is in a home back to its user at every
+boot, which stores both. Execute permission was not recorded and is not restored.
 
 The superblock is marked dirty immediately before VFS publication and clean
 only during Vinix's orderly PID-1 reboot/poweroff path. After a reset, crash or
@@ -249,18 +267,19 @@ device, regular file or symlink cannot be truncated.
 On a known-working OS, with the selected partition **unmounted and unchanged**:
 
 ```sh
-python3 tools/apple-ans/verify_reads.py record /path/to/reference-partition ans-reference.json \
+tools/apple-ans/verify-reads record /path/to/reference-partition ans-reference.json \
     --label 'Known-working OS; unmounted dedicated ext2 test partition' \
     --range 0:1048576 --range 1048577:65536
 ```
 
 Choose additional disjoint ranges near the middle and end using that
-partition's known geometry. Copy the manifest and utility into your bootstrap
-userland. With Python 3 available under Vinix, target the same partition view
-(offsets are relative to the partition, not the namespace):
+partition's known geometry. Build `tools/apple-ans/verify-reads.v` as a native
+executable for your guest's architecture and bootstrap userland, then copy that
+executable and the manifest into it. Target the same partition view (offsets
+are relative to the partition, not the namespace):
 
 ```sh
-python3 tools/apple-ans/verify_reads.py check /dev/ans0n1pN ans-reference.json --passes 3
+./verify-reads check /dev/ans0n1pN ans-reference.json --passes 3
 ```
 
 The utility reports a **reference comparison**, not independent proof that a

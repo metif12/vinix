@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+
 module androidhost
 
 import hash.crc32
@@ -213,7 +216,12 @@ fn (z ProbeZip) read_name(name string) ![]u8 {
 	mut selected := -1
 	for i, entry in z.entries { if entry.name == name { selected = i } }
 	if selected < 0 { return error('Missing ZIP entry ' + name) }
-	entry := z.entries[selected]
+	return z.read_index(selected)!
+}
+
+fn (z ProbeZip) read_index(index int) ![]u8 {
+	if index < 0 || index >= z.entries.len { return error('Missing ZIP entry index') }
+	entry := z.entries[index]
 	if !zip_bounds(z.bytes, entry.offset, 30) { return zip_error('Truncated file header') }
 	offset := int(entry.offset)
 	if elf_u32(z.bytes, offset) != 0x04034b50 {
@@ -228,7 +236,7 @@ fn (z ProbeZip) read_name(name string) ![]u8 {
 		8 { zip_inflate(compressed, entry.size)! }
 		else { return error('Unsupported ZIP compression method') }
 	}
-	if crc32.sum(data) != entry.checksum { return zip_error("Bad CRC-32 for file '${name}'") }
+	if crc32.sum(data) != entry.checksum { return zip_error("Bad CRC-32 for file '${entry.name}'") }
 	return data
 }
 
@@ -329,7 +337,7 @@ fn make_probe_zip(items []ProbePayload) ![]u8 {
 fn write_probe_bytes(mut stream os.File, bytes []u8) ! {
 	mut position := 0
 	for position < bytes.len {
-		n := C.write(i32(stream.fd), unsafe { &u8(bytes.data) + position }, usize(bytes.len - position))
+		n := C.write(i32(stream.fd), unsafe { &u8(bytes.data) + position }, uint(bytes.len - position))
 		if n < 0 {
 			if C.errno == C.EINTR { continue }
 			return file_error('')
@@ -405,7 +413,7 @@ fn (mut a ProbeAppend) publish(item ?ProbePayload) ! {
 	if C.lseek(i32(a.stream.fd), i64(z.start), C.SEEK_SET) < 0 { return file_error('') }
 	mut position := z.start
 	for position < output.len {
-		n := C.write(i32(a.stream.fd), unsafe { &u8(output.data) + position }, usize(output.len - position))
+		n := C.write(i32(a.stream.fd), unsafe { &u8(output.data) + position }, uint(output.len - position))
 		if n < 0 {
 			if C.errno == C.EINTR { continue }
 			return file_error('')

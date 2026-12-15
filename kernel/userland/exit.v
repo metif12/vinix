@@ -16,9 +16,19 @@ import katomic
 import memory.mmap
 import posixtimer
 import proc
+import parentfixture
 import sched
 import term
 import time
+
+struct FaultFrame {
+	pc u64
+	sp u64
+	fp u64
+	registers voidptr
+	code i32
+	address u64
+}
 
 // exit(2): terminate the calling thread only. The process goes away with its
 // last thread.
@@ -35,6 +45,18 @@ pub fn syscall_exit_group(_ voidptr, status int) {
 
 @[noreturn]
 fn thread_exit(status int, group bool) {
+	thread_exit_status(encode_exit_status(status), group)
+}
+
+// Seccomp strict mode and KILL_THREAD terminate only the triggering task.
+// If it is the last task, wait(2) must still report a death by signal.
+@[noreturn]
+pub fn exit_thread_with_fatal_signal(signal u8) {
+	thread_exit_status(encode_fatal_signal(signal), false)
+}
+
+@[noreturn]
+fn thread_exit_status(outcome int, group bool) {
 	mut current_thread := proc.current_thread()
 	mut current_process := current_thread.process
 
@@ -44,6 +66,13 @@ fn thread_exit(status int, group bool) {
 	if !proc.claim_thread_exit(current_thread) {
 		sched.park_stopped_thread()
 	}
+	// Once removed from the thread list, this thread may outlive a sibling's
+	// teardown and the parent's wait. Keep its Process until the final bill
+	// and namespace-dependent tid release, then detach before giving it back.
+	proc.pin_process(current_process)
+	if group {
+		exit_process(mut current_process, mut current_thread, outcome, false, FaultFrame{})
+	}
 
 	// Hand back whatever this thread still owns while its address space is
 	// mapped: robust futexes it holds, and the tid word pthread_join waits on.
@@ -51,16 +80,21 @@ fn thread_exit(status int, group bool) {
 	clear_child_tid(mut current_thread)
 	fs.release_thread_fs(mut current_thread)
 
+	// List removal lets the last sibling retire this map. Switch first so
+	// preemption after removal can never save or reload its freed root.
+	kernel_pagemap.switch_to()
 	if !group && !leave_process(mut current_process, current_thread) {
 		proc.free_tid(current_thread.tid)
 		event.trigger(mut &current_thread.exited, false)
-		// Off the process's page tables before the thread goes: a sibling's
-		// exit may free them while this CPU is still on its way out.
-		kernel_pagemap.switch_to()
+		proc.charge_cpu_time(mut current_thread, proc.cpu_time_now_ns())
+		proc.detach_exiting_thread(mut current_thread, kernel_process)
+		proc.begin_cpu_time(mut current_thread, proc.cpu_time_now_ns())
+		proc.cpu_enter_kernel()
+		proc.unpin_process(current_process)
 		sched.dequeue_and_die()
 	}
 
-	exit_process(mut current_process, mut current_thread, encode_exit_status(status))
+	exit_process(mut current_process, mut current_thread, outcome, true, FaultFrame{})
 }
 
 // OpenBSD kills a process that breaks a pledge(2) promise with SIGABRT,
@@ -76,18 +110,27 @@ pub fn exit_on_pledge_violation() {
 // a death by signal rather than an exit code, and the kernel keeps running.
 @[noreturn]
 pub fn exit_with_fatal_signal(signal u8) {
+	exit_signal(signal, FaultFrame{})
+}
+
+// The registers identify the originating userspace instruction and stack,
+// either from an exception or from seccomp rejecting a system call fatally.
+@[noreturn]
+pub fn exit_with_user_fault(signal u8, pc u64, sp u64, fp u64) {
+	exit_signal(signal, FaultFrame{pc: pc, sp: sp, fp: fp})
+}
+
+@[noreturn]
+fn exit_signal(signal u8, fault FaultFrame) {
 	mut current_thread := proc.current_thread()
 	mut current_process := current_thread.process
 
 	if !proc.claim_thread_exit(current_thread) {
 		sched.park_stopped_thread()
 	}
+	proc.pin_process(current_process)
 
-	release_robust_list(mut current_thread)
-	clear_child_tid(mut current_thread)
-	fs.release_thread_fs(mut current_thread)
-
-	exit_process(mut current_process, mut current_thread, encode_fatal_signal(signal))
+	exit_process(mut current_process, mut current_thread, encode_fatal_signal(signal), false, fault)
 }
 
 // Drop the calling thread from its process, reporting whether it was the last
@@ -122,6 +165,9 @@ fn claim_teardown(mut process proc.Process, mut orphan_change proc.OrphanChange)
 	}
 	proc.prepare_job_orphan_change_locked(mut orphan_change, process, 0)
 	process.exiting = true
+	process.job_lock.acquire()
+	reset_trace_stop_locked(mut process, true)
+	process.job_lock.release()
 	process.exec_transition = false
 	process.exec_pending_signals = 0
 	process.exec_signal_thread = unsafe { nil }
@@ -142,21 +188,56 @@ fn abort_exec(mut process proc.Process, mut old_thread proc.Thread) {
 }
 
 @[noreturn]
-fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread, status int) {
+fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread, status int, thread_released bool,
+	fault FaultFrame) {
+	// Both entry paths transfer their Process pin here. Every terminal branch
+	// detaches the Thread's pointer before releasing that pin.
 	// The descriptor belongs to this owned Thread frame across teardown. A
 	// fixed alloca avoids V promotion and carries no child/adopter pointers.
 	mut orphan_change := unsafe { &proc.OrphanChange(C.__builtin_alloca(sizeof(proc.OrphanChange))) }
 	unsafe { *orphan_change = proc.OrphanChange{} }
 	if !claim_teardown(mut current_process, mut orphan_change) {
+		if !thread_released {
+			release_robust_list(mut current_thread)
+			clear_child_tid(mut current_thread)
+			fs.release_thread_fs(mut current_thread)
+		}
 		// Somebody else got here first. Step out of the thread list before
 		// dying so the thread doing the teardown never has to reach us.
+		kernel_pagemap.switch_to()
 		leave_process(mut current_process, current_thread)
 		proc.free_tid(current_thread.tid)
+		proc.charge_cpu_time(mut current_thread, proc.cpu_time_now_ns())
+		proc.detach_exiting_thread(mut current_thread, kernel_process)
+		proc.begin_cpu_time(mut current_thread, proc.cpu_time_now_ns())
+		proc.cpu_enter_kernel()
+		proc.unpin_process(current_process)
 		sched.dequeue_and_die()
 	}
 
 	// Get every other thread off the CPUs before the address space goes away.
 	kill_sibling_threads(mut current_process, current_thread)
+	// The teardown owner still owns the original map. Store only validated
+	// executable addresses and never fault a stack page in for this report.
+	crash_stack := if fault.pc != 0 && proc.dumpability(current_process) == 1
+		&& current_process.pagemap != unsafe { nil } {
+		frames, count := mmap.sample_user_stack(current_process.pagemap, fault.sp, fault.fp, fault.pc)
+		proc.CrashStack{count: u32(count), frames: frames}
+	} else {
+		proc.CrashStack{}
+	}
+	wait_status := if dump_fault_registers(current_process, current_thread, fault, u8(status & 0x7f)) {
+		status | wait_core_dumped
+	} else { status }
+	// clear_child_tid can be musl's shared thread-list lock. Claim the process
+	// and retire siblings before releasing it: a creator killed at clone return
+	// has not yet linked its new child, which must never unlink itself in libc.
+	if !thread_released {
+		release_robust_list(mut current_thread)
+		clear_child_tid(mut current_thread)
+		fs.release_thread_fs(mut current_thread)
+	}
+	sched.remove_itimer_real(mut current_process)
 	proc.notify_session_exit(current_process)
 	posixtimer.remove_process_timers(current_process)
 	release_process_segments(mut current_process)
@@ -171,7 +252,7 @@ fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread
 	// carrying kernel_process; the final dequeue must not bill it there.
 	proc.charge_cpu_time(mut current_thread, proc.cpu_time_now_ns())
 	kernel_pagemap.switch_to()
-	current_thread.process = kernel_process
+	proc.detach_exiting_thread(mut current_thread, kernel_process)
 	proc.begin_cpu_time(mut current_thread, proc.cpu_time_now_ns())
 	proc.cpu_enter_kernel()
 	// Detached under the process table lock, which cgroup memory accounting
@@ -181,6 +262,7 @@ fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread
 	proc.preserve_peak_rss(current_process, old_pagemap)
 	proc.forget_cgroup_memory_locked(mut current_process)
 	current_process.pagemap = unsafe { nil }
+	proc.set_executable_fs(mut current_process, unsafe { nil }, unsafe { nil })
 	proc.unlock_table()
 
 	for i := 0; i < current_process.fds.len; i++ {
@@ -216,15 +298,27 @@ fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread
 		}
 	}
 
-	mut adopter := find_reaper(current_process)
+	// claim_teardown uses this same lock. Keep selection and publication
+	// together: a pin alone does not prevent the adopter detaching its list.
+	$if parent_publication_fixture ? {
+		$if parent_adopt_old ? {} $else { parentfixture.pause(2, current_process.pid) }
+	}
+	proc.lock_table()
+	mut adopter := find_reaper_locked(current_process)
+	if adopter != unsafe { nil } { proc.pin_process(adopter) }
+	$if parent_publication_fixture ? {
+		$if parent_adopt_old ? {
+			proc.unlock_table()
+			parentfixture.pause(2, current_process.pid)
+			proc.lock_table()
+		}
+	}
 	if adopter != unsafe { nil } && voidptr(adopter) != voidptr(current_process) {
 		mut adopted_zombie := false
 		// Parent identity belongs to the process-table snapshot contract. Publish
 		// it before taking the new child-list lock, preserving table/list ordering.
-		proc.lock_table()
 		for mut child_proc in orphans { child_proc.ppid = adopter.pid }
 		proc.filter_job_orphan_change_locked(mut orphan_change)
-		proc.unlock_table()
 		adopter.children_lock.acquire()
 		for mut child_proc in orphans {
 			adopter.children << child_proc
@@ -233,19 +327,20 @@ fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread
 			}
 		}
 		adopter.children_lock.release()
+		proc.unlock_table()
 		// A child that had already died is the adopter's to reap now; tell it,
 		// as the dead child's own SIGCHLD went to a parent that is gone.
 		if adopted_zombie {
 			notify_process(adopter)
 		}
 	} else {
-		proc.lock_table()
 		proc.filter_job_orphan_change_locked(mut orphan_change)
 		proc.unlock_table()
 	}
 	if adopter != unsafe { nil } { proc.unpin_process(adopter) }
 	proc.dispatch_job_orphan_change(mut orphan_change)
 	for mut child_proc in orphans {
+		release_traced_child(mut child_proc, current_process.accounting_id)
 		if child_proc.pdeathsig > 0 && !child_proc.exiting {
 			signal_process(mut child_proc, child_proc.pdeathsig)
 		}
@@ -256,7 +351,9 @@ fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread
 	proc.save_pidfd_exit_identity(mut current_process)
 	fs.release_process_namespaces(mut current_process)
 
-	mmap.delete_pagemap(mut old_pagemap) or {}
+	mmap.delete_pagemap_for_exit(mut old_pagemap, current_process.pid) or {}
+	proc.release_workload(mut current_process)
+	complete_vfork(mut current_process)
 	oom_victim_gone(current_process)
 
 	// The Thread structs are about to be recycled, so nothing may reach them
@@ -270,18 +367,20 @@ fn exit_process(mut current_process proc.Process, mut current_thread proc.Thread
 	// Publishing exit state permits an unrelated waiting CPU to reap us.
 	// Retain the Process until its final event and parent notification finish.
 	publish_ref := proc.pin_process_at(current_process.pid)
-	katomic.store(mut &current_process.status, status)
+	proc.record_activity_exit(current_process, wait_status, unsafe { &crash_stack })
+	katomic.store(mut &current_process.status, wait_status)
 	current_process.job_lock.acquire()
 	current_process.wait_exit_ready = true
 	current_process.wait_stop_epoch = 0
 	current_process.wait_continue_epoch = 0
 	current_process.job_lock.release()
-	proc.publish_pidfd_exit(mut current_process, status)
+	proc.publish_pidfd_exit(mut current_process, wait_status)
 	// Wakes a parent blocked in wait4()/waitid()...
 	event.trigger(mut &current_process.event, false)
 	// ...and tells one that is not waiting yet, which is how a daemon reaps.
 	notify_parent(current_process)
 	if publish_ref != unsafe { nil } { proc.unpin_process(publish_ref) }
+	proc.unpin_process(current_process)
 
 	sched.dequeue_and_die()
 }
@@ -291,8 +390,8 @@ fn encode_exit_status(status int) int {
 	return (status & 0xff) << 8
 }
 
-// ...and a death by signal with the signal number in bits 0..6, which is what
-// WIFSIGNALED/WTERMSIG read. Bit 7 stays clear: there is no core dump.
+// A death by signal has the signal number in bits 0..6. The teardown owner
+// sets bit 7 only after successfully writing an eligible core.
 fn encode_fatal_signal(signal u8) int {
 	return int(signal) & 0x7f
 }
@@ -351,12 +450,12 @@ fn kill_sibling_threads(mut current_process proc.Process, current_thread &proc.T
 	for t in current_process.threads {
 		if voidptr(t) != voidptr(current_thread) {
 			proc.pin_thread(t)
+			katomic.store(mut unsafe { &t.must_exit }, true)
 			others << t
 		}
 	}
 	current_process.threads_lock.release()
 	for mut other in others {
-		katomic.store(mut &other.must_exit, true)
 		sched.enqueue_thread(other, true)
 		proc.unpin_thread(other)
 	}
@@ -400,10 +499,12 @@ fn kill_sibling_threads(mut current_process proc.Process, current_thread &proc.T
 			proc.unpin_thread(victim)
 			continue
 		}
-		if victim.syscall_nr != -1 || thread_in_kernel(victim) {
+		if katomic.load(&victim.not_started) || victim.syscall_nr != -1 || thread_in_kernel(victim) {
 			// The syscall or page fault owns kernel references and locks. Let it
 			// resume and leave through the ordinary must_exit path before the
 			// process tears down what it is using.
+			// An unpublished clone is also owned by its creating syscall; its
+			// creator must finish TID setup/publication before it can be retired.
 			sched.enqueue_thread(victim, true)
 			wait_for_thread_to_leave(mut current_process, victim)
 			proc.unpin_thread(victim)
@@ -417,6 +518,10 @@ fn kill_sibling_threads(mut current_process proc.Process, current_thread &proc.T
 			continue
 		}
 		stop_claimed_thread(mut victim)
+		// A forcibly stopped task retains its Thread for possible event pins;
+		// it will execute no more syscalls. Release its filter head now rather
+		// than retaining the immutable chain with that diagnostic corpse.
+		proc.seccomp_release(mut victim)
 		proc.unpin_thread(victim)
 	}
 
@@ -452,17 +557,17 @@ fn wait_for_thread_to_leave(mut process proc.Process, t &proc.Thread) {
 	}
 }
 
-// Returns an owned Process pin for the caller to release.
+// Returns a borrowed Process under the caller's process-table lock.
 // Who adopts the children of `process`: its closest living ancestor that set
 // PR_SET_CHILD_SUBREAPER, or the init of its pid namespace -- a container's,
 // which is what lets tini reap the zombies inside it -- or PID 1.
-fn find_reaper(process &proc.Process) &proc.Process {
+fn find_reaper_locked(process &proc.Process) &proc.Process {
 	mut ppid := process.ppid
 	for _ in 0 .. proc.max_pid {
 		if ppid <= 1 || ppid >= proc.max_pid {
 			break
 		}
-		ancestor := proc.pin_process_at(ppid)
+		ancestor := proc.process_at(ppid)
 		if ancestor == unsafe { nil } {
 			break
 		}
@@ -470,21 +575,19 @@ fn find_reaper(process &proc.Process) &proc.Process {
 			return ancestor
 		}
 		ppid = ancestor.ppid
-		proc.unpin_process(ancestor)
 	}
 	pid_ns := process.numbered_in
 	if proc.numbers_own(pid_ns) && pid_ns.init_pid != process.pid && pid_ns.init_pid > 0
 		&& pid_ns.init_pid < proc.max_pid {
-		namespace_init := proc.pin_process_at(pid_ns.init_pid)
+		namespace_init := proc.process_at(pid_ns.init_pid)
 		if namespace_init != unsafe { nil } && !namespace_init.exiting {
 			return namespace_init
 		}
-		if namespace_init != unsafe { nil } { proc.unpin_process(namespace_init) }
 	}
 	if process.pid == 1 {
 		return unsafe { nil }
 	}
-	return proc.pin_process_at(1)
+	return proc.process_at(1)
 }
 
 fn notify_process(parent &proc.Process) {

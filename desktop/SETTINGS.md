@@ -3,16 +3,20 @@
 ## Saved desktop preferences
 
 All desktop preferences use **one file**, `/root/.vinix-desktop-settings`:
-window-button side, taskbar grouping, taskbar clock format, seconds, date and
-weekday, theme, system language, wallpaper colour and image, keyboard layouts,
-and scale. It is a versioned, human-readable snapshot, for example:
+window-button side, taskbar grouping and optional buttons, taskbar clock format,
+seconds, date and weekday, theme, system language, wallpaper colour and image, keyboard layouts,
+the idle timeouts, lid action and power profile, pointer speed, and scale. It is a versioned,
+human-readable snapshot, for example:
 
 ```ini
 version=1
 scale=2
 button_side=left
 taskbar_mode=combined
+taskbar_show_overview=false
+taskbar_show_workspaces=false
 theme=macos
+glass_color=0
 language=ru
 clock_24_hour=false
 clock_show_seconds=false
@@ -22,10 +26,18 @@ wallpaper_color=4
 wallpaper_image=2
 keyboard_layouts=us,ru
 keyboard_layout=ru
+display_off_after=never
+sleep_after=never
+lid_action=suspend
+power_profile=auto
+pointer_speed=100
+renderer=auto
 ```
 
 `scale` is `auto`, `1` (100%) or `2` (200%). The other choices are `right`/`left`,
-`standard`/`combined` and `default`/`macos`. `language` is `en` (the default),
+`standard`/`combined` and `default`/`macos`/`windows7`/`windowsxp`. `glass_color` is the
+zero-based index of one of the sixteen Windows 7 glass colours, from Sky (0)
+to Frost (15); it is kept whichever theme is worn. `language` is `en` (the default),
 `ru` or `es`; see [the system language](#system-language) below. Clock choices are `true`/`false`;
 all four default to `true`, preserving the historical 24-hour clock with
 seconds, date and weekday when an older version-1 snapshot omits the new keys.
@@ -36,6 +48,14 @@ enabled input sources in Settings' order, using `us`, `ru`, `es`, `fr`, `de`
 and `pt`, and `keyboard_layout` is the one typing uses; it must be among them.
 A record with only `keyboard_layout` enables that layout beside `us`, and one
 with only `keyboard_layouts` types with the first listed. Both default to `us`.
+`display_off_after` and `sleep_after` are `never` (the default for both) or
+one of `1`, `2`, `5`, `10`, `15`, `30` and `60` minutes; when both are times
+the display's may not be the later. `lid_action` is `suspend` (the default) or
+`ignore`, and `power_profile` is `auto` (the default), `performance`,
+`balanced` or `power_saver`. See [Power](#power). `pointer_speed` is one of
+`50`, `75`, `100` (the default), `150`, `200`, `300` and `400`; see
+[Mouse & trackpad](#mouse--trackpad). `renderer` is `auto`, `gfx`, `mesa` or
+`software`. See [Graphics](#graphics).
 
 The compositor loads the snapshot before allocating its canvas or launching
 applications. After accepting Settings changes and applying any scale change,
@@ -86,7 +106,10 @@ launch. Continue to shut down writable ext2 guests cleanly.
 
 Brightness and Wi-Fi controls operate on devices; their live/pending readbacks,
 scan results and battery measurements are not desktop preferences and are not
-serialized or replayed at startup.
+serialized or replayed at startup. The lid action and the power profile are
+the exception: the kernel holds them only while it runs, so the choice made in
+Settings is saved and written back as the desktop starts, where it differs
+from what the kernel then says and the kernel would take it.
 
 To verify in QEMU, change each appearance option, switch the clock to 12-hour
 time without seconds, hide the date or weekday, choose a wallpaper and switch
@@ -95,6 +118,22 @@ and relaunch with the same volume. All choices should be restored. Change only
 the theme, clock or wallpaper and repeat to verify the scale and other values
 survive. Also check 100%, resetting the file, and migration from a legacy `2\n`
 record.
+
+## Taskbar controls
+
+The **Taskbar** category contains window grouping and two checkboxes,
+**Window Overview button** and **Workspace buttons**. Both default to unchecked,
+including when an older preferences file omits the keys. Hiding them gives
+their space back to the window buttons. **Super+Ctrl+Up** still opens Window
+Overview, and **Super+1..4** still switches workspaces.
+
+The choices use `taskbar_show_overview` and `taskbar_show_workspaces` in the
+saved snapshot, each `true` or `false`. They take effect immediately and
+persist across restarts. Settings offers them when the running compositor
+supports them; older application replies preserve the current choices.
+
+Run the focused native checks with
+`v run desktop/tools/test-cursor-rendering.v taskbar_visibility settings_persistence`.
 
 ## Date & Time
 
@@ -105,7 +144,7 @@ calendar date and abbreviated weekday, so it can show `Thu 1 Jan`, `1 Jan`,
 `Thu`, or nothing. These settings affect the taskbar clock only; the standalone
 Clock application keeps its own full clock presentation.
 
-All four choices take effect immediately. The Settings pane is built with ui2
+All four choices take effect immediately. The Settings pane is built with ui
 labels and buttons, and the Settings process returns the changed preference
 state over the desktop application protocol. The compositor invalidates its
 cached taskbar clock text and the next frame uses the new format. The choices
@@ -179,26 +218,64 @@ swapped. And because Option and Alt are the same byte, Option chords that a
 layout gives a character no longer reach applications as Meta (Alt-q, for
 example, types `@` in German).
 
+## Mouse & trackpad
+
+**Pointer speed** is how far the pointer moves for the same motion of a
+trackpad or mouse: 50%, 75%, 100% (the default), 150%, 200%, 300% or 400%.
+The kernel applies it where relative motion is added up into the position
+`/dev/pointer` reports, so the pointer still reaches every edge of the screen
+at any speed: the Apple SPI touchpad (whose gains of 8 for a finger and 32 for
+its boot-mouse reports it scales), PS/2 and USB mice and touchpads on x86-64,
+and VirtIO and USB relative mice on AArch64. A slow speed keeps the fraction it
+has not yet moved, so slow motion is not lost. Absolute pointers are not
+changed: the tablet QEMU gives a virtual machine follows the host's own
+pointer, and the host's setting is the one that counts there.
+
+`/dev/pointer` takes two ioctls, on both architectures, whose argument is the
+value itself rather than a pointer to it: `0x56500001` sets the speed (25 to
+400 percent, anything else is `EINVAL`) and `0x56500002` returns it. The speed
+belongs to the machine, not to the descriptor. The kernel forgets it when it
+stops, so the desktop sets the saved speed again as it starts, where it
+differs. Settings sets it the moment a speed is chosen and shows and saves what
+the kernel then reports. A kernel without the ioctls has no speed to offer, and
+the pane says so; a desktop older than the Settings beside it cannot save the
+speed, and the pane asks for the desktop to be restarted. The speed travels in
+the application protocol above the performance profile, in the same field, so
+an older peer still reads its profile and its answers leave the speed alone.
+
+`pointer_client.v` asks the kernel, `settings_pointer.v` draws the pane, and
+`tools/tests/pointer_speed_test.v` checks the preference, the protocol field,
+the requests sent to `/dev/pointer` and the pane against a stand-in kernel.
+
 ## Wi-Fi
 
 Select **Wi-Fi** to inspect `/dev/wlan0`. After the experimental Apple Wi-Fi
 driver has been enabled with the exact kernel argument `vinix.apple_wifi=1` and
 matching BCM4378 firmware has been loaded, Settings can turn the firmware radio
-on or off, start an asynchronous scan, and list the networks found. Results are
-shown strongest first with security, channel and RSSI. **Refresh** rereads the
+on or off and scan for networks. Results are shown strongest first with security,
+channel and RSSI. Select **Connect** beside a network and enter its Wi-Fi password
+if prompted. The password is masked and is cleared when submitted or cancelled.
+The status follows authentication. After the link comes up, the driver attaches
+it to the system IP stack and requests a DHCP lease. **Refresh** rereads the
 driver without starting a scan.
+
+On M1 with BCM4378, a successful connection replaces the last saved network
+for your account. With a persistent home, the desktop tries to reconnect to
+that network when you sign in after reboot. Run `wifi-ctl forget` to clear
+the saved connection.
+
+BCM4378 and Apple N1 require a secured network. QCA9377 also supports open
+networks. To switch networks on BCM4378, turn Wi-Fi off and on, then scan again.
 
 The normal `desktop` deployment enables Wi-Fi without the other optional Apple
 drivers; `desktop-drivers` enables them all. The desktop image includes
 `wifi-ctl`.
 
-Firmware is not included, but a package created with `tools/m1-wifi/package.py`
+Firmware is not included, but a package created with `tools/m1-wifi/package`
 can be staged and loaded before the desktop starts by building with
 `--wifi-bundle=/path/to/wifi-bundle` (or the `VINIX_WIFI_BUNDLE` environment
-variable). Firmware packaging/manual loading and WPA2 credential entry remain
-in `wifi-ctl`; selecting a network in Settings does not join it. The
-device currently provides raw Ethernet rather than IPv4/IPv6 sockets, so a
-successful association is not yet ordinary Internet connectivity. See
+variable). `wifi-ctl` still handles manual firmware loading and command-line
+connections. See
 [`../tests/m1-wifi/README.md`](../tests/m1-wifi/README.md) for bring-up and
 hardware limitations.
 
@@ -244,19 +321,20 @@ refreshes at most once per second using the desktop's clock repaint.
 
 The percentage is a linear position in the device's advertised writable nit
 range: 0% selects `min_nits`, 100% selects `max_nits`. **0% does not turn off the
-panel.** No M1 panel maximum is hardcoded, and there is no software-dimming
-fallback. The requested and actual nit values are displayed separately;
-`pending=1` is shown as pending, not as proof the display changed. An unknown
+panel.** The driver can advertise a lower writable limit when panel firmware
+rejects the maximum listed in the device tree. The requested and actual nit
+values are displayed separately, and `pending=1` marks a queued update. An unknown
 level is not silently replaced by a default: the bar can select an explicit
 level, but relative +/- controls remain disabled until a level is known.
 
 ### Current hardware limitation
 
-The real t8103 internal-panel backend is opt-in with `vinix.apple_dcp=1` (or the
-deployment script's `--apple-dcp` switch). After its RTKit/IOMFB handshake,
-Vinix creates `/dev/apple-panel-bl` and Settings enables these controls. Without
-that option, on unsupported firmware/topology, or after a transport fault,
-Settings shows **Brightness driver not available** with disabled controls. See
+The standard M1 EFI desktop profiles set `vinix.apple_dcp=1` for the built-in
+display on a base M1 (t8103). Limine offers **Vinix without Apple DCP** as a
+recovery entry if the panel goes blank during boot.
+After a successful RTKit/IOMFB handshake Vinix creates `/dev/apple-panel-bl`
+and enables the brightness controls. Settings shows **Brightness control is
+unavailable** when the device is absent. See
 [`../tools/apple-backlight/README.md`](../tools/apple-backlight/README.md) for
 the hardware scope and diagnostic boot messages.
 
@@ -267,14 +345,145 @@ write. Every action rereads status and bounds, including when an old hit target
 was clicked after device loss. Writes are one whole decimal nit command; a
 positive short write is an error and its suffix is never retried as a command.
 
+## Graphics
+
+**What draws the desktop** offers four choices, saved as `renderer`:
+
+| Choice | `renderer=` | What draws |
+| --- | --- | --- |
+| Automatic | `auto` | The first of the three below that works. |
+| Vinix gfx | `gfx` | gfx on the GPU, with no Mesa: the M1's G13 for now. |
+| Mesa (OpenGL ES) | `mesa` | gfx through Mesa's driver for the GPU. |
+| Software | `software` | The CPU. |
+
+The page also says what draws now and on which device, and why when that is not
+what was chosen. A choice applies at once, except Mesa: it is another executable,
+`/usr/bin/vinix-desktop-mesa`, so the page offers to restart the desktop, which
+closes the open windows. Mesa cannot be chosen where that executable is not
+installed; images built with `--with-asahi-gpu` have it.
+
+A GPU draws a test picture first, and the desktop compares every pixel of it with
+what the CPU draws. One that gets it wrong, reports an error or does not answer in
+two seconds is not used. One that fails later hands the screen back to the CPU,
+and the page shows what it reported. While a GPU is started, and until it has
+drawn three frames, its name is in `.vinix-renderer-starting` in the home
+directory, so a machine that stops there does not try the same again at its next
+start; choosing it again in Settings does. Automatic leaves the GPU alone when that
+file cannot be written. The login screen and first-run setup are always drawn by
+the CPU.
+
+The desktop publishes its state for this page in
+`/run/user/<uid>/vinix-desktop-renderer` (`/run/vinix-desktop-renderer` for root).
+`VINIX_GFX=cpu`, `agx`, `mesa` or `record` in the desktop's environment overrides
+the choice. `tools/tests/renderer_test.v` checks the choice, the page, and that a
+scene recorded for a GPU has the pixels it has drawn at once.
+
+## Power
+
+Select **Power**, between Battery and Keyboard, for what the machine does when
+nobody is using it, when its lid is closed, and how hard its CPUs work.
+
+### Idle timeouts
+
+**Turn display off after** and **Sleep after** are each Never or 1, 2, 5, 10,
+15, 30 or 60 minutes. When both are times the display's is never the later:
+choosing a sleep sooner than the display turns off brings the display forward
+to it, and choosing a display timeout longer than the sleep pushes the sleep
+back.
+
+**Both are Never until somebody chooses a time**, on a new profile and for a
+settings file from before these keys. The compositor's display-off path has
+only been run in host tests, never in a virtual machine or on a machine, and a
+default that can leave a user in front of a black screen is not turned on
+until it has been. The setting works for whoever chooses a time.
+
+The compositor counts from the last key press, pointer movement, button or
+scroll. The pointer device answers every read with where the pointer is, so
+only a packet that says something new counts.
+
+A display that is **off** is one black frame, after which nothing is composed
+or presented; applications go on running. Where the panel's backlight can be
+set (`/dev/apple-panel-bl`), it is taken to its minimum and the exact level in
+nits is put back afterwards. Any input turns the display on and repaints the
+whole screen, and that input is swallowed: it is not also typed, or clicked on
+whatever was under the pointer, and a press is swallowed through its release.
+
+**Sleep** is the same request as Sleep in the Start menu: `mem` written to
+`/sys/power/state`, which returns when the machine is awake again. The
+compositor turns the display off first, as above. For a sleep the kernel
+itself paints the screen black and brings its picture back on waking, but
+only where the screen is the boot framebuffer, as on a PC with no display
+driver and in a virtual machine. A panel with a driver of its own, Apple's
+through DCP, it does not reach, and there the compositor's black frame and
+dimmed backlight are all that goes dark. The session is not ended. On the way
+back the display comes on, the screen is repainted, the clock and the battery
+are read again, and whatever was typed or clicked to wake the machine is
+dropped. If the kernel refuses, the display comes back, a notice says so for a
+few seconds, nothing else changes, and the timer does not ask again until
+there has been input.
+**Sleep after** is disabled, with a line saying why, on a kernel whose
+`/sys/power/state` does not offer `mem`.
+
+Limits:
+
+- **Nothing can ask for the display to stay on.** There is no inhibit
+  interface, so a film watched without touching the machine is turned off
+  like anything else, and so is a game played on a controller the compositor
+  does not read. The one exception is the compositor's own screen recording,
+  which counts as use while it runs.
+- **Off is not powered off.** The panel shows black; its backlight is at its
+  minimum where it can be set and untouched where it cannot, which is every
+  machine but an M1 with the DCP backlight enabled. 0% is the panel's
+  advertised minimum, not dark.
+- **There is no lock.** A display that comes back on, and a machine that
+  wakes, show the session as it was left.
+- A silence of more than ten seconds between two passes of the compositor is
+  taken for the machine having been asleep or paused, not for idleness, and
+  restarts the count. This is what keeps a machine that the kernel put to
+  sleep itself, on a closed lid, from being turned off again the moment it
+  wakes. It also means time spent in an exclusive program such as Xorg, which
+  takes the display from the compositor, is not counted.
+- The timer does not run before a user is registered.
+
+### Lid and performance
+
+**When the lid is closed** is Sleep or Do nothing, read from and written to
+`/sys/power/lid/action` (`suspend` or `ignore`). It is shown only when
+`/sys/power/lid/state` reads `open` or `closed`: on a machine with no lid, or
+a kernel without the file, there is nothing to choose.
+
+**Performance** is Automatic, Performance, Balanced or Power saver. Automatic
+writes `auto` to `/sys/power/profile_policy`, leaving the kernel to follow the
+power source; the others write `manual` there and then the profile to
+`/sys/devices/system/cpu/cpufreq/profile`. Without a frequency driver the
+kernel publishes that file read-only and refuses a write, which is the case in
+every virtual machine. The control is then drawn disabled, showing what is in
+force, with a line saying that the profile cannot be changed; the file's mode
+is what tells, so nothing is written to find out. Should a write be refused
+all the same, the policy that was there is put back and the control goes off
+the same way. A kernel without the profile files has no Performance control.
+
+Both show what the kernel says now, reread once a second while the page is
+visible, so a change made from a shell appears here. Looking writes nothing.
+A choice is written when it is made; what the kernel then reads back is what
+is shown and what is saved. As the desktop starts, the saved lid action and
+profile are written back where they differ from the kernel's and the kernel
+would take them, so a value set by hand in `/sys` lasts until the desktop next
+starts. A refused write is reported under the control and changes no setting.
+
 ## Implementation and tests
 
 `keyboard_layout.v` owns the layout tables, dead keys, the typing
 translation and the taskbar's input menu, and `settings_keyboard.v` the
 Keyboard pane; the input-source names and preference codes are in
 `settings_model.v`.
-`settings_app.v` implements `NativeApp`; its categories and controls are ui2
-elements (`ui2.view`, `ui2.label`, `ui2.button` and friends). `app.v` registers
+`settings_sidebar.v` owns the sidebar: the scrolling list of categories, and
+beside each its icon, drawn by `tools/genicons.v` and carried by the compositor.
+A Settings published to an older running desktop sees that it lacks them
+(`app_extended_settings_icons`) and lists text alone. A new category needs an
+icon there, in `assets/` and in `app_icon_test.v`.
+`settings_app.v` implements `NativeApp`; its categories and controls are ui
+elements (`ui.view`, `ui.label`, `ui.button` and friends). `app.v` registers
 the launcher, and `settings_model.v` holds the shared preference data while
 `settings.v` holds the themes. `preferences.v` owns the complete file schema and
 `preferences.c.v` its vlib file I/O, durability bridge and legacy migration.
@@ -293,6 +502,17 @@ I/O. `device_io.v` is the V interface used by both the production POSIX backend
 and actions, while `settings_wifi.v` owns the corresponding pane. There are no
 handwritten C desktop client or test files.
 
+`settings_power.v` owns the Power pane and `power_client.v` the kernel's power
+files: bounded single reads, strict parsing of `[chosen] other` and of the
+profile names, one-word writes, and putting the saved choices back at start.
+`idle_timer.v` is the timer's state machine — active, display off, asleep —
+and reads no clock, device or setting, so its tests drive it with a clock of
+their own; `idle_wm.v` is the compositor's side, which notes input, presents
+the black frame, dims and restores the backlight and carries out the sleep.
+The write to `/sys/power/state` is `desktop_system_sleep` in `platform.c.v`.
+The four power settings travel in the application protocol's state like the
+rest, which took it to version 11.
+
 Dynamic brightness labels are cached and replaced only when readback changes.
 Disabled controls use `enabled=false`; event handling independently rechecks
 availability. Scale controls are desktop-wide globals, so multiple Settings
@@ -301,11 +521,11 @@ windows display and update the same requested value.
 ```sh
 V=/path/to/v sh tools/apple-backlight/test.sh
 V=/path/to/v sh desktop/tools/test-settings.sh
-# Without ui2, explicitly select only the client and POSIX tests:
+# Without ui, explicitly select only the client and POSIX tests:
 CLIENTS_ONLY=1 V=/path/to/v sh desktop/tools/test-settings.sh
 ```
 
-The runner requires V and, for UI tests, `third_party/ui2`; it does not silently
+The runner requires V and, for UI tests, `third_party/ui`; it does not silently
 skip missing dependencies. `VFLAGS` can select the compiler/backend or
 sanitizers. Settings regression cases cover both scale choices, stale scale hit
 targets, MacBook/low-density defaults, odd-size logical extents, taskbar clock
@@ -327,6 +547,25 @@ symlink does not trigger legacy migration and that a legacy directory is not
 removed. The full UI suite additionally exercises actual Settings actions,
 clock formatting and date-line combinations, application-protocol state, and
 compositor scale application before saving and restoring the complete snapshot.
+
+For Power, the client tests cover the power files on a laptop, a virtual
+machine and a kernel without them, malformed, oversized and failing files,
+the lid action as one whole word, the policy written before the profile, a
+profile refused by the file's mode and by the write, and saved choices put
+back only where they differ; the idle timer through every transition, with
+input swallowed, timeouts changed while idle, a clock that goes backwards or
+cannot be read, a pause nobody was there for and a refused sleep; and the four
+saved keys with every pair of timeouts. The UI tests cover the Power pane's
+choices and their coupling, the lid hidden without one, the profile disabled
+when refused, the page reading without writing, its fit in every language,
+the settings crossing the process boundary and being saved, and the
+compositor's side of the timer and of Sleep against a clock and a machine the
+tests stand in for. `power_memory_test.v` holds the heap at zero bytes kept
+across a thousand battery polls and power-file reads and writes, the Power
+and Battery pages through frames, clicks and every language, and the idle
+timer through display-off and sleep cycles. None of it has run against a
+kernel: no test here writes to `/sys`, puts a machine to sleep or turns a
+panel off.
 
 Desktop scaling is independent of the DCP backlight transport and never changes
 the status of physical brightness adjustment.

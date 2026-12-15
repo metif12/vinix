@@ -20,7 +20,7 @@ describe the compatibility behavior used by these tests.
 
 Each queue defaults to 16 KiB of payload and can be configured up to 1 MiB;
 raising it above 16 KiB needs `CAP_SYS_RESOURCE` in the governing user namespace.
-Messages are limited to 8 KiB. There are 128 queue slots across the system and a
+Messages are limited to 8 KiB. There are 256 queue slots across the system and a
 32 MiB logical budget for message headers and payloads, including blocked
 senders and messages held by an in-progress receive copy. The allocator's size
 classes can round that budget upward, to less than twice its logical size.
@@ -58,11 +58,11 @@ Build each architecture in a separate worktree, with kernel dependencies linked
 as described in [AGENTS.md](../../AGENTS.md), then run:
 
 ```sh
-python3 tests/kernel-gaps/run.py --source tests/sysvmsg/guest.c \
+tests/kernel-gaps/run-native --source tests/sysvmsg/guest.c \
   --arch aarch64 --kernel-dir kernel \
   --expect 'SYSVMSG PASS' --fail 'SYSVMSG FAIL' --timeout 240
 
-python3 tests/kernel-gaps/run.py --source tests/sysvmsg/guest.c \
+tests/kernel-gaps/run-native --source tests/sysvmsg/guest.c \
   --arch x86_64 --kernel-dir /path/to/x86-worktree/kernel \
   --expect 'SYSVMSG PASS' --fail 'SYSVMSG FAIL' --timeout 240
 ```

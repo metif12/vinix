@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Bounded document history and plain-text Find / Replace for Text Editor.
 module main
 
@@ -326,6 +327,7 @@ fn (mut a TextEditorApp) paste_field(text string) {
 }
 
 fn (mut a TextEditorApp) close_app() {
+	a.close_document_service()
 	a.reset_history()
 	unsafe {
 		a.undo_history.free()

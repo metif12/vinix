@@ -25,7 +25,7 @@ Serial diagnostics are implemented in `kernel/lib/stack_diagnostics*.v`.
 The naked probes and x86 idle-stack entry live in each architecture's
 `kernel/asm/*/stack_guards.S`, preserving the original instruction bytes and
 fault/recovery label offsets. The build discovers these assembly files
-automatically. `tests/stack-protector/diagnostic.py` checks the diagnostic C ABI
+automatically. `tests/stack-protector/diagnostic` checks the diagnostic C ABI
 and exact serial output with both adapters under host sanitizers.
 
 ## Build and run
@@ -34,10 +34,10 @@ From an isolated worktree with the normal dependencies available:
 
 ```sh
 make -C kernel ARCH=aarch64 CC=clang V=/Users/alex/code/v/v LIMINE_MP=1 STACK_GUARD_TEST=1 -j4
-python3 tests/kernel-stack-guards/run.py --arch aarch64 --repo /Users/alex/code/vinix --kernel kernel
+tests/kernel-stack-guards/run --arch aarch64 --repo /Users/alex/code/vinix --kernel kernel
 
 STACK_GUARD_TEST=1 NPROC=4 V=/Users/alex/code/v/v ./scripts/build-amd64.sh --no-userland --no-iso
-python3 tests/kernel-stack-guards/run.py --arch amd64 --repo /Users/alex/code/vinix --kernel build-amd64-kernel/bin/vinix
+tests/kernel-stack-guards/run --arch amd64 --repo /Users/alex/code/vinix --kernel build-amd64-kernel/bin/vinix
 ```
 
 `STACK_GUARD_TEST=1` performs actual reads and writes at both ends of both

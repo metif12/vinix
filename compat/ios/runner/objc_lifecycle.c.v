@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
 
 fn C.ios_objc_initialize_lock()
@@ -38,7 +39,10 @@ fn objc_load_class(cls u64, mut visited map[u64]bool) {
 	info := ios_runtime.classes[cls] or { panic('iOS: unknown load class') }
 	objc_load_class(info.parent, mut visited)
 	meta := ios_runtime.classes[read64(cls)] or { panic('iOS: unknown load metaclass') }
-	if meta.load_imp != 0 { unsafe { ObjVoid(voidptr(meta.load_imp))(cls, c'load') } }
+	if meta.load_imp != 0 {
+		if ios_runtime.trace { eprintln('iOS +load: ${info.name} at 0x${meta.load_imp.hex()}') }
+		unsafe { ObjVoid(voidptr(meta.load_imp))(cls, c'load') }
+	}
 }
 
 fn objc_load_image() {
@@ -50,6 +54,7 @@ fn objc_load_image() {
 	// Categories keep their own +load IMP even when another category overrides
 	// the dispatch-table entry. +load is never inherited or sent as a message.
 	for item in ios_runtime.load_categories {
+		if ios_runtime.trace { eprintln('iOS category +load: ${ctext(u64(objc_class_name(item.cls)))} at 0x${item.imp.hex()}') }
 		unsafe { ObjVoid(voidptr(item.imp))(item.cls, c'load') }
 	}
 }
@@ -62,6 +67,7 @@ fn (m ObjMetadata) attach_category(category u64) ! {
 	cls := read64(category + 8)
 	m.register(cls, 0)!
 	m.register(read64(cls), 0)!
+	m.protocol_list(read64(category + 32), cls)!
 	instances := m.methods(read64(category + 16))!
 	defer { unsafe { instances.free() } }
 	for name, method in instances {
@@ -80,33 +86,30 @@ fn (m ObjMetadata) attach_category(category u64) ! {
 }
 
 fn objc_construct(object u64, cls u64) u64 {
-	mut chain := []u64{cap: 16}
-	chain.flags |= .noslices
-	defer { unsafe { chain.free() } }
+	mut chain := [128]u64{}
+	mut count := 0
 	mut current := cls
 	for _ in 0 .. 128 {
 		if current == 0 { break }
-		chain << current
+		chain[count] = current
+		count++
 		info := ios_runtime.classes[current] or { panic('iOS: unknown constructor class') }
 		current = info.parent
 	}
 	if current != 0 { panic('iOS: cyclic constructor superclass chain') }
-	for i := chain.len - 1; i >= 0; i-- {
+	for i := count - 1; i >= 0; i-- {
 		info := ios_runtime.classes[chain[i]] or { panic('iOS: unknown constructor class') }
 		if imp := info.methods['.cxx_construct'] {
 			result := unsafe { ObjInit(voidptr(imp))(object, c'.cxx_construct') }
 			if result == 0 {
 				// Only bases whose constructor completed may be destroyed.
-				for j := i + 1; j < chain.len; j++ {
+				for j := i + 1; j < count; j++ {
 					parent := ios_runtime.classes[chain[j]] or { panic('iOS: unknown destructor class') }
 					if destructor := parent.methods['.cxx_destruct'] {
 						unsafe { ObjVoid(voidptr(destructor))(object, c'.cxx_destruct') }
 					}
 				}
-				owner := ios_runtime.classes[read64(object)] or { panic('iOS: unknown failed constructor class') }
-				C.ios_ref_change(unsafe { &owner.instances }, -1)
-				C.free(obj_header(object))
-				C.ios_ref_change(unsafe { &ios_runtime.live }, -1)
+				objc_failed_construction(object)
 				return 0
 			}
 			if result != object { panic('iOS: invalid Objective-C C++ constructor result') }

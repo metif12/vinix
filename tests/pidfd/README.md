@@ -42,6 +42,12 @@ owned state rather than returning to the discarded image.
 An exiting or unreaped zombie target still passes an authorized signal probe;
 ordinary delivery to it is ignored.
 
+`waitid(P_PIDFD)` selects the retained child identity, including through
+duplicate descriptors. Nonblocking status is stored on the open description:
+an unavailable event returns `EAGAIN` unless the caller explicitly supplies
+`WNOHANG`. The focused V regression and Linux reference runner are described in
+[pidfd-wait.md](pidfd-wait.md).
+
 ## Lifetime and bounds
 
 The first open allocates one of 1024 static identity slots and an immutable,
@@ -71,18 +77,17 @@ assignment, and the optional 128-byte siginfo scratch stays on the stack.
 
 ## Unsupported interfaces
 
-Non-null signal information is copied through the checked user-copy path and
-returns `ENOSYS` for a valid buffer (`EFAULT` for an invalid buffer). Signal
-scope flags and `PIDFD_THREAD` are rejected with `EINVAL`. Queued signal
-metadata needs a real signal queue before it can be accepted.
+Non-null signal information is copied through the checked user-copy path and,
+since 5509f6605, accepted and queued (`EFAULT` for an invalid buffer; see
+`docs/linux-signal-senders.md`). Signal scope flags and `PIDFD_THREAD` are
+rejected with `EINVAL`.
 
 `CLONE_PIDFD` is rejected with `EINVAL` by both `clone` and `clone3`; no child is
 created and the supplied descriptor word stays unchanged. This checkpoint does
-not add `waitid(P_PIDFD)`, `CLONE_PIDFD` descriptor creation, `pidfd_getfd`,
+not add `CLONE_PIDFD` descriptor creation, `pidfd_getfd`,
 pidfd namespace ioctls, pidfs fdinfo or PIDFD_SELF pseudo-descriptors. In
-particular, callers obtain a descriptor with `pidfd_open`. Nonblocking
-status is stored on the open description; nonblocking `P_PIDFD` waits are
-outside this checkpoint. PID/user namespaces still use Vinix's existing flat
+particular, callers obtain a descriptor with `pidfd_open`.
+PID/user namespaces still use Vinix's existing flat
 model, without Linux's full namespace hierarchy or UID-map semantics.
 
 ## Verification
@@ -93,7 +98,7 @@ PID 1 with the common standalone kernel-gap harness:
 ```sh
 VEXE=/Users/alex/code/v/v make -C kernel -j4 CC=clang \
   V=/Users/alex/code/v/v ARCH=aarch64 PROD=true LIMINE_MP=1
-python3 tests/kernel-gaps/run.py --no-network --source tests/pidfd/guest.c \
+tests/kernel-gaps/run-native --no-network --source tests/pidfd/guest.c \
   --arch aarch64 --kernel-dir kernel --expect 'PIDFD PASS' \
   --fail 'PIDFD FAIL' --timeout 900
 ```

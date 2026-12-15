@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Build the Limine aarch64 UEFI loader used by both scripts/run-aarch64.sh and
 # scripts/deploy-m1-efi.sh.
 #
@@ -12,8 +12,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-LIMINE_VERSION="12.8.0"
-LIMINE_SHA256="6fe2209457cb342ccf102d270ba953153138a191546c7801ed8ee9a6b2dcee4b"
+. "$SCRIPT_DIR/build-support/limine-binary.sh"
+LIMINE_VERSION="$LIMINE_BINARY_VERSION"
 BOOT_DIR="$SCRIPT_DIR/boot-image"
 SRC_DIR="$BOOT_DIR/limine-src-${LIMINE_VERSION}"
 PATCH_DIR="$SCRIPT_DIR/build-support/limine"
@@ -64,9 +64,9 @@ if [ ! -d "$SRC_DIR" ]; then
         "https://github.com/limine-bootloader/limine/releases/download/v${LIMINE_VERSION}/limine-${LIMINE_VERSION}.tar.gz" \
         -o "$archive"
     actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}')"
-    if [ "$actual_sha256" != "$LIMINE_SHA256" ]; then
+    if [ "$actual_sha256" != "$LIMINE_SOURCE_SHA256" ]; then
         echo "error: Limine source checksum mismatch" >&2
-        echo "expected: $LIMINE_SHA256" >&2
+        echo "expected: $LIMINE_SOURCE_SHA256" >&2
         echo "actual:   $actual_sha256" >&2
         rm -rf "$download_dir"
         exit 1

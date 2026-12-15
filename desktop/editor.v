@@ -16,7 +16,7 @@
 // the editor is focused.
 module main
 
-import ui2
+import ui
 
 const editor_default_path = '/root/notes.txt'
 const editor_max_file_size = 64 * 1024
@@ -117,10 +117,12 @@ mut:
 	save_as_path []u8
 	match_start   int = -1
 	match_end     int = -1
+	documents EditorDocuments
 	// pending gathers a multibyte character until its last byte arrives. The
 	// keyboard is read 64 bytes at a time, so that can be the next key_input.
 	pending     [4]u8
 	pending_len int
+	portal_open bool
 }
 
 fn open_editor(mut _ Desktop) !NativeApp {
@@ -132,6 +134,7 @@ fn open_editor(mut _ Desktop) !NativeApp {
 	editor_append(mut app.document_path, editor_bytes_text(app.default_path))
 	app.set_path(editor_bytes_text(app.default_path))
 	app.set_status('editor.status.new_document')
+	app.initialize_document_service(editor_bytes_text(app.path))
 	return app
 }
 
@@ -294,6 +297,7 @@ fn (mut a TextEditorApp) follow_language() {
 }
 
 fn (mut a TextEditorApp) perform_new_document() {
+	a.close_document_service()
 	a.reset_history()
 	a.text.clear()
 	a.cursor = 0
@@ -316,29 +320,13 @@ fn (mut a TextEditorApp) perform_open_document() bool {
 	// needs a NUL-terminated copy, rather than the frame's borrowed view.
 	path := editor_bytes_text(a.path).clone()
 	defer { unsafe { path.free() } }
-	info := desktop_stat(path) or {
-		a.set_file_status('editor.status.cannot_open')
-		return false
-	}
-	if info.is_dir {
-		a.set_file_status('editor.status.is_directory')
-		return false
-	}
-	if info.size > editor_max_file_size {
-		a.set_status('editor.status.too_large')
-		return false
-	}
+	mut document := workflow_editor_open(path) or { a.document_error(err.msg()); a.set_status('editor.status.cannot_open'); return false }
+	mut next := document.load(editor_max_file_size) or { document.close(); a.document_error(err.msg()); a.set_status('editor.status.cannot_read'); return false }
+	a.close_document_service()
+	a.initialize_document_service(path)
+	a.documents.document.close()
+	a.documents.document = document
 
-	mut next := []u8{len: int(info.size)}
-	got := if next.len == 0 { i64(0) } else { desktop_read_file(path, next.data, info.size) }
-	if got < 0 {
-		unsafe { next.free() }
-		a.set_file_status('editor.status.cannot_read')
-		return false
-	}
-	if got < i64(next.len) {
-		next.trim(int(got))
-	}
 	a.reset_history()
 	unsafe { a.text.free() }
 	a.text = next
@@ -363,14 +351,8 @@ fn (mut a TextEditorApp) save_document() bool {
 	}
 	path := editor_bytes_text(a.path).clone()
 	defer { unsafe { path.free() } }
-	mut data := voidptr(unsafe { nil })
-	if a.text.len > 0 {
-		data = voidptr(a.text.data)
-	}
-	if !desktop_write_file(path, data, u64(a.text.len)) {
-		a.set_file_status('editor.status.cannot_save')
-		return false
-	}
+	if !a.save_through_document_service(path, false) { return false }
+
 	a.document_has_save = true
 	a.saved_revision = a.revision
 	a.modified = false
@@ -669,7 +651,7 @@ fn (mut a TextEditorApp) key_input(input string) {
 				continue
 			}
 			0x0f {
-				a.open_document()
+				a.choose_open_document()
 				i++
 				continue
 			}
@@ -737,18 +719,11 @@ fn (mut a TextEditorApp) follow_cursor() {
 	}
 }
 
-fn editor_toolbar_button(id string, text string, x int, width int) ui2.Element {
-	return ui2.button(id, text, ui2.rect(f64(x), 9, f64(width), 26), ui2.BoxStyle{
-		bg: editor_button
-		radius: 5
-	}, ui2.TextStyle{
-		color: app_on_accent
-		size: 12
-		align: .center
-	})
+fn editor_toolbar_button(id string, text string, x int, width int) ui.Element {
+	return control_button(id, text, ui.rect(f64(x), 9, f64(width), 26), .normal, true)
 }
 
-fn (mut a TextEditorApp) build(size ui2.Rect) !ui2.Element {
+fn (mut a TextEditorApp) build(size ui.Rect) !ui.Element {
 	a.follow_language()
 	width := int(size.width)
 	height := int(size.height)
@@ -768,17 +743,18 @@ fn (mut a TextEditorApp) build(size ui2.Rect) !ui2.Element {
 		40
 	}
 	mut path_label := frame_elements(1)
-	path_label << ui2.label('', editor_bytes_text(a.path), ui2.rect(0, 0, f64(path_width), 28), ui2.TextStyle{
+	path_label << ui.label('', editor_bytes_text(a.path), ui.rect(0, 0, f64(path_width), 28), ui.TextStyle{
 		color: body_text
 		font_family: 'mono'
 		size: 13
 	})
-	children << ui2.clickable_view(editor_action_path, ui2.rect(f64(path_x), 8, f64(path_width), 28), ui2.BoxStyle{
+	children << ui.clickable_view(editor_action_path, ui.rect(f64(path_x), 8, f64(path_width), 28), ui.BoxStyle{
 		bg: if a.focus == .path { editor_path_focus } else { body_panel }
 		radius: 5
 	}, path_label)
 	a.build_edit_toolbar(mut children)
-	mut document_top := editor_toolbar_height + if a.find_open { editor_find_height } else { 0 }
+	a.build_document_services(mut children, width, editor_toolbar_height)
+	mut document_top := editor_toolbar_height + 54 + if a.find_open { editor_find_height } else { 0 }
 	if a.find_open { a.build_find_panel(mut children, width) }
 	if a.save_as_open {
 		a.build_save_as_panel(mut children, width, document_top)
@@ -788,7 +764,7 @@ fn (mut a TextEditorApp) build(size ui2.Rect) !ui2.Element {
 		a.build_guard_panel(mut children, width, document_top)
 		document_top += editor_guard_height
 	}
-	children << ui2.view('', ui2.rect(0, f64(document_top - 1), f64(width), 1), ui2.BoxStyle{
+	children << ui.view('', ui.rect(0, f64(document_top - 1), f64(width), 1), ui.BoxStyle{
 		bg: body_rule
 	}, [])
 
@@ -813,14 +789,14 @@ fn (mut a TextEditorApp) build(size ui2.Rect) !ui2.Element {
 		end := a.line_end(position)
 		a.build_selection_highlight(mut lines, position, end, row, width)
 		a.build_match_highlight(mut lines, position, end, row)
-		lines << ui2.label('', editor_slice_text(a.text, position, end - position), ui2.rect(f64(editor_padding), f64(editor_padding + row * editor_row_height), f64(width - 2 * editor_padding), f64(editor_row_height)), ui2.TextStyle{
+		lines << ui.label('', editor_slice_text(a.text, position, end - position), ui.rect(f64(editor_padding), f64(editor_padding + row * editor_row_height), f64(width - 2 * editor_padding), f64(editor_row_height)), ui.TextStyle{
 			color: body_text
 			font_family: 'mono'
 			size: 13
 		})
 		if a.cursor >= position && a.cursor <= end {
 			cursor_x := editor_padding + editor_columns(a.text, position, a.cursor) * editor_character_width
-			lines << ui2.view('', ui2.rect(f64(cursor_x), f64(editor_padding + row * editor_row_height + 2), 2, f64(editor_row_height - 4)), ui2.BoxStyle{
+			lines << ui.view('', ui.rect(f64(cursor_x), f64(editor_padding + row * editor_row_height + 2), 2, f64(editor_row_height - 4)), ui.BoxStyle{
 				bg: if a.focus == .document { editor_cursor } else { body_muted }
 			}, [])
 		}
@@ -829,23 +805,24 @@ fn (mut a TextEditorApp) build(size ui2.Rect) !ui2.Element {
 		}
 		position = end + 1
 	}
-	children << ui2.clickable_view(editor_action_document, ui2.rect(0, f64(document_top), f64(width), f64(document_height)), ui2.BoxStyle{
+	children << ui.clickable_view(editor_action_document, ui.rect(0, f64(document_top), f64(width), f64(document_height)), ui.BoxStyle{
 		bg: app_surface
 	}, lines)
 
 	status_y := height - editor_status_height
-	children << ui2.view('', ui2.rect(0, f64(status_y), f64(width), 1), ui2.BoxStyle{
+	children << ui.view('', ui.rect(0, f64(status_y), f64(width), 1), ui.BoxStyle{
 		bg: body_rule
 	}, [])
-	children << ui2.label('', editor_bytes_text(a.status), ui2.rect(f64(editor_padding), f64(status_y), f64(width - 2 * editor_padding), f64(editor_status_height)), ui2.TextStyle{
+	children << ui.label('', editor_bytes_text(a.status), ui.rect(f64(editor_padding), f64(status_y), f64(width - 2 * editor_padding), f64(editor_status_height)), ui.TextStyle{
 		color: if a.modified { editor_modified } else { body_muted }
 		size: 11
 	})
 
-	return ui2.screen(app_surface, children)
+	return ui.screen(app_surface, children)
 }
 
 fn (mut a TextEditorApp) handle(event_id string) ! {
+	if a.document_service_action(event_id) { return }
 	// A click between the two reads of a split character abandons it.
 	a.pending_len = 0
 	a.key_csi_active = false
@@ -889,7 +866,7 @@ fn (mut a TextEditorApp) handle(event_id string) ! {
 		editor_action_replace_all { a.replace_all() }
 		editor_action_find_close { a.close_find() }
 		editor_action_new { a.new_document() }
-		editor_action_open { a.open_document() }
+		editor_action_open { a.choose_open_document() }
 		editor_action_save { a.save_document() }
 		editor_action_path {
 			a.focus = .path

@@ -5,10 +5,10 @@ Build an isolated kernel with `ALLOC_TRACK=1`, then run:
 ```sh
 VINIX_KERNEL_DIR=/path/to/worktree/kernel VINIX_QEMU_RT_NO_BUILD=1 \
   VINIX_AARCH64_SYSROOT=/path/to/aarch64/sysroot \
-  python3 tests/procfs-allocs/run.py
+  tests/procfs-allocs/run
 VINIX_AMD64_KERNEL=/path/to/worktree/kernel/bin/vinix \
-  python3 tests/procfs-allocs/run.py --arch amd64
-python3 tests/procfs-allocs/check-generated.py kernel/obj/blob.c
+  tests/procfs-allocs/run --arch amd64
+tests/procfs-allocs/check-generated kernel/obj/blob.c
 ```
 
 `VINIX_VM_RUNNER_ROOT` can point at a checkout with the prepared boot inputs.
@@ -24,7 +24,7 @@ last supported record with its terminator intact.
 
 After warm-up it measures every heap size class and large pages for 200 cycles
 of six proc files, 200 proc listings, and 40 listings of the large directory.
-Live allocation sites are printed as `PERF-SITE` for `kernel-allocs/sites.py`.
+Live allocation sites are printed as `PERF-SITE` for `kernel-allocs/sites`.
 The generated-C check detects heap promotion of the measured Text, Dirent and
 record scratch, including allocation accidentally moved inside an entry loop.
 
@@ -65,3 +65,7 @@ Both architecture builds and production generated-C checks are required.
 Existing shared-directory position synchronization, rollback of a directory
 position after failed user copying, global 255-byte namespace admission, and
 other proc formatting paths are outside this focused change.
+
+The [native V controller](../native-guest-tools/abi-guests.md) accepts
+`--state-dir FRESH-DIR` to retain artifacts and `--build-only` to qualify the
+fixture separately. Every run snapshots an already-built matching kernel.

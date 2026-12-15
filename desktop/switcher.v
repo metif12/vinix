@@ -19,7 +19,7 @@
 // window switching and Quick Launch remain desktop-global shortcuts.
 module main
 
-import ui2
+import ui
 
 // How long Cmd must stay down before the panel appears. A tap is a switch and
 // shows nothing; holding on is a question, and gets the answer.
@@ -97,6 +97,7 @@ mut:
 	quick_launch            bool
 	quick_launch_chord_held bool
 	query                   []u8
+	search                  QuickLaunchSearch
 	// The start of a sequence that the read ended inside, held until the next
 	// read completes it.
 	pending string
@@ -245,6 +246,7 @@ fn (mut d Desktop) take_switcher_sequence(input string, at int) int {
 	// incomplete packet whole, then pass the completed chord through to its
 	// owner instead of exposing its first half to the application.
 	partial = partial || window_shortcut_prefix(input, at)
+	partial = partial || d.session_shortcut_prefix(input, at)
 	return if partial { seq_partial } else { seq_none }
 }
 
@@ -357,6 +359,7 @@ fn (mut d Desktop) switcher_close() {
 		return
 	}
 	if d.switcher.quick_launch {
+		d.quick_launch_search_changed()
 		d.quick_launch_free_query()
 		d.switcher.quick_launch = false
 	}
@@ -381,10 +384,10 @@ fn (mut d Desktop) switcher_select(index int) {
 		if index < 0 {
 			return
 		}
-		app_index := d.quick_launch_app_index(index) or { return }
+		app_index := d.quick_launch_app_index(index) or { d.switcher.index = index; d.quick_launch_launch_selected(); return }
 		d.switcher.index = index
 		d.switcher_close()
-		d.launch_index(app_index)
+		d.launch_menu_app(app_index)
 		return
 	}
 	if index < 0 || index >= d.switcher.order.len {
@@ -412,7 +415,7 @@ fn (mut d Desktop) update_switcher() {
 // switcher_element is the panel: a tile per open window, the selection behind
 // one of them, and its title underneath. Quick Launch uses the same top-most
 // compositor slot for its Spotlight-style search panel.
-fn (d &Desktop) switcher_element() ui2.Element {
+fn (d &Desktop) switcher_element() ui.Element {
 	if d.switcher.quick_launch {
 		return d.quick_launch_element()
 	}
@@ -454,18 +457,18 @@ fn (d &Desktop) switcher_element() ui2.Element {
 		} else {
 			switcher_icon
 		}
-		children << ui2.clickable_view(d.switcher.ids[i], ui2.rect(f64(x), f64(y), f64(switcher_tile), f64(switcher_tile)), ui2.BoxStyle{
+		children << ui.clickable_view(d.switcher.ids[i], ui.rect(f64(x), f64(y), f64(switcher_tile), f64(switcher_tile)), ui.BoxStyle{
 			bg:          theme.accent
 			radius:      switcher_select_radius
 			transparent: !selected
-		}, frame_child(ui2.button_with_image('', '', window.icon, ui2.rect(f64(icon_inset), f64(icon_inset), f64(switcher_icon_size), f64(switcher_icon_size)), ui2.BoxStyle{
+		}, frame_child(ui.button_with_image('', '', window.icon, ui.rect(f64(icon_inset), f64(icon_inset), f64(switcher_icon_size), f64(switcher_icon_size)), ui.BoxStyle{
 			transparent: true
-		}, ui2.TextStyle{
+		}, ui.TextStyle{
 			color: icon_color
 		})))
 	}
 
-	children << ui2.label('switcher.title', app_title_text(d.switcher_title()), ui2.rect(0, f64(panel_height - switcher_label_height - switcher_padding / 2), f64(panel_width), f64(switcher_label_height)), ui2.TextStyle{
+	children << ui.label('switcher.title', d.switcher_title(), ui.rect(0, f64(panel_height - switcher_label_height - switcher_padding / 2), f64(panel_width), f64(switcher_label_height)), ui.TextStyle{
 		color: switcher_text
 		size:  15
 		bold:  true
@@ -473,18 +476,16 @@ fn (d &Desktop) switcher_element() ui2.Element {
 		lines: 1
 	})
 
-	return ui2.view(switcher_panel_id, ui2.rect(f64((d.canvas.width - panel_width) / 2), f64((d.canvas.height - panel_height) / 2), f64(panel_width), f64(panel_height)), ui2.BoxStyle{
+	return ui.view(switcher_panel_id, ui.rect(f64((d.canvas.width - panel_width) / 2), f64((d.canvas.height - panel_height) / 2), f64(panel_width), f64(panel_height)), ui.BoxStyle{
 		bg:     switcher_bg
 		radius: switcher_radius
 	}, children)
 }
 
-// switcher_title is the selected window's title as the window manager knows
-// it, which is English; the panel shows it through app_title_text.
 fn (d &Desktop) switcher_title() string {
 	if d.switcher.index < 0 || d.switcher.index >= d.switcher.order.len {
 		return ''
 	}
 	index := d.window_index(d.switcher.order[d.switcher.index]) or { return '' }
-	return d.windows[index].title
+	return d.window_display_title(&d.windows[index])
 }

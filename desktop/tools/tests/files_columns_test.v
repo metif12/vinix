@@ -6,9 +6,9 @@
 module main
 
 import os
-import ui2
+import ui
 
-fn files_columns_tree_has_text(element ui2.Element, text string) bool {
+fn files_columns_tree_has_text(element ui.Element, text string) bool {
 	if element.text == text {
 		return true
 	}
@@ -20,7 +20,7 @@ fn files_columns_tree_has_text(element ui2.Element, text string) bool {
 	return false
 }
 
-fn files_columns_tree_has_view_button(element ui2.Element, action string, icon string, selected bool) bool {
+fn files_columns_tree_has_view_button(element ui.Element, action string, icon string, selected bool) bool {
 	for child in element.children {
 		if child.id == action {
 			return child.image_path == icon && child.text == ''
@@ -31,7 +31,7 @@ fn files_columns_tree_has_view_button(element ui2.Element, action string, icon s
 	return false
 }
 
-fn files_columns_tree_path_view(element ui2.Element, path string) ?ui2.Element {
+fn files_columns_tree_path_view(element ui.Element, path string) ?ui.Element {
 	if element.tooltip == path && element.kind == .view {
 		return element
 	}
@@ -91,7 +91,7 @@ fn test_file_browser_miller_columns_follow_directory_selection() {
 	assert app.columns.last().browser.path == os.join_path(root, 'alpha', 'nested')
 
 	// The full path stays in the toolbar, and the columns begin below it.
-	tree := app.build(ui2.rect(0, 0, 460, 330))!
+	tree := app.build(ui.rect(0, 0, 460, 330))!
 	selected_path := os.join_path(root, 'alpha', 'nested')
 	assert files_columns_tree_has_text(tree, selected_path)
 	path_view := files_columns_tree_path_view(tree, selected_path) or { panic('missing path') }
@@ -100,9 +100,9 @@ fn test_file_browser_miller_columns_follow_directory_selection() {
 	assert app.rows_top == files_header_height()
 	assert app.column_offset == app.max_column_offset()
 	assert app.max_column_offset() > 0
-	assert files_columns_tree_has_view_button(tree, files_action_view_list, 'builtin:list_view',
+	assert files_columns_tree_has_view_button(tree, files_action_view_list, 'builtin:toolbar_list',
 		false)
-	assert files_columns_tree_has_view_button(tree, files_action_view_columns, 'builtin:column_view',
+	assert files_columns_tree_has_view_button(tree, files_action_view_columns, 'builtin:toolbar_columns',
 		true)
 	assert !files_columns_tree_has_text(tree, '-')
 	assert !files_columns_tree_has_text(tree, '+')
@@ -147,11 +147,11 @@ fn test_file_browser_miller_columns_follow_directory_selection() {
 	assert app.columns.len == 0
 	assert app.browser.path == os.join_path(root, 'alpha', 'nested')
 	assert app.browser.entries.len == 0
-	list_tree := app.build(ui2.rect(0, 0, 460, 330))!
+	list_tree := app.build(ui.rect(0, 0, 460, 330))!
 	assert files_columns_tree_has_view_button(list_tree, files_action_view_list,
-		'builtin:list_view', true)
+		'builtin:toolbar_list', true)
 	assert files_columns_tree_has_view_button(list_tree, files_action_view_columns,
-		'builtin:column_view', false)
+		'builtin:toolbar_columns', false)
 	free_tree(list_tree)
 	app.handle(files_action_view_list)!
 	assert app.view_mode == .list
@@ -166,6 +166,88 @@ fn test_miller_row_actions_keep_column_identity() {
 	if unexpected := parse_miller_row_action('files.row.7') {
 		assert unexpected.column_id == 0
 	}
+}
+
+fn test_horizontal_swipes_pan_columns_in_both_themes_without_scrolling_rows() {
+	root := os.join_path(os.temp_dir(), 'vinix-files-horizontal-scroll-test')
+	os.mkdir_all(os.join_path(root, 'child')) or { panic(err) }
+	for index in 0 .. 24 {
+		os.write_file(os.join_path(root, 'item-${index}.txt'), 'hello') or { panic(err) }
+	}
+	defer {
+		files_follow_theme(.default_)
+		os.rmdir_all(root) or {}
+	}
+	for theme in [ThemeKind.default_, .macos] {
+		files_follow_theme(theme)
+		mut app := FilesContextApp{}
+		app.files.browser.read(root.clone())
+		app.files.set_view_mode(.columns)
+		free_tree(app.build(ui.rect(0, 0, 700, 400))!)
+		maximum := app.files.max_column_offset()
+		assert maximum > 48
+		x := files_content_left(700) + 10
+		y := app.files.rows_top + 10
+		last := app.files.columns.len - 1
+		app.files.columns[last].browser.scroll = 2
+		path := app.files.current_path().clone()
+		app.pointer_event(.horizontal_scroll, .no_button, -1, x, y, 700, 400)
+		assert app.files.column_offset == maximum - 48
+		free_tree(app.build(ui.rect(0, 0, 700, 400))!)
+		assert app.files.column_offset == maximum - 48
+		assert app.files.columns[last].browser.scroll == 2
+		assert app.files.current_path() == path
+		app.pointer_event(.horizontal_scroll, .no_button, 1, x, y, 700, 400)
+		assert app.files.column_offset == maximum
+		app.pointer_event(.horizontal_scroll, .no_button, 100, x, y, 700, 400)
+		assert app.files.column_offset == maximum
+		app.pointer_event(.horizontal_scroll, .no_button, -100, x, y, 700, 400)
+		assert app.files.column_offset == 0
+		app.pointer_event(.horizontal_scroll, .no_button, 1, 700 - 10, y, 700, 400)
+		assert app.files.column_offset == 48
+
+		// The sidebar, toolbar and open overlays do not pan the column strip.
+		app.pointer_event(.horizontal_scroll, .no_button, 1, 10, y, 700, 400)
+		app.pointer_event(.horizontal_scroll, .no_button, 1, x, app.files.rows_top - 1, 700, 400)
+		assert app.files.column_offset == 48
+		app.trash_open = true
+		app.pointer_event(.horizontal_scroll, .no_button, 1, x, y, 700, 400)
+		assert app.files.column_offset == 48
+		app.trash_open = false
+		app.files.column_offset = maximum
+		// Vertical wheels still scroll just the column beneath the pointer.
+		app.pointer_event(.scroll, .no_button, -1, 700 - 30, y, 700, 400)
+		assert app.files.column_offset == maximum
+		assert app.files.columns[last].browser.scroll == 4
+		app.files.set_view_mode(.list)
+		free_tree(app.build(ui.rect(0, 0, 700, 400))!)
+		app.files.browser.scroll = 2
+		app.pointer_event(.horizontal_scroll, .no_button, 1, x, y, 700, 400)
+		assert app.files.browser.scroll == 2
+		unsafe { path.free() }
+		app.close_app()
+	}
+}
+
+fn test_pointer_poll_accepts_legacy_and_horizontal_packets() {
+	for length in [32, 36] {
+		mut descriptors := [2]i32{}
+		assert C.pipe(&descriptors[0]) == 0
+		mut device := PointerDevice{fd: int(descriptors[0])}
+		packet := PointerPacket{x: 123, y: 456, max_x: 32767, max_y: 32767, scroll: -2, scroll_x: 3}
+		assert desktop_write(int(descriptors[1]), &packet, u64(length)) == length
+		read := device.poll() or { panic('pointer packet lost') }
+		assert read.x == 123 && read.y == 456 && read.scroll == -2
+		assert read.scroll_x == if length == 36 { 3 } else { 0 }
+		device.close()
+		desktop_close(int(descriptors[1]))
+	}
+}
+
+fn test_horizontal_scroll_keeps_older_app_transports_alive() {
+	mut app := RemoteApp{pointer: true, tree_stale: false}
+	app.pointer_event(.horizontal_scroll, .no_button, 1, 10, 10, 700, 400)
+	assert !app.closed && !app.tree_stale
 }
 
 fn test_file_browser_up_keeps_an_owned_parent_path() {

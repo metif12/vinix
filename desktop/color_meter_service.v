@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Bounded requests use ordinary operation replies; the existing state headers
 // and protocol version remain compatible with installed standalone clients.
 module main
@@ -182,7 +183,8 @@ fn native_app_receive_desktop_service(mut app NativeApp, payload string) {
 }
 
 fn send_native_app_operation_response(fd int, state AppWireState, mut app NativeApp) bool {
-	mut bytes := native_app_text_copy_request(mut app)
+	mut bytes := native_app_document_request(mut app)
+	if bytes.len == 0 { bytes = native_app_text_copy_request(mut app) }
 	if bytes.len == 0 { bytes = native_app_desktop_service_request(mut app) }
 	sent := send_app_response(fd, true, state, bytes)
 	if bytes.cap > 0 { unsafe { bytes.free() } }
@@ -206,7 +208,7 @@ fn color_meter_pixel(desktop &Desktop, x int, y int) u32 {
 			}
 		}
 	}
-	return unsafe { canvas.pixels[y * canvas.stride + x] } & 0xffffff
+	return canvas.pixel_at(y * canvas.stride + x) & 0xffffff
 }
 
 fn color_meter_sample(desktop &Desktop, request ColorMeterRequest) ColorMeterReport {
@@ -299,6 +301,7 @@ fn (mut app RemoteApp) handle_desktop_service(data string) bool {
 			text := color_meter_value_text(report.rgb, request.command == .copy_hex)
 			app.desktop.clipboard.close_request()
 			copied := app.desktop.clipboard.set_local_text(text)
+	if copied { app.desktop.record_session_copy(text, app.pid, false) }
 			unsafe { text.free() }
 			report = ColorMeterReport{ ...report, status: if copied { ColorMeterStatus.copied } else { ColorMeterStatus.invalid } }
 		}

@@ -1,20 +1,13 @@
-#!/bin/bash
-# Stage Valve's Linux Steam client for Vinix/aarch64.
+#!/usr/bin/env bash
+# Stage Valve's Linux Steam client and its glibc runtime for Vinix.
 #
-# Steam is only published for x86 Linux, so it runs through the QEMU user-mode
-# translators staged by scripts/build-x86-translation-aarch64.sh. Valve's client is a
-# glibc program (a 32-bit bootstrapper and 64-bit helpers), which the musl
-# Wine roots cannot host: this stages a Debian multiarch root beside them with
-# the libraries Valve's own steam-libs packages ask for, plus the GNU tools
-# Steam's scripts use, and the launcher that ties it together.
+# Stage the 32-bit bootstrap, the Debian libraries Valve's steam-libs packages
+# require, and the GNU tools Steam's scripts use. QEMU runs i386 on both
+# architectures and x86-64 on arm64.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD_DIR="${VINIX_STEAM_BUILD_DIR:-$SCRIPT_DIR/build-aarch64-steam}"
-DOWNLOADS="$BUILD_DIR/downloads"
-STAGING="$BUILD_DIR/staging"
-ROOT="$STAGING/usr/libexec/vinix-steam/root"
-HELPERS="$STAGING/usr/libexec/vinix-steam/bin"
+HOST_ARCH=aarch64
 
 # Valve's installer package, which carries the bootstrap archive the client
 # unpacks and updates itself from.
@@ -22,20 +15,25 @@ STEAM_DEB_URL="${VINIX_STEAM_DEB_URL:-https://cdn.fastly.steamstatic.com/client/
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-https://deb.debian.org/debian}"
 DEBIAN_RELEASE="${VINIX_STEAM_DEBIAN_RELEASE:-bookworm}"
 
-case "${1:-}" in
-    "") ;;
-    --help|-h)
-        echo "usage: $0"
-        echo "  stages Steam's bootstrap and its x86 glibc runtime under $BUILD_DIR/staging"
-        exit 0
-        ;;
-    *)
-        echo "unknown option: $1" >&2
-        exit 2
-        ;;
-esac
+for arg in "$@"; do
+    case "$arg" in
+        --arch=aarch64) HOST_ARCH=aarch64 ;;
+        --arch=x86_64) HOST_ARCH=x86_64 ;;
+        --help|-h)
+            echo "usage: $0 [--arch=aarch64|--arch=x86_64]"
+            echo "  Stage the Steam bootstrap and glibc runtime under VINIX_STEAM_BUILD_DIR/staging."
+            exit 0
+            ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+BUILD_DIR="${VINIX_STEAM_BUILD_DIR:-$SCRIPT_DIR/build-$HOST_ARCH-steam}"
+DOWNLOADS="${VINIX_STEAM_DOWNLOADS:-$BUILD_DIR/downloads}"
+STAGING="$BUILD_DIR/staging"
+ROOT="$STAGING/usr/libexec/vinix-steam/root"
+HELPERS="$STAGING/usr/libexec/vinix-steam/bin"
 
-for tool in curl python3 tar xz file clang ld.lld; do
+for tool in curl tar xz file clang ld.lld; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing build tool: $tool" >&2
         exit 1
@@ -54,23 +52,7 @@ if [ ! -f "$DOWNLOADS/steam.deb" ]; then
 fi
 rm -rf "$BUILD_DIR/steam-deb"
 mkdir -p "$BUILD_DIR/steam-deb"
-python3 - "$DOWNLOADS/steam.deb" "$BUILD_DIR/steam-deb" <<'EOF'
-import io, sys, tarfile
-from pathlib import Path
-deb = Path(sys.argv[1]).read_bytes()
-out = Path(sys.argv[2])
-assert deb.startswith(b"!<arch>\n"), "not a Debian package"
-offset = 8
-while offset + 60 <= len(deb):
-    header = deb[offset:offset + 60]
-    name = header[0:16].decode().strip().rstrip("/")
-    size = int(header[48:58].decode().strip())
-    payload = deb[offset + 60:offset + 60 + size]
-    if name.startswith(("control.tar", "data.tar")):
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as archive:
-            archive.extractall(out / name.split(".")[0])
-    offset += 60 + size + (size & 1)
-EOF
+"$SCRIPT_DIR/build-support/steam/unpack-deb" "$DOWNLOADS/steam.deb" "$BUILD_DIR/steam-deb"
 steam_version="$(sed -n 's/^Version: //p' "$BUILD_DIR/steam-deb/control/control")"
 bootstrap="$BUILD_DIR/steam-deb/data/usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz"
 if [ ! -f "$bootstrap" ]; then
@@ -81,6 +63,10 @@ echo "  steam-launcher $steam_version"
 install -m644 "$bootstrap" "$STAGING/usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz"
 install -m644 "$BUILD_DIR/steam-deb/data/usr/share/pixmaps/steam.png" \
     "$STAGING/usr/share/pixmaps/steam.png"
+mkdir -p "$STAGING/usr/share/licenses/steam-launcher"
+install -m644 "$BUILD_DIR/steam-deb/data/usr/share/doc/steam-launcher/copyright" \
+    "$BUILD_DIR/steam-deb/data/usr/share/doc/steam/steam_subscriber_agreement.txt.gz" \
+    "$STAGING/usr/share/licenses/steam-launcher/"
 printf '%s\n' "${steam_version#*:}" > "$STAGING/usr/share/vinix/steam-launcher-version"
 
 fetch_index() {
@@ -117,7 +103,7 @@ client_libraries_amd64=(libglib2.0-0 libxi6 libxrender1 libxrandr2 \
 # Steam's launch scripts are bash and lean on GNU tar, xz, coreutils,
 # findutils and util-linux's getopt; the image's busybox has none of the
 # options they use.
-guest_tools=(bash coreutils tar xz-utils gzip grep sed mawk findutils \
+guest_tools=(bash coreutils tar xz-utils gzip bzip2 grep sed mawk findutils \
     diffutils debianutils util-linux xdg-user-dirs dbus-daemon dbus-x11)
 # Package management, documentation, init scripts and the bits a maintainer
 # script would have generated are not part of a runtime that is never
@@ -132,14 +118,14 @@ for name in "${ignored[@]}"; do
 done
 
 echo "=== staging the i386 glibc runtime ==="
-python3 "$SCRIPT_DIR/build-support/debian-root.py" \
+"$SCRIPT_DIR/build-support/debian-root" \
     --index "$(fetch_index i386)" --mirror "$DEBIAN_MIRROR" \
     --cache "$DOWNLOADS/i386" --root "$ROOT" \
     --manifest "$BUILD_DIR/i386-packages" "${ignore_flags[@]}" \
     "${guest_libraries[@]}" "${client_libraries_i386[@]}"
 
 echo "=== staging the x86-64 glibc runtime and tools ==="
-python3 "$SCRIPT_DIR/build-support/debian-root.py" \
+"$SCRIPT_DIR/build-support/debian-root" \
     --index "$(fetch_index amd64)" --mirror "$DEBIAN_MIRROR" \
     --cache "$DOWNLOADS/amd64" --root "$ROOT" \
     --manifest "$BUILD_DIR/amd64-packages" "${ignore_flags[@]}" \
@@ -158,7 +144,7 @@ find "$ROOT" -type l | while IFS= read -r link; do
         cp "$real" "$link"
     elif [ -d "$real" ]; then
         rm -f "$link"
-        ln -s "$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$real" "$link")" "$link"
+        ln -s "$("$SCRIPT_DIR/build-support/steam/relative-link" "$real" "$link")" "$link"
     fi
 done
 
@@ -169,6 +155,14 @@ for architecture in i386 x86_64; do
     for pulse in "$pulse_dir"/pulseaudio/libpulsecommon-*.so; do
         [ -f "$pulse" ] || continue
         ln -snf "pulseaudio/$(basename "$pulse")" "$pulse_dir/$(basename "$pulse")"
+    done
+    # Debian Mesa's Gallium entry points can be identical copies after
+    # extraction. Keep their names and share the large binary in the ISO.
+    dri="$pulse_dir/dri"
+    for driver in "$dri"/*_dri.so; do
+        if [ "$driver" != "$dri/swrast_dri.so" ] && cmp -s "$dri/swrast_dri.so" "$driver"; then
+            ln -f "$dri/swrast_dri.so" "$driver"
+        fi
     done
 done
 
@@ -212,6 +206,15 @@ for loader in lib/ld-linux.so.2 lib64/ld-linux-x86-64.so.2; do
         exit 1
     fi
 done
+if [ "$HOST_ARCH" = x86_64 ]; then
+    # Native x86-64 ELF files name these glibc paths. The Debian multiarch
+    # directories are outside musl's normal library search paths.
+    mkdir -p "$STAGING/lib" "$STAGING/lib64"
+    ln -s ../usr/libexec/vinix-steam/root/lib64/ld-linux-x86-64.so.2 \
+        "$STAGING/lib64/ld-linux-x86-64.so.2"
+    ln -s ../usr/libexec/vinix-steam/root/lib/x86_64-linux-gnu "$STAGING/lib/x86_64-linux-gnu"
+    ln -s ../libexec/vinix-steam/root/usr/lib/x86_64-linux-gnu "$STAGING/usr/lib/x86_64-linux-gnu"
+fi
 for tool in bash tar xz env uname realpath md5sum cmp find getopt xdg-user-dir; do
     if [ ! -x "$ROOT/usr/bin/$tool" ]; then
         echo "the x86-64 tool set is missing /usr/bin/$tool" >&2
@@ -223,14 +226,14 @@ done
 # that syscall against glibc's thread head and aborts when QEMU returns ENOSYS.
 # Compile the small guest-only shim without host headers or startup objects.
 echo "=== building the i386 Steam robust-list shim ==="
-python3 "$SCRIPT_DIR/build-support/steam/compile-v-robust.py" "$BUILD_DIR/robust-i386-v.c" --i386
+"$SCRIPT_DIR/build-support/steam/compile-v-robust" "$BUILD_DIR/robust-i386-v.c" --i386
 clang --target=i386-linux-gnu -fPIC -shared -nostdlib -O2 -fno-builtin -fvisibility=hidden -fuse-ld=lld \
     -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-label -Wno-unused-parameter \
     -Wl,-soname,libvinix-steam-robust.so \
     -o "$ROOT/usr/lib/i386-linux-gnu/libvinix-steam-robust.so" \
     "$BUILD_DIR/robust-i386-v.c" "$SCRIPT_DIR/build-support/steam/robust-syscall.S"
 echo "=== building the x86-64 Steam robust-list shim ==="
-python3 "$SCRIPT_DIR/build-support/steam/compile-v-robust.py" "$BUILD_DIR/robust-x86_64-v.c"
+"$SCRIPT_DIR/build-support/steam/compile-v-robust" "$BUILD_DIR/robust-x86_64-v.c"
 clang --target=x86_64-linux-gnu -fPIC -shared -nostdlib -O2 -fno-builtin -fvisibility=hidden -fuse-ld=lld \
     -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-label -Wno-unused-parameter \
     -Wl,-soname,libvinix-steam-robust.so \
@@ -262,22 +265,33 @@ install -m755 "$SCRIPT_DIR/build-support/steam/steam-runtime-launcher-service" \
     "$HELPERS/steam-runtime-launcher-service"
 # steamwebhelper.sh insists on a steamrt entry point even when the Steam
 # client runs with STEAM_RUNTIME=0. The wrapper uses GNU env for the script's
-# leading `--`, then starts Chromium with the software GL settings that work
-# on Vinix's translated X11 display.
+# leading `--`, then starts Chromium with the guest architecture's software
+# rendering settings.
 mkdir -p "$HELPERS/steamrt-direct"
-install -m755 "$SCRIPT_DIR/build-support/steam/steamrt-entry-point" \
+steamrt_entry_point=steamrt-entry-point
+if [ "$HOST_ARCH" = x86_64 ]; then
+    steamrt_entry_point=steamrt-entry-point-amd64
+fi
+install -m755 "$SCRIPT_DIR/build-support/steam/$steamrt_entry_point" \
     "$HELPERS/steamrt-direct/_v2-entry-point"
 mkdir -p "$HELPERS/steamrt-direct/bin"
 install -m755 "$SCRIPT_DIR/build-support/steam/steam-runtime-launcher-service" \
     "$HELPERS/steamrt-direct/bin/steam-runtime-launcher-service"
-for helper in zenity ldd uname tar; do
+for helper in bash zenity ldd uname; do
     install -m755 "$SCRIPT_DIR/build-support/steam/$helper" "$HELPERS/$helper"
 done
-install -m755 "$SCRIPT_DIR/build-support/steam/qemu-dns.py" "$HELPERS/qemu-dns"
+"$SCRIPT_DIR/build-support/build-validation-guest" --arch "$HOST_ARCH" --static \
+    --output "$HELPERS/qemu-dns"
 # Steam's WebUI transport resolves the PID behind its loopback socket through
 # lsof -P -F upnR -i TCP@127.0.0.1:<port>. The BusyBox applet has different
 # output and cannot perform the required socket lookup.
-install -m755 "$SCRIPT_DIR/build-support/steam/lsof" "$STAGING/usr/bin/lsof"
+"$SCRIPT_DIR/build-support/steam/build-guest" --arch "$HOST_ARCH" --static --output "$BUILD_DIR/steam-guest-helpers"
+install -m755 "$BUILD_DIR/steam-guest-helpers" "$STAGING/usr/bin/lsof"
+install -m755 "$BUILD_DIR/steam-guest-helpers" "$HELPERS/tar"
+"$SCRIPT_DIR/build-support/build-validation-guest" --arch "$HOST_ARCH" --static \
+    --source "$SCRIPT_DIR/tests/steam/syscall-probes/main.v" \
+    --output "$BUILD_DIR/steam-syscall-probe"
+install -m755 "$BUILD_DIR/steam-syscall-probe" "$STAGING/usr/bin/steam-syscall-probe"
 # Valve's runtime scripts start with #!/bin/bash. The desktop build installs
 # this only into an image that has no bash of its own.
 install -m755 "$SCRIPT_DIR/build-support/steam/bash" "$STAGING/usr/libexec/vinix-steam/bash"

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
 
 import os
 import math
-import ui2
+import ui
 
 #include "@VMODROOT/heap_tracker.h"
 #include "@VMODROOT/grapher_heap_test_guard.h"
@@ -13,11 +14,35 @@ fn C.vinix_heap_end() u64
 fn C.vinix_grapher_heap_require_tracking()
 fn C.vinix_grapher_heap_require_clean()
 
+fn test_grapher_parser_success_rejection_and_constant_evaluation_release_scratch_storage() {
+	deep := '('.repeat(grapher_depth_limit + 1) + 'x' + ')'.repeat(grapher_depth_limit + 1)
+	defer { unsafe { deep.free() } }
+	C.vinix_heap_begin()
+	witness := []u8{len: 16}
+	C.vinix_grapher_heap_require_tracking()
+	unsafe { witness.free() }
+	for _ in 0 .. 1000 {
+		program := grapher_parse('sin(x)+x^2') or { panic('expected expression') }
+		value := (unsafe { &program }).evaluate(0)
+		assert value.valid && value.value == 0
+		assert grapher_parse('sin(') == none
+		assert grapher_parse('x trailing') == none
+		assert grapher_parse(deep) == none
+		constant := grapher_constant('2^3^2') or { panic('expected constant') }
+		assert constant == 512
+		assert grapher_constant('x+1') == none
+		assert grapher_constant('sqrt(-1)') == none
+		assert grapher_constant('sin(') == none
+	}
+	C.vinix_grapher_heap_require_clean()
+	assert C.vinix_heap_end() == 0
+}
+
 fn test_grapher_repeated_parse_evaluation_and_plot_release_owned_memory() {
 	mut app := GrapherApp{}
 	app.initialize()
 	begin_frame_elements()
-	free_tree(app.build(ui2.rect(0, 0, 840, 636))!)
+	free_tree(app.build(ui.rect(0, 0, 840, 636))!)
 	C.vinix_heap_begin()
 	for _ in 0 .. 100 {
 		for source in ['sin(x)*exp(-x^2/10)', '1/(x-.123)', 'sqrt(x)', 'floor(x)', '2^3^2', 'sin(',
@@ -30,7 +55,7 @@ fn test_grapher_repeated_parse_evaluation_and_plot_release_owned_memory() {
 		app.handle('grapher.zoom_in')!
 		app.handle('grapher.zoom_out')!
 		app.handle('grapher.reset')!
-		for size in [ui2.rect(0, 0, 840, 636), ui2.rect(0, 0, 440, 410), ui2.rect(0, 0, 1600, 900)]! {
+		for size in [ui.rect(0, 0, 840, 636), ui.rect(0, 0, 440, 410), ui.rect(0, 0, 1600, 900)]! {
 			begin_frame_elements()
 			free_tree(app.build(size)!)
 		}
@@ -181,7 +206,7 @@ fn test_grapher_repeated_document_open_save_and_failures_release_owned_memory() 
 		app.save_graph_document()
 		assert app.document_status == 'grapher.document_invalid_path'
 		begin_frame_elements()
-		free_tree(app.build(ui2.rect(0, 0, 840, 636))!)
+		free_tree(app.build(ui.rect(0, 0, 840, 636))!)
 		assert C.unlink(&char(path.str)) == 0
 		app.close_app()
 		app.close_app()
@@ -252,7 +277,7 @@ fn test_grapher_repeated_png_exports_and_path_failures_release_owned_memory() {
 		app.export_png()
 		assert app.export_status == 'grapher.png_invalid'
 		begin_frame_elements()
-		free_tree(app.build(ui2.rect(0, 0, 840, 636))!)
+		free_tree(app.build(ui.rect(0, 0, 840, 636))!)
 		assert C.unlink(&char(path.str)) == 0
 		app.close_app()
 		app.close_app()
@@ -266,7 +291,7 @@ fn test_grapher_complete_compact_paging_keyboard_resize_and_languages_release_al
 	defer { set_desktop_language(previous) }
 	mut app := GrapherApp{}
 	app.initialize()
-	for size in [ui2.rect(0, 0, 840, 626), ui2.rect(0, 0, 280, 320), ui2.rect(0, 0, 180, 96)]! {
+	for size in [ui.rect(0, 0, 840, 626), ui.rect(0, 0, 280, 320), ui.rect(0, 0, 180, 96)]! {
 		for page in ['grapher.page.graph', 'grapher.page.document', 'grapher.page.csv', 'grapher.page.png', 'grapher.page.svg']! {
 			app.handle(page)!
 			begin_frame_elements()
@@ -279,9 +304,9 @@ fn test_grapher_complete_compact_paging_keyboard_resize_and_languages_release_al
 		app.initialize()
 		for language in desktop_languages {
 			set_desktop_language(language)
-			for size in [ui2.rect(0, 0, 840, 626), ui2.rect(0, 0, 599, 452),
-				ui2.rect(0, 0, 600, 451), ui2.rect(0, 0, 280, 320), ui2.rect(0, 0, 180, 96),
-				ui2.rect(0, 0, 32, 32), ui2.rect(0, 0, 0, 0)]! {
+			for size in [ui.rect(0, 0, 840, 626), ui.rect(0, 0, 599, 452),
+				ui.rect(0, 0, 600, 451), ui.rect(0, 0, 280, 320), ui.rect(0, 0, 180, 96),
+				ui.rect(0, 0, 32, 32), ui.rect(0, 0, 0, 0)]! {
 				for page in ['grapher.page.graph', 'grapher.page.document', 'grapher.page.csv', 'grapher.page.png', 'grapher.page.svg']! {
 					app.handle(page)!
 					begin_frame_elements()
@@ -289,12 +314,12 @@ fn test_grapher_complete_compact_paging_keyboard_resize_and_languages_release_al
 				}
 			}
 			begin_frame_elements()
-			free_tree(app.build(ui2.rect(0, 0, 280, 320))!)
+			free_tree(app.build(ui.rect(0, 0, 280, 320))!)
 			app.key_input('\x0c')
 			for _ in 0 .. 9 {
 				app.key_input('\t')
 				begin_frame_elements()
-				free_tree(app.build(ui2.rect(0, 0, 280, 320))!)
+				free_tree(app.build(ui.rect(0, 0, 280, 320))!)
 				assert app.compact_page == grapher_page_for_field(app.focus)
 			}
 		}
@@ -320,10 +345,11 @@ fn test_grapher_repeated_svg_stream_failure_escaping_and_nonfinite_model_retain_
 			assert app.plot()
 			assert !app.write_graph_svg(-1)
 		}
-		mut stream := GrapherSvgStream{fd: -1}
+		mut stream := &GrapherSvgStream{fd: -1}
 		stream.text('& < > " \' Ж 日本語')
 		stream.text('\xef\xbf\xbf')
 		assert !stream.ok
+		unsafe { free(stream) }
 		app.values[0] = GrapherValue{valid: true, value: math.inf(1)}
 		assert !app.write_graph_svg(-1)
 		app.set_field(0, 'x+1')
@@ -379,7 +405,7 @@ fn test_grapher_repeated_svg_export_existing_paths_and_cleanup_retain_zero_bytes
 		app.export_svg()
 		assert app.export_status == 'grapher.svg_failed' && !os.exists(path)
 		begin_frame_elements()
-		free_tree(app.build(ui2.rect(0, 0, 280, 320))!)
+		free_tree(app.build(ui.rect(0, 0, 280, 320))!)
 		app.close_app()
 		app.close_app()
 	}

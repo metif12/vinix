@@ -1,6 +1,7 @@
 module file
 
 import kbudget
+import krandom
 import resource
 import proc
 import klock
@@ -11,6 +12,7 @@ import event
 import event.eventstruct
 import memory
 import memory.mmap
+import pagecache
 import time
 import usercopy
 import lib
@@ -18,6 +20,8 @@ import security
 
 pub const f_dupfd = 0
 pub const f_dupfd_cloexec = 1030
+pub const f_dupfd_query = 1027
+pub const f_created_query = 1028
 pub const f_setpipe_sz = 1031
 pub const f_getpipe_sz = 1032
 pub const f_getfd = 1
@@ -35,8 +39,8 @@ pub const f_ofd_setlkw = 38
 pub const f_getlk = 5
 pub const f_setlk = 6
 pub const f_setlkw = 7
-pub const f_getown = 8
-pub const f_setown = 9
+pub const f_setown = 8
+pub const f_getown = 9
 pub const f_setsig = 10
 pub const f_getsig = 11
 pub const f_setown_ex = 15
@@ -60,11 +64,15 @@ mut:
 }
 
 pub const fd_cloexec = 1
+pub const drm_client_name_max_len = 64
 
 pub struct Handle {
 pub mut:
 	kernel_charge kbudget.Charge
 	l             klock.Lock
+	// Shared by dup/fork. Lazily created only for sleepable I/O backends;
+	// l still protects metadata, including publication of this owned gate.
+	io_gate       voidptr
 	resource      &resource.Resource = unsafe { nil }
  // The path resource stays alive across blocking/delegated opens and for
  // metadata through Handle.node, even when resource is a different device.
@@ -73,10 +81,41 @@ pub mut:
 	// so that passing the resulting descriptor cannot erase the device gate.
 	mac_device bool
 	mac_block_device bool
+	// Opened from a device of the seat, by this login session (0: by the
+	// system). Checked at every use; see proc/login.v.
+	seat_gated bool
+	// Whether this open created its file; immutable before table publication.
+	// Duplicates and fork retain this same description.
+	created bool
+	seat_owner u32
+	// Set before publication for DRM data opens. Dup and fork share it.
+	drm_client_id u64
+	// The handle lock protects the optional DRM client name and its length.
+	drm_client_name [drm_client_name_max_len]u8
+	drm_client_name_len u8
+	// The DRM device's clients lock protects the links.
+	drm_client_prev &Handle = unsafe { nil }
+	drm_client_next &Handle = unsafe { nil }
+	// The handle lock protects process attribution after publication.
+	drm_client_process proc.ProcessIdentity
+	drm_client_authenticated bool
+	// Owned by a sysfs attribute that presents IDs in its opener's namespace.
+	// Nil represents the initial user namespace.
+	sysfs_user_namespace &proc.Namespace = unsafe { nil }
+	// One view belongs to the shared /proc/net/tcp or tcp6 description. Nil denotes
+	// the initial namespace for either identity.
+	proc_tcp_net_namespace &proc.Namespace = unsafe { nil }
+	proc_tcp_user_namespace &proc.Namespace = unsafe { nil }
 	node          voidptr
 	// Identity of the mount traversed at open, rather than the inode's aliases.
 	// Mount entries are permanent; fs resolves namespace copies by mount id.
 	mount         lib.MountContext
+	// One writer pin belongs to this shared open description, not each FD.
+	mount_writer  voidptr
+	text_writer   resource.TextAccess
+	// One actual-attachment pin for this description's entire retained lifetime.
+	// Dup/fork, in-flight lookups, mappings and queued rights share the pin.
+	mount_description voidptr
 	refcount      int
 	loc           i64
 	flags         int
@@ -89,9 +128,9 @@ pub mut:
 	dirlist_valid bool
 	dirlist       []stat.Dirent
 	dirlist_index u64
-	// Who F_SETOWN made the file's owner, a F_OWNER_* kind and an id, and the
-	// signal F_SETSIG chose. They are recorded, so that a program reads back
-	// what it set; I/O readiness raises no SIGIO here.
+	// The F_OWNER_* kind and kernel PID number selected by F_SETOWN, under l.
+	// Getters map attached tasks into the caller's namespace. This stores a
+	// number, not a retained PID identity; I/O readiness raises no SIGIO here.
 	owner_type int
 	owner_id   int
 	signal     int
@@ -102,6 +141,7 @@ pub mut:
 __global (
 	handle_released fn (voidptr)
 	mount_policy_flags fn (&lib.MountContext) u64
+	mount_writer_released fn (voidptr)
 )
 
 // on_handle_released has `f` called with a handle's node as the handle is
@@ -112,6 +152,10 @@ pub fn on_handle_released(f fn (voidptr)) {
 
 pub fn on_mount_flags(f fn (&lib.MountContext) u64) {
 	mount_policy_flags = f
+}
+
+pub fn on_mount_writer_released(f fn (voidptr)) {
+	mount_writer_released = f
 }
 
 // A Handle is the open-file description shared by dup() and fork(). Its
@@ -128,16 +172,31 @@ fn (mut this Handle) unref() {
 		return
 	}
 
+	this.destroy_io_gate()
 	kbudget.release(this.kernel_charge)
-	release_flock(this)
+	release_description_locks(this, false)
+	this.text_writer.release()
 	mut res := this.resource
-	res.unref(voidptr(this)) or {}
+	if this.flags & resource.o_path != 0 && stat.isifo(res.stat.mode) {
+		// An O_PATH pipe description owns a reference, with no read or write end.
+		resource.release_resource(mut res)
+	} else {
+		res.unref(voidptr(this)) or {}
+	}
  if this.origin_resource != unsafe { nil } {
   mut origin := this.origin_resource
   resource.release_resource(mut origin)
  }
+	if this.mount_writer != unsafe { nil } && mount_writer_released != unsafe { nil } {
+		mount_writer_released(this.mount_writer)
+	}
 	if this.node != unsafe { nil } && voidptr(handle_released) != unsafe { nil } {
 		handle_released(this.node)
+	}
+	// Keep unmount busy until every filesystem/resource close callback above
+	// has finished. The remaining bookkeeping only frees this handle's memory.
+	if this.mount_description != unsafe { nil } && mount_description_released != unsafe { nil } {
+		mount_description_released(this.mount_description)
 	}
 	unsafe {
 		this.dirlist.free()
@@ -183,11 +242,27 @@ pub const pollwrnorm = 0x100
 // POLLERR and POLLHUP are reported even when userspace did not ask for them.
 // In particular, readers use POLLHUP to notice that the final writer of a
 // pipe has gone away and drain it to EOF.
-fn poll_revents(status int, requested i16) i16 {
+fn poll_revents(status int, requested i16, selecting bool) i16 {
+	if selecting {
+		// Select sleeps until one of its requested sets has a ready bit.
+		// HUP contributes only to reads; ERR contributes to reads/writes.
+		// Neither is an exceptional condition (Linux's POLL*_SET masks).
+		mut ready := i16(0)
+		if requested & i16(pollin) != 0 && status & (pollin | 0x40 | 0x80 | pollhup | pollerr | pollnval) != 0 {
+			ready |= i16(pollin)
+		}
+		if requested & i16(pollout) != 0 && status & (pollout | pollwrnorm | 0x200 | pollerr | pollnval) != 0 {
+			ready |= i16(pollout)
+		}
+		if requested & i16(pollpri) != 0 && status & (pollpri | pollnval) != 0 {
+			ready |= i16(pollpri)
+		}
+		return ready
+	}
 	return (i16(status) & requested) | (i16(status) & i16(pollerr | pollhup))
 }
 
-fn ppoll(fds &PollFD, nfds u64, tmo_p &time.TimeSpec, sigmask &u64) (u64, u64) {
+fn ppoll(fds &PollFD, nfds u64, tmo_p &time.TimeSpec, sigmask &u64, selecting bool) (u64, u64) {
 	if voidptr(sigmask) != unsafe { nil } {
 		mut t := proc.current_thread()
 		proc.begin_wait_mask(mut t, *sigmask)
@@ -204,14 +279,19 @@ fn ppoll(fds &PollFD, nfds u64, tmo_p &time.TimeSpec, sigmask &u64) (u64, u64) {
 		if voidptr(tmo_p) != unsafe { nil } && tmo_p.tv_sec == 0 && tmo_p.tv_nsec == 0 {
 			return 0, 0
 		}
-		mut sleeper := eventstruct.Event{}
-		mut sleep_storage := [unsafe { &sleeper }]!
+		// The event only lives for this synchronous wait. V promoted the local
+		// Event when its address escaped through the listener list, retaining
+		// one slab object on every interrupted poll(NULL, 0, ...).
+		mut sleeper := unsafe { &eventstruct.Event(C.vinix_stack_alloc(sizeof(eventstruct.Event))) }
+		unsafe { *sleeper = eventstruct.Event{} }
+		mut sleep_storage := unsafe { &&eventstruct.Event(C.vinix_stack_alloc(sizeof(voidptr))) }
+		unsafe { *sleep_storage = sleeper }
 		mut timer := &time.Timer(unsafe { nil })
 		if voidptr(tmo_p) != unsafe { nil } {
 			timer = time.new_timer(*tmo_p)
-			sleep_storage[0] = &timer.event
+			unsafe { *sleep_storage = &timer.event }
 		}
-		mut sleep_events := unsafe { event.stack_list(&sleep_storage[0], sleep_storage.len) }
+		mut sleep_events := unsafe { event.stack_list(sleep_storage, 1) }
 		defer {
 			if voidptr(timer) != unsafe { nil } {
 				timer.disarm()
@@ -256,12 +336,20 @@ fn ppoll(fds &PollFD, nfds u64, tmo_p &time.TimeSpec, sigmask &u64) (u64, u64) {
 			ret++
 			continue
 		}
+		// Path-only descriptions are metadata handles, not pollable files.
+		// POLLNVAL is unconditional, including an empty requested event mask.
+		if fd.handle.flags & resource.o_path != 0 {
+			fd.unref()
+			fdd.revents = pollnval
+			ret++
+			continue
+		}
 
 		mut resource_ := fd.handle.resource
 
-		status := resource_.status
+		status := resource.poll_state(mut resource_, fd.handle.flags & resource.o_accmode, int(fdd.events)).status
 
-		revents := poll_revents(status, fdd.events)
+		revents := poll_revents(status, fdd.events, selecting)
 		if revents != 0 {
 			fdd.revents = revents
 			ret++
@@ -320,7 +408,8 @@ fn ppoll(fds &PollFD, nfds u64, tmo_p &time.TimeSpec, sigmask &u64) (u64, u64) {
 		// whereas an event's pending wake can be consumed by another poller.
 		for i in 0 .. fdlist.len {
 			mut fdd := unsafe { &fds[fdnums[i]] }
-			fdd.revents = poll_revents(fdlist[i].handle.resource.status, fdd.events)
+			state := resource.poll_state(mut fdlist[i].handle.resource, fdlist[i].handle.flags & resource.o_accmode, int(fdd.events))
+			fdd.revents = poll_revents(state.status, fdd.events, selecting)
 			if fdd.revents != 0 { ret++ }
 		}
 		if ret != 0 { return ret, 0 }
@@ -336,50 +425,61 @@ fn ppoll(fds &PollFD, nfds u64, tmo_p &time.TimeSpec, sigmask &u64) (u64, u64) {
 // timeout and signal mask in kernel memory across that wait: dereferencing the
 // caller's virtual addresses after the scheduler has run can fault in EL1, and
 // malformed userspace pointers must return EFAULT rather than crash the kernel.
-pub fn syscall_ppoll(_ voidptr, user_fds u64, nfds u64, user_timeout u64, user_sigmask u64) (u64, u64) {
-	if nfds > 4096 {
-		return errno.err, errno.einval
-	}
-	pagemap := proc.current_thread().process.pagemap
-
-	scratch := proc.reserve_kernel(.scratch, nfds * 128 + 256) or { return errno.err, errno.get() }
-	defer { kbudget.release(scratch) }
-	mut pollfds := []PollFD{len: int(nfds)} @[freed]
-	defer {
-		unsafe { pollfds.free() }
-	}
-	if nfds != 0
-		&& !usercopy.copy_from_user(unsafe { voidptr(&pollfds[0]) }, user_fds, nfds * sizeof(PollFD)) {
-		return errno.err, errno.efault
-	}
-
+pub fn syscall_ppoll(_ voidptr, user_fds u64, nfds_word u64, user_timeout u64, user_sigmask u64, sigset_size u64) (u64, u64) {
+	// Linux imports/validates the timeout, then the mask, before the poll
+	// array. nfds is unsigned int, whereas sigset_size uses the full ABI word.
+	nfds := u64(u32(nfds_word))
 	// Fixed-array locals escape to the heap when their elements' addresses
 	// reach another function, even through unsafe. The wait is synchronous;
 	// these explicit caller-stack slots remain live across its sleep.
 	timeout_storage := unsafe { &time.TimeSpec(C.vinix_stack_alloc(sizeof(time.TimeSpec))) }
 	mut timeout_ptr := &time.TimeSpec(unsafe { nil })
+	mut deadline := time.TimeSpec{}
 	if user_timeout != 0 {
 		if !usercopy.copy_from_user(voidptr(timeout_storage), user_timeout, sizeof(time.TimeSpec)) {
 			return errno.err, errno.efault
 		}
+		if timeout_storage.tv_sec < 0 || timeout_storage.tv_nsec < 0
+			|| timeout_storage.tv_nsec >= 1000000000 {
+			return errno.err, errno.einval
+		}
 		timeout_ptr = timeout_storage
+		deadline = select_deadline(unsafe { *timeout_storage })
 	}
 
 	sigmask_storage := unsafe { &u64(C.vinix_stack_alloc(sizeof(u64))) }
-	mut sigmask_ptr := &u64(unsafe { nil })
 	if user_sigmask != 0 {
+		if sigset_size != sizeof(u64) { return errno.err, errno.einval }
 		if !usercopy.copy_from_user(voidptr(sigmask_storage), user_sigmask, sizeof(u64)) {
 			return errno.err, errno.efault
 		}
-		sigmask_ptr = sigmask_storage
+		mut masked_thread := proc.current_thread()
+		proc.begin_wait_mask(mut masked_thread, unsafe { *sigmask_storage })
 	}
-	ret, err := poll_user_fds(pagemap, user_fds, mut pollfds, nfds, timeout_ptr, sigmask_ptr)
+	// Mask import errors leave the timeout untouched. Once core polling starts,
+	// Linux returns remaining time even for count/array errors and ignores a
+	// refused timeout copyout. Finish before syscall-exit signal delivery.
+	defer { select_finish_timeout(user_timeout, deadline, false) }
+	if nfds > 4096 { return errno.err, errno.einval }
+	pagemap := proc.current_thread().process.pagemap
+	scratch := proc.reserve_kernel(.scratch, nfds * 128 + 256) or { return errno.err, errno.get() }
+	defer { kbudget.release(scratch) }
+	mut pollfds := []PollFD{len: int(nfds)} @[freed]
+	defer { unsafe { pollfds.free() } }
+	if nfds != 0
+		&& !usercopy.copy_from_user(unsafe { voidptr(&pollfds[0]) }, user_fds, nfds * sizeof(PollFD)) {
+		return errno.err, errno.efault
+	}
+	if user_timeout != 0 { unsafe { *timeout_storage = select_remaining(deadline) } }
+	ret, err := poll_user_fds(pagemap, user_fds, mut pollfds, nfds, timeout_ptr, unsafe { nil })
 	return ret, err
 }
 
 // poll(2), which x86-64 Linux programs call rather than ppoll: musl's DNS
 // resolver among them. The timeout is in milliseconds, and negative for none.
-pub fn syscall_poll(_ voidptr, user_fds u64, nfds u64, timeout_ms u64) (u64, u64) {
+pub fn syscall_poll(_ voidptr, user_fds u64, nfds_word u64, timeout_ms u64) (u64, u64) {
+	// Linux's native entrypoint declares nfds as unsigned int.
+	nfds := u64(u32(nfds_word))
 	if nfds > 4096 {
 		return errno.err, errno.einval
 	}
@@ -418,15 +518,21 @@ fn poll_user_fds(pagemap &memory.Pagemap, user_fds u64, mut pollfds []PollFD, nf
 	if nfds != 0 {
 		fds_ptr = unsafe { &pollfds[0] }
 	}
-	ret, err := ppoll(fds_ptr, nfds, timeout_ptr, sigmask_ptr)
-	if err != 0 {
+	ret, err := ppoll(fds_ptr, nfds, timeout_ptr, sigmask_ptr, false)
+	// Linux publishes revents even when a handled signal interrupts the wait.
+	// Copyout failure still takes precedence over the interrupted result.
+	if err != 0 && err != errno.eintr {
 		return ret, err
 	}
-	if nfds != 0
-		&& !usercopy.copy_to_pagemap(pagemap, user_fds, unsafe { voidptr(&pollfds[0]) }, nfds * sizeof(PollFD)) {
-		return errno.err, errno.efault
+	// Only revents is output. fd/events can occupy read-only pages, and a
+	// later refused store must leave earlier entries published in array order.
+	for i := u64(0); i < nfds; i++ {
+		if !usercopy.copy_to_pagemap(pagemap, user_fds + i * sizeof(PollFD) + __offsetof(PollFD, revents),
+			unsafe { voidptr(&pollfds[int(i)].revents) }, sizeof(i16)) {
+			return errno.err, errno.efault
+		}
 	}
-	return ret, 0
+	return ret, err
 }
 
 // Streams synchronize their own queues and may sleep without the shared offset lock.
@@ -436,6 +542,10 @@ fn stream_mode(mode u32) bool {
 }
 
 pub fn (mut this Handle) mac_check(access u32) ? {
+	if this.seat_gated && !proc.seat_allows(this.seat_owner) {
+		errno.set(errno.eacces)
+		return none
+	}
 	if !proc.mac_trusted() && this.mac_device {
 		if this.mac_block_device || !proc.mac_allows(proc.mac_current_domain(), proc.mac_device_type, access) {
 			errno.set(errno.eacces); return none
@@ -447,15 +557,26 @@ pub fn (mut this Handle) mac_check(access u32) ? {
 
 pub fn (mut this Handle) read(buf voidptr, count u64) ?i64 {
 	this.mac_check(proc.mac_read)?
+	// Directories are enumerated with getdents, never exposed as byte files.
+	// This also applies to zero-count and kernel-buffer reads.
+	if stat.isdir(this.resource.stat.mode) {
+		errno.set(errno.eisdir)
+		return none
+	}
 	if stream_mode(this.resource.stat.mode) {
-		return this.resource.read(voidptr(this), buf, 0, count)
+		ret := this.resource.read(voidptr(this), buf, 0, count)?
+		// A read of the keyboard may have waited across a change of seat.
+		// What it then got was typed for someone else: it is not delivered.
+		if this.seat_gated && !proc.seat_allows(this.seat_owner) {
+			errno.set(errno.eacces)
+			return none
+		}
+		return ret
 	}
-	this.l.acquire()
-	defer {
-		this.l.release()
-	}
+	sleepable := this.io_enter()?
+	defer { this.io_leave(sleepable) }
 	start := u64(this.loc)
-	ret := this.resource.read(voidptr(this), buf, start, count) or { return none }
+	ret := this.io_read(sleepable, buf, start, count) or { return none }
 	if stat.isreg(this.resource.stat.mode) { proc.account_file_transfer(ret, false) }
 	this.loc += ret
 	if ret > 0 && stat.isreg(this.resource.stat.mode) {
@@ -509,6 +630,13 @@ pub fn (mut this Handle) read_to_user(address u64, count u64) ?i64 {
 		return none
 	}
 	mode := this.resource.stat.mode
+	// Reject the type before probing a destination or allocating scratch:
+	// Linux's directory read operation never touches the user buffer.
+	if stat.isdir(mode) {
+		this.mac_check(proc.mac_read)?
+		errno.set(errno.eisdir)
+		return none
+	}
 	// What a pipe, a socket or a device gives up is gone from it: find out
 	// that there is nowhere to put it before taking it.
 	if !stat.isreg(mode) && !usercopy.writable(address) {
@@ -530,6 +658,7 @@ pub fn (mut this Handle) read_to_user(address u64, count u64) ?i64 {
 		return none
 	}
 	defer {
+		krandom.explicit_bzero(buffer, uint(size))
 		unsafe { free(buffer) }
 	}
 	// A file or disk can be read in chunks. A stream supplies one piece;
@@ -577,10 +706,8 @@ pub fn (mut this Handle) write(buf voidptr, count u64) ?i64 {
 	if stream_mode(this.resource.stat.mode) {
 		return this.resource.write(voidptr(this), buf, 0, count)
 	}
-	this.l.acquire()
-	defer {
-		this.l.release()
-	}
+	sleepable := this.io_enter()?
+	defer { this.io_leave(sleepable) }
 	// Recheck file policy for every operation, including descriptions opened
 	// before chattr sealed the inode. All write/writev/sendfile/splice paths
 	// pass through here; testing only at open lets an old FD bypass the seal.
@@ -597,17 +724,17 @@ pub fn (mut this Handle) write(buf voidptr, count u64) ?i64 {
 	mut ret := i64(0)
 	if this.flags & resource.o_append != 0 && stat.isreg(this.resource.stat.mode) {
 		limit := proc.soft_limit(proc.current_thread().process, proc.rlimit_fsize)
-		appended := resource.append_write(mut res, voidptr(this), buf, count, limit)?
+		appended := this.io_append(sleepable, buf, count, limit)?
 		ret = appended.written
 		this.loc = i64(appended.end)
 	} else {
 		allowed := limited_write_count(this.resource, u64(this.loc), count)?
-		ret = this.resource.write(voidptr(this), buf, u64(this.loc), allowed)?
+		ret = this.io_write(sleepable, buf, u64(this.loc), allowed)?
 		this.loc += ret
 	}
 	if stat.isreg(this.resource.stat.mode) { proc.account_file_transfer(ret, true) }
 	if this.flags & resource.o_dsync != 0 {
-		resource.sync_resource(mut res, voidptr(this)) or { return none }
+		this.io_sync(sleepable) or { return none }
 	}
 	return ret
 }
@@ -617,15 +744,19 @@ pub fn (mut this Handle) write(buf voidptr, count u64) ?i64 {
 // message any family takes: a stream takes them as it takes any, and a
 // datagram too long to send is refused by its family, with EMSGSIZE, rather
 // than cut in two here.
-pub fn (mut this Handle) write_from_user(address u64, count u64) ?i64 {
-	if count == 0 {
+pub fn (mut this Handle) write_from_user(address u64, requested u64) ?i64 {
+	if requested == 0 {
 		return this.write(unsafe { nil }, 0)
 	}
-	if !usercopy.user_range(address, count) {
+	if !usercopy.user_range(address, requested) {
 		errno.set(errno.efault)
 		return none
 	}
-	limit := if stat.issock(this.resource.stat.mode) {
+	bound := resource.write_request_limit(mut this.resource)
+	count := if bound != 0 && bound < requested { bound } else { requested }
+	limit := if bound != 0 {
+		count
+	} else if stat.issock(this.resource.stat.mode) {
 		user_io_message_max + 1
 	} else {
 		user_io_chunk
@@ -641,6 +772,7 @@ pub fn (mut this Handle) write_from_user(address u64, count u64) ?i64 {
 		return none
 	}
 	defer {
+		krandom.explicit_bzero(buffer, uint(size))
 		unsafe { free(buffer) }
 	}
 	mut done := u64(0)
@@ -734,6 +866,8 @@ pub fn fdnum_close(_process &proc.Process, fdnum int, do_lock bool) ? {
 	// POSIX record locks are process-owned and closing any descriptor for the
 	// inode releases that process' locks, even when another dup remains open.
 	release_posix_locks(handle.resource, process.pid)
+	mut closed := handle.resource
+	resource.descriptor_closed(mut closed, process.pid)
 	handle.unref()
 	fd.release_descriptor()
 }
@@ -760,12 +894,16 @@ pub fn fdnum_create_from_fd(_process &proc.Process, fd &FD, oldfd int, specific 
 		errno.set(errno.einval)
 		return none
 	}
+	if !descriptor_mount_admitted(fd) {
+		errno.set(errno.ebusy)
+		return none
+	}
 	if specific == false {
 		// The lowest free number from oldfd up: in the table, or the first
 		// one past its end, which the table grows to hold.
 		mut i := oldfd
 		for ; i < limit && i < process.fds.len; i++ {
-			if process.fds[i] == unsafe { nil } {
+			if process.fds[i] == unsafe { nil } && !fd_number_reserved_locked(process, i) {
 				process.fds[i] = voidptr(fd)
 				return i
 			}
@@ -781,6 +919,10 @@ pub fn fdnum_create_from_fd(_process &proc.Process, fd &FD, oldfd int, specific 
 			errno.set(errno.ebadf)
 			return none
 		}
+		if fd_number_reserved_locked(process, oldfd) {
+			errno.set(errno.ebusy)
+			return none
+		}
 		if oldfd >= process.fds.len && !grow_fd_table(mut process, oldfd) {
 			errno.set(errno.emfile)
 			return none
@@ -789,6 +931,37 @@ pub fn fdnum_create_from_fd(_process &proc.Process, fd &FD, oldfd int, specific 
 		process.fds[oldfd] = voidptr(fd)
 		return oldfd
 	}
+}
+
+// Adopt two privately constructed descriptors together. On refusal neither
+// table slot changes and the caller still owns both references; on success
+// the table owns them. Both borrowed output words are kernel scratch.
+pub fn fdnum_create_pair(_process &proc.Process, first &FD, second &FD, numbers &i32) bool {
+	mut process := if _process == unsafe { nil } { proc.current_thread().process } else { unsafe { _process } }
+	process.fds_lock.acquire()
+	defer { process.fds_lock.release() }
+	if !descriptor_mount_admitted(first) || !descriptor_mount_admitted(second) {
+		errno.set(errno.ebusy)
+		return false
+	}
+	limit := if process.rlimits[proc.rlimit_nofile].cur < u64(proc.max_fds) {
+		int(process.rlimits[proc.rlimit_nofile].cur)
+	} else { proc.max_fds }
+	mut first_num := -1
+	mut second_num := -1
+	for number in 0 .. limit {
+		if number < process.fds.len && process.fds[number] != unsafe { nil } { continue }
+		if fd_number_reserved_locked(process, number) { continue }
+		if first_num < 0 { first_num = number } else { second_num = number; break }
+	}
+	if second_num < 0 || (second_num >= process.fds.len && !grow_fd_table(mut process, second_num)) {
+		errno.set(errno.emfile)
+		return false
+	}
+	process.fds[first_num] = voidptr(first)
+	process.fds[second_num] = voidptr(second)
+	unsafe { numbers[0] = i32(first_num); numbers[1] = i32(second_num) }
+	return true
 }
 
 // Make room in a descriptor table for `fdnum`, doubling it until there is. The
@@ -884,6 +1057,16 @@ fn fd_create_adopting_resource(mut res resource.Resource, flags int) ?&FD {
 	new_handle.resource = unsafe { res }
 	new_handle.refcount = 1
 	new_handle.flags = flags & resource.file_status_flags_mask
+	access := flags & resource.o_accmode
+	if stat.isreg(res.stat.mode) && (access == resource.o_wronly || access == resource.o_rdwr) {
+		new_handle.text_writer.acquire(new_handle.resource, false) or {
+			failure := errno.get()
+			kbudget.release(fd_charge)
+			new_handle.unref()
+			errno.set(failure)
+			return none
+		}
+	}
 
 	mut new_fd := &FD{kernel_charge: fd_charge}
 	new_fd.handle = new_handle
@@ -966,16 +1149,38 @@ pub fn fdnum_dup(_old_process &proc.Process, oldfdnum int, _new_process &proc.Pr
 	new_fd.refcount = 1
 	katomic.inc(mut &oldfd.handle.refcount)
 
-	new_fdnum := fdnum_create_from_fd(new_process, new_fd, newfdnum, specific) or {
-		new_fd.unref()
-		return none
-	}
-
+	// Finalize the descriptor while it is still owned by this call. Once
+	// inserted, another thread may close it or fork a snapshot of its flags.
 	new_fd.flags = flags & resource.file_descriptor_flags_mask
 	if cloexec {
 		new_fd.flags |= resource.o_cloexec
 	}
 
+	new_fdnum := fdnum_create_from_fd(new_process, new_fd, newfdnum, specific) or {
+		new_fd.unref()
+		return none
+	}
+
+	return new_fdnum
+}
+
+// A new close-on-exec descriptor in the calling process for the open-file
+// description behind `source`, on which the caller holds a reference:
+// pidfd_getfd(2) receives another process's descriptor this way.
+pub fn fdnum_receive(source &FD) ?int {
+	process := proc.current_thread().process
+	charge := proc.reserve_kernel_for(process.kernel_owner, .descriptor, 128)?
+	mut new_fd := unsafe { &FD(malloc(sizeof(FD))) }
+	unsafe { C.memcpy(new_fd, source, sizeof(FD)) }
+	new_fd.kernel_charge = charge
+	new_fd.refcount = 1
+	mut handle := source.handle
+	katomic.inc(mut &handle.refcount)
+	new_fd.flags = resource.o_cloexec
+	new_fdnum := fdnum_create_from_fd(process, new_fd, 0, false) or {
+		new_fd.unref()
+		return none
+	}
 	return new_fdnum
 }
 
@@ -1038,17 +1243,17 @@ pub fn syscall_fsync(_ voidptr, fdnum int) (u64, u64) {
 	defer { fd.unref() }
 	mut handle := fd.handle
 	handle.mac_check(proc.mac_write) or { return errno.err, errno.get() }
-	handle.l.acquire()
-	defer { handle.l.release() }
 	if handle.flags & resource.o_path != 0 {
 		return errno.err, errno.ebadf
 	}
+	sleepable := handle.io_enter() or { return errno.err, errno.get() }
+	defer { handle.io_leave(sleepable) }
 	mut res := handle.resource
 	mode := res.stat.mode
 	if !stat.isreg(mode) && !stat.isdir(mode) && !stat.isblk(mode) {
 		return errno.err, errno.einval
 	}
-	resource.sync_resource(mut res, voidptr(handle)) or { return errno.err, errno.get() }
+	handle.io_sync(sleepable) or { return errno.err, errno.get() }
 	return 0, 0
 }
 
@@ -1064,15 +1269,13 @@ pub fn syscall_ftruncate(_ voidptr, fdnum int, length i64) (u64, u64) {
 	}
 
 	mut handle := fd.handle
-	handle.mac_check(proc.mac_write) or { return errno.err, errno.get() }
+	if handle.flags & resource.o_path != 0 { return errno.err, errno.ebadf }
 	mut res := handle.resource
-
-	if stat.isdir(res.stat.mode) {
-		return errno.err, errno.eisdir
-	}
-	if handle.flags & resource.o_accmode == resource.o_rdonly {
+	access := handle.flags & resource.o_accmode
+	if !stat.isreg(res.stat.mode) || (access != resource.o_wronly && access != resource.o_rdwr) {
 		return errno.err, errno.einval
 	}
+	handle.mac_check(proc.mac_write) or { return errno.err, errno.get() }
 	// An immutable or append-only file cannot be truncated.
 	if resource.is_protected(mut res) {
 		return errno.err, errno.eperm
@@ -1096,19 +1299,30 @@ pub fn pread_to_kernel(fdnum int, buf voidptr, count u64, offset i64) (u64, u64)
 }
 
 fn pread(fdnum int, buf voidptr, count u64, offset i64, to_user bool) (u64, u64) {
-	if offset < 0 || count > u64(0x7fffffffffffffff) - u64(offset) {
+	if offset < 0 {
 		return errno.err, errno.einval
 	}
-	if to_user && !usercopy.user_range(u64(buf), count) {
-		return errno.err, errno.efault
-	}
-
 	mut fd := fd_from_fdnum(unsafe { nil }, fdnum) or { return errno.err, errno.get() }
-	defer {
-		fd.unref()
-	}
+	defer { fd.unref() }
+	err := validate_positioned_io(fd, u64(buf), count, u64(offset), to_user)
+	if err != 0 { return errno.err, err }
+	return pread_pinned_descriptor(mut fd, buf, count, offset, to_user)
+}
 
+fn validate_positioned_io(fd &FD, address u64, count u64, offset u64, to_user bool) u64 {
+	if fd.handle.flags & resource.o_path != 0 { return errno.ebadf }
+	if fd.handle.resource is resource.NoByteIOResource { return errno.espipe }
+	if count > u64(0x7fffffffffffffff) - offset { return errno.einval }
+	if to_user && !usercopy.user_range(address, count) { return errno.efault }
+	return 0
+}
+
+// Borrow a descriptor held by the caller for the complete positioned operation.
+// The caller has already validated the offset and buffer range. In particular,
+// a vector syscall must not resolve the descriptor number for each segment.
+pub fn pread_pinned_descriptor(mut fd FD, buf voidptr, count u64, offset i64, to_user bool) (u64, u64) {
 	mut handle := fd.handle
+	if handle.flags & resource.o_path != 0 { return errno.err, errno.ebadf }
 	handle.mac_check(proc.mac_read) or { return errno.err, errno.get() }
 
 	mode := handle.resource.stat.mode
@@ -1127,14 +1341,14 @@ fn pread(fdnum int, buf voidptr, count u64, offset i64, to_user bool) (u64, u64)
 		return 0, 0
 	}
 	if !to_user {
-		handle.l.acquire()
-		read := handle.resource.read(voidptr(handle), buf, u64(offset), count) or {
-			handle.l.release()
+		sleepable := handle.io_enter() or { return errno.err, errno.get() }
+		read := handle.io_read(sleepable, buf, u64(offset), count) or {
+			handle.io_leave(sleepable)
 			return errno.err, errno.get()
 		}
 		if stat.isreg(mode) { proc.account_file_transfer(read, false) }
 		if read > 0 && stat.isreg(mode) { handle.sequential_read(u64(offset), u64(read)) }
-		handle.l.release()
+		handle.io_leave(sleepable)
 		return u64(read), 0
 	}
 	scratch := proc.reserve_kernel(.scratch, (if count < user_io_chunk { count } else { user_io_chunk }) * 2 + 128) or { return errno.err, errno.get() }
@@ -1143,19 +1357,22 @@ fn pread(fdnum int, buf voidptr, count u64, offset i64, to_user bool) (u64, u64)
 	if buffer == unsafe { nil } {
 		return errno.err, errno.enomem
 	}
-	defer { unsafe { free(buffer) } }
+	defer { krandom.explicit_bzero(buffer, uint(if count < user_io_chunk { count } else { user_io_chunk })); unsafe { free(buffer) } }
 	mut done := u64(0)
 	for done < count {
 		chunk := if count - done < user_io_chunk { count - done } else { user_io_chunk }
-		handle.l.acquire()
-		read := handle.resource.read(voidptr(handle), buffer, u64(offset) + done, chunk) or {
-			handle.l.release()
+		sleepable := handle.io_enter() or {
+			if done != 0 { return done, 0 }
+			return errno.err, errno.get()
+		}
+		read := handle.io_read(sleepable, buffer, u64(offset) + done, chunk) or {
+			handle.io_leave(sleepable)
 			if done != 0 { return done, 0 }
 			return errno.err, errno.get()
 		}
 		if stat.isreg(mode) { proc.account_file_transfer(read, false) }
 		if read > 0 && stat.isreg(mode) { handle.sequential_read(u64(offset) + done, u64(read)) }
-		handle.l.release()
+		handle.io_leave(sleepable)
 		if read <= 0 { break }
 		if !usercopy.copy_to_user(u64(buf) + done, buffer, u64(read)) {
 			if done != 0 { return done, 0 }
@@ -1168,19 +1385,29 @@ fn pread(fdnum int, buf voidptr, count u64, offset i64, to_user bool) (u64, u64)
 }
 
 pub fn syscall_pwrite(_ voidptr, fdnum int, buf voidptr, count u64, offset i64) (u64, u64) {
-	if offset < 0 || count > u64(0x7fffffffffffffff) - u64(offset) {
+	if offset < 0 {
 		return errno.err, errno.einval
 	}
-	if !usercopy.user_range(u64(buf), count) {
-		return errno.err, errno.efault
-	}
-
 	mut fd := fd_from_fdnum(unsafe { nil }, fdnum) or { return errno.err, errno.get() }
-	defer {
-		fd.unref()
-	}
+	defer { fd.unref() }
+	err := validate_positioned_io(fd, u64(buf), count, u64(offset), true)
+	if err != 0 { return errno.err, err }
+	return pwrite_pinned_descriptor(mut fd, buf, count, offset)
+}
 
+// Same borrowed ownership and validated-range contract as the read helper.
+pub fn pwrite_pinned_descriptor(mut fd FD, buf voidptr, count u64, offset i64) (u64, u64) {
+	return pwrite_pinned(mut fd, buf, count, offset, true)
+}
+
+// A bounded vector write supplies its complete kernel buffer in one call.
+pub fn pwrite_pinned_from_kernel(mut fd FD, buf voidptr, count u64, offset i64) (u64, u64) {
+	return pwrite_pinned(mut fd, buf, count, offset, false)
+}
+
+fn pwrite_pinned(mut fd FD, buf voidptr, requested u64, offset i64, from_user bool) (u64, u64) {
 	mut handle := fd.handle
+	if handle.flags & resource.o_path != 0 { return errno.err, errno.ebadf }
 	handle.mac_check(proc.mac_write) or { return errno.err, errno.get() }
 
 	mut res := handle.resource
@@ -1203,21 +1430,34 @@ pub fn syscall_pwrite(_ voidptr, fdnum int, buf voidptr, count u64, offset i64) 
 	}
 	if !security.user_device_write_allowed(mut res) { return errno.err, errno.get() }
 
+	bound := resource.write_request_limit(mut res)
+	count := if bound != 0 && bound < requested { bound } else { requested }
 	allowed := limited_write_count(res, u64(offset), count) or {
 		return errno.err, errno.get()
 	}
 	if allowed == 0 { return 0, 0 }
-	scratch := proc.reserve_kernel(.scratch, (if allowed < user_io_chunk { allowed } else { user_io_chunk }) * 2 + 128) or { return errno.err, errno.get() }
- defer { kbudget.release(scratch) }
- buffer := unsafe { malloc(if allowed < user_io_chunk { allowed } else { user_io_chunk }) }
-	if buffer == unsafe { nil } {
+	size := if bound != 0 || allowed < user_io_chunk { allowed } else { user_io_chunk }
+	scratch := if from_user {
+		proc.reserve_kernel(.scratch, size * 2 + 128) or { return errno.err, errno.get() }
+	} else {
+		kbudget.Charge{}
+	}
+	defer { if from_user { kbudget.release(scratch) } }
+	buffer := if from_user { unsafe { malloc(size) } } else { buf } @[freed]
+	if from_user && buffer == unsafe { nil } {
 		return errno.err, errno.enomem
 	}
-	defer { unsafe { free(buffer) } }
+	defer {
+		if from_user {
+			krandom.explicit_bzero(buffer, uint(size))
+			unsafe { free(buffer) }
+		}
+	}
 	mut done := u64(0)
 	for done < allowed {
-		chunk := if allowed - done < user_io_chunk { allowed - done } else { user_io_chunk }
-		if !usercopy.copy_from_user(buffer, u64(buf) + done, chunk) {
+		chunk := if allowed - done < size { allowed - done } else { size }
+		address := u64(buf) + done
+		if from_user && !usercopy.copy_from_user(buffer, address, chunk) {
 			if done != 0 { return done, 0 }
 			return errno.err, errno.efault
 		}
@@ -1225,15 +1465,20 @@ pub fn syscall_pwrite(_ voidptr, fdnum int, buf voidptr, count u64, offset i64) 
 			if done != 0 { return done, 0 }
 			return errno.err, errno.get()
 		}
-		handle.l.acquire()
-		written := res.write(voidptr(handle), buffer, u64(offset) + done, chunk) or {
-			handle.l.release()
+		sleepable := handle.io_enter() or {
+			security.end_user_device_write(block_token)
+			if done != 0 { return done, 0 }
+			return errno.err, errno.get()
+		}
+		data := if from_user { buffer } else { voidptr(address) }
+		written := handle.io_write(sleepable, data, u64(offset) + done, chunk) or {
+			handle.io_leave(sleepable)
 			security.end_user_device_write(block_token)
 			if done != 0 { return done, 0 }
 			return errno.err, errno.get()
 		}
 		if stat.isreg(mode) { proc.account_file_transfer(written, true) }
-		handle.l.release()
+		handle.io_leave(sleepable)
 		security.end_user_device_write(block_token)
 		if written <= 0 { break }
 		done += u64(written)
@@ -1290,56 +1535,93 @@ pub fn syscall_fallocate(_ voidptr, fdnum int, mode int, offset i64, length i64)
 	return 0, 0
 }
 
-// Dispatch cache advice when supported; other resources may ignore hints.
-pub fn syscall_fadvise64(_ voidptr, fdnum int, offset i64, length i64, advice int) (u64, u64) {
-	if offset < 0 || length < 0 || advice < 0 || advice > 5 {
-		return errno.err, errno.einval
-	}
-
-	mut fd := fd_from_fdnum(unsafe { nil }, fdnum) or { return errno.err, errno.get() }
-	defer {
-		fd.unref()
-	}
-	fd.handle.mac_check(proc.mac_read) or { return errno.err, errno.get() }
-
+// Resolve the fd before interpreting the range. Linux only treats FIFOs as
+// ESPIPE here; a socket can accept and ignore a valid hint.
+pub fn syscall_fadvise64(_ voidptr, fdnum i32, offset i64, length i64, advice i32) (u64, u64) {
+	mut fd := fd_from_fdnum(unsafe { nil }, int(fdnum)) or { return errno.err, errno.get() }
+	defer { fd.unref() }
 	mut handle := fd.handle
 	if handle.flags & resource.o_path != 0 {
 		return errno.err, errno.ebadf
 	}
 	mut res := handle.resource
 	mode := res.stat.mode
-	if stat.isifo(mode) || stat.issock(mode) || mode & stat.ifmt == stat.ifpipe {
+	if stat.isifo(mode) || mode & stat.ifmt == stat.ifpipe {
 		return errno.err, errno.espipe
 	}
+	if length < 0 || advice < 0 || advice > 5 {
+		return errno.err, errno.einval
+	}
+	handle.mac_check(proc.mac_read) or { return errno.err, errno.get() }
 	if advice <= 2 {
 		handle.l.acquire()
-		handle.read_advice = advice
+		handle.read_advice = int(advice)
 		handle.read_streak = 0
 		handle.read_ahead_end = 0
 		handle.l.release()
+		return 0, 0
 	}
-	resource.advise_resource(mut res, voidptr(handle), u64(offset), u64(length), advice) or {
+	if advice != pagecache.willneed && advice != pagecache.dontneed {
+		return 0, 0
+	}
+	// Linux rounds the start of DONTNEED up to a page. Negative offsets
+	// between -PAGE_SIZE and zero therefore discard from the start of the
+	// file. Other negative starts name pages beyond any possible file.
+	from_start := advice == pagecache.dontneed && offset < 0 && offset > -i64(memory.page_size)
+	if offset < 0 && !from_start { return 0, 0 }
+	start := if from_start { i64(0) } else { offset }
+	count := if from_start || length > i64(0x7fffffffffffffff) - start { i64(0) } else { length }
+	// Prefetch and cache eviction are best effort, even when storage fails.
+	resource.advise_resource(mut res, voidptr(handle), u64(start), u64(count), int(advice)) or {}
+	return 0, 0
+}
+
+// readahead(fd, offset, count): POSIX_FADV_WILLNEED for a readable regular
+// file or block device, as Linux's ksys_readahead. A descriptor that is not
+// open for reading (O_PATH included) is EBADF; any other kind of file, or a
+// count beyond the signed range, is EINVAL. Linux accepts a negative offset,
+// which names no page to read.
+pub fn syscall_readahead(_ voidptr, fd_word u64, offset i64, count u64) (u64, u64) {
+	mut fd := fd_from_fdnum(unsafe { nil }, int(i32(u32(fd_word)))) or { return errno.err, errno.ebadf }
+	defer {
+		fd.unref()
+	}
+	mut handle := fd.handle
+	access := handle.flags & resource.o_accmode
+	if handle.flags & resource.o_path != 0 || (access != resource.o_rdonly && access != resource.o_rdwr) {
+		return errno.err, errno.ebadf
+	}
+	mut res := handle.resource
+	mode := res.stat.mode
+	if !stat.isreg(mode) && !stat.isblk(mode) {
+		return errno.err, errno.einval
+	}
+	if i64(count) < 0 {
+		return errno.err, errno.einval
+	}
+	if offset < 0 {
+		return 0, 0
+	}
+	handle.mac_check(proc.mac_read) or { return errno.err, errno.get() }
+	resource.advise_resource(mut res, voidptr(handle), u64(offset), count, 3) or {
 		return errno.err, errno.get()
 	}
 	return 0, 0
 }
 
 pub fn syscall_sync_file_range(_ voidptr, fdnum int, offset i64, count i64, flags u32) (u64, u64) {
+	mut fd := fd_from_fdnum(unsafe { nil }, int(i32(fdnum))) or { return errno.err, errno.get() }
+	defer { fd.unref() }
+	if fd.handle.flags & resource.o_path != 0 { return errno.err, errno.ebadf }
+
 	if offset < 0 || count < 0 || flags & ~u32(0x7) != 0
 		|| u64(count) > u64(0x7fffffffffffffff) - u64(offset) {
 		return errno.err, errno.einval
 	}
 
-	mut fd := fd_from_fdnum(unsafe { nil }, fdnum) or { return errno.err, errno.get() }
-	defer {
-		fd.unref()
-	}
 	fd.handle.mac_check(proc.mac_write) or { return errno.err, errno.get() }
-	access := fd.handle.flags & resource.o_accmode
-	if access != resource.o_wronly && access != resource.o_rdwr {
-		return errno.err, errno.ebadf
-	}
-	if !stat.isreg(fd.handle.resource.stat.mode) {
+	mode := fd.handle.resource.stat.mode
+	if !stat.isreg(mode) && !stat.isblk(mode) && !stat.isdir(mode) {
 		return errno.err, errno.espipe
 	}
 	// A synchronous whole-resource flush is a conservative implementation of
@@ -1366,6 +1648,17 @@ pub fn syscall_fcntl(_ voidptr, fdnum int, cmd int, arg u64) (u64, u64) {
 
 	mut ret := u64(0)
 
+	if handle.flags & resource.o_path != 0 {
+		match cmd {
+			f_dupfd, f_dupfd_cloexec, f_dupfd_query, f_created_query,
+			f_getfd, f_setfd, f_getfl {}
+			else {
+				fd.unref()
+				return errno.err, errno.ebadf
+			}
+		}
+	}
+
 	if cmd == f_getlk || cmd == f_ofd_getlk {
 		fd.handle.mac_check(proc.mac_inspect) or { failure := errno.get(); fd.unref(); return errno.err, failure }
 	}
@@ -1374,11 +1667,32 @@ pub fn syscall_fcntl(_ voidptr, fdnum int, cmd int, arg u64) (u64, u64) {
 	}
 	if cmd == f_add_seals {
 		fd.handle.mac_check(proc.mac_metadata) or { failure := errno.get(); fd.unref(); return errno.err, failure }
+		access := handle.flags & resource.o_accmode
+		if access != resource.o_wronly && access != resource.o_rdwr {
+			fd.unref()
+			return errno.err, errno.eperm
+		}
 	}
 	if cmd == f_get_seals {
 		fd.handle.mac_check(proc.mac_inspect) or { failure := errno.get(); fd.unref(); return errno.err, failure }
 	}
 	match cmd {
+		f_created_query {
+			ret = if handle.created { u64(1) } else { u64(0) }
+			fd.unref()
+		}
+		f_dupfd_query {
+			// Compare open descriptions, including O_PATH and descriptions
+			// inherited through fork. Retain both descriptions until the
+			// comparison; either missing descriptor returns EBADF.
+			mut other := fd_from_fdnum(unsafe { nil }, int(u32(arg))) or {
+				fd.unref()
+				return errno.err, errno.ebadf
+			}
+			ret = if voidptr(other.handle) == voidptr(handle) { u64(1) } else { u64(0) }
+			other.unref()
+			fd.unref()
+		}
 		f_dupfd {
 			ret = u64(fdnum_dup(unsafe { nil }, fdnum, unsafe { nil }, int(arg), 0, false, false) or {
 				fd.unref()
@@ -1399,19 +1713,19 @@ pub fn syscall_fcntl(_ voidptr, fdnum int, cmd int, arg u64) (u64, u64) {
 		f_getpipe_sz {
 			if !stat.isifo(handle.resource.stat.mode) {
 				fd.unref()
-				return errno.err, errno.einval
+				return errno.err, errno.ebadf
 			}
 			mut res := handle.resource
 			ret = resource.pipe_capacity(mut res) or {
 				fd.unref()
-				return errno.err, errno.einval
+				return errno.err, errno.ebadf
 			}
 			fd.unref()
 		}
 		f_setpipe_sz {
 			if !stat.isifo(handle.resource.stat.mode) {
 				fd.unref()
-				return errno.err, errno.einval
+				return errno.err, errno.ebadf
 			}
 			mut res := handle.resource
 			ret = resource.set_pipe_capacity(mut res, arg) or {
@@ -1458,15 +1772,7 @@ pub fn syscall_fcntl(_ voidptr, fdnum int, cmd int, arg u64) (u64, u64) {
 			fd.unref()
 		}
 		f_ofd_getlk, f_ofd_setlk, f_ofd_setlkw {
-			// Open-file-description locks are served by the per-process record
-			// locks: every lock a process holds is on one of its descriptions,
-			// and Vinix threads never contend for one against each other.
-			posix_cmd := match cmd {
-				f_ofd_getlk { f_getlk }
-				f_ofd_setlk { f_setlk }
-				else { f_setlkw }
-			}
-			lock_ret, lock_errno := fcntl_lock(mut handle, posix_cmd, arg)
+			lock_ret, lock_errno := fcntl_lock(mut handle, cmd, arg)
 			fd.unref()
 			if lock_errno != 0 {
 				return lock_ret, lock_errno
@@ -1477,15 +1783,32 @@ pub fn syscall_fcntl(_ voidptr, fdnum int, cmd int, arg u64) (u64, u64) {
 		f_setown {
 			// A negative id names a process group.
 			id := int(i32(u32(arg)))
+			if id == -2147483648 {
+				fd.unref()
+				return errno.err, errno.einval
+			}
+			target := if id < 0 { -id } else { id }
+			global := proc.pid_number_id(target)
+			if target != 0 && global == 0 {
+				fd.unref()
+				return errno.err, errno.esrch
+			}
+			handle.l.acquire()
 			handle.owner_type = if id < 0 { f_owner_pgrp } else { f_owner_pid }
-			handle.owner_id = if id < 0 { -id } else { id }
+			handle.owner_id = global
+			handle.l.release()
 			fd.unref()
 		}
 		f_getown {
-			ret = if handle.owner_type == f_owner_pgrp {
-				u64(-i64(handle.owner_id))
+			handle.l.acquire()
+			kind := handle.owner_type
+			global := handle.owner_id
+			handle.l.release()
+			target := proc.pid_owner_number(global, kind)
+			ret = if kind == f_owner_pgrp {
+				u64(-i64(target))
 			} else {
-				u64(handle.owner_id)
+				u64(target)
 			}
 			fd.unref()
 		}
@@ -1501,11 +1824,22 @@ pub fn syscall_fcntl(_ voidptr, fdnum int, cmd int, arg u64) (u64, u64) {
 					fd.unref()
 					return errno.err, errno.einval
 				}
+				global := proc.pid_number_id(int(owner[1]))
+				if owner[1] != 0 && global == 0 {
+					fd.unref()
+					return errno.err, errno.esrch
+				}
+				handle.l.acquire()
 				handle.owner_type = int(owner[0])
-				handle.owner_id = int(owner[1])
+				handle.owner_id = global
+				handle.l.release()
 			} else {
-				owner[0] = i32(handle.owner_type)
-				owner[1] = i32(handle.owner_id)
+				handle.l.acquire()
+				kind := handle.owner_type
+				global := handle.owner_id
+				handle.l.release()
+				owner[0] = i32(kind)
+				owner[1] = i32(proc.pid_owner_number(global, kind))
 				if !usercopy.copy_to_user(arg, voidptr(&owner[0]), 8) {
 					fd.unref()
 					return errno.err, errno.efault
@@ -1554,20 +1888,23 @@ pub fn syscall_mmap(_ voidptr, addr voidptr, length u64, prot_and_flags u64, fdn
 
 	mut resource_ := &resource.Resource(unsafe { nil })
 	mut fd := &FD(unsafe { nil })
+	mut prot := int((prot_and_flags >> 32) & 0xffffffff)
+	flags := int(prot_and_flags & 0xffffffff)
+	file_backed := flags & mmap.map_anonymous == 0
 
-	if fdnum != -1 {
-		fd = fd_from_fdnum(unsafe { nil }, fdnum) or { return errno.err, errno.get() }
+	// MAP_ANONYMOUS ignores fd entirely, including invalid descriptors and
+	// upper register bits left by Linux libc. File descriptors are C ints.
+	if file_backed {
+		fd = fd_from_fdnum(unsafe { nil }, int(i32(fdnum))) or { return errno.err, errno.get() }
 		resource_ = fd.handle.resource
 	}
 
 	defer {
-		if fdnum != -1 {
+		if file_backed {
 			fd.unref()
 		}
 	}
 
-	prot := int((prot_and_flags >> 32) & 0xffffffff)
-	flags := int(prot_and_flags & 0xffffffff)
 	sharing := flags & (mmap.map_shared | mmap.map_private)
 	if sharing != mmap.map_shared && sharing != mmap.map_private {
 		return errno.err, errno.einval
@@ -1610,13 +1947,19 @@ pub fn syscall_mmap(_ voidptr, addr voidptr, length u64, prot_and_flags u64, fdn
 				return errno.err, errno.eacces
 			}
 			// Nor may mprotect() make it writable later.
-			map_flags |= mmap.map_no_write
+			map_flags |= mmap.map_no_write | mmap.map_read_only_handle
 		}
 	}
 
 	mut mapping_handle := voidptr(0)
-	if fdnum != -1 {
+	if file_backed {
 		mapping_handle = voidptr(fd.handle)
+	}
+	// personality(READ_IMPLIES_EXEC): readable memory that may be executable is
+	// mapped executable as well, as on Linux; not a file on a noexec mount.
+	if prot & mmap.prot_read != 0 && map_flags & mmap.map_no_exec == 0
+		&& proc.current_personality() & proc.read_implies_exec != 0 {
+		prot |= mmap.prot_exec
 	}
 	ret := mmap.mmap(process.pagemap, addr, length, prot, map_flags, resource_, offset, mapping_handle, retain_mmap_handle, release_mmap_handle) or {
 		return errno.err, errno.get()
@@ -1654,6 +1997,10 @@ pub fn adopt_passed_handle(handle &Handle) ?&FD {
 }
 
 fn release_unopened_resource(mut res resource.Resource, flags int) {
+	if flags & resource.o_path != 0 && stat.isifo(res.stat.mode) {
+		resource.release_resource(mut res)
+		return
+	}
 	// FIFO open counted an end and an owned device open may have side effects.
 	// Use caller-stack Handle storage while returning that adopted reference.
 	handle := unsafe { &Handle(C.vinix_stack_alloc(sizeof(Handle))) }

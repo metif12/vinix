@@ -11,7 +11,7 @@ module main
 
 // The default theme's title bar height, for sizing a window before its
 // theme is known — an AppFactory declares a height in the abstract.
-const default_title_height = 34
+const default_title_height = 22
 
 // The invisible resize target at each corner remains large enough to grab at
 // either logical scale, while the frame cannot be collapsed past a useful
@@ -23,6 +23,34 @@ const window_min_width = 180
 const window_min_body_height = 96
 
 // ── Windows ────────────────────────────────────────────────────────
+
+// Windows 7's caption buttons hang from the window's top edge as one group:
+// minimise, maximise, then a wider close, six pixels in from the frame's outer
+// edge. A width includes the dividing line on the button's left, and the
+// group's last column is its right edge. The 19 rows start under the frame's
+// outer line and end with the group's own lower edge, whose two outer corners
+// are rounded.
+const aero_caption_minimize_width = 28
+const aero_caption_maximize_width = 27
+const aero_caption_close_width = 48
+const aero_caption_width = aero_caption_minimize_width + aero_caption_maximize_width +
+	aero_caption_close_width
+const aero_caption_height = 19
+const aero_caption_inset = 6
+const aero_caption_radius = 4
+// The icon that leads a title, under the themes that show one.
+const title_icon_size = 16
+
+// Windows XP's caption buttons are three 21-pixel squares two pixels apart,
+// six in from the window's edge and five down from its top, with corners
+// rounded by three pixels inside a white line.
+const luna_caption_size = 21
+const luna_caption_gap = 2
+const luna_caption_inset = 6
+const luna_caption_top = 5
+const luna_caption_radius = 3
+// A Luna window's upper corners.
+const luna_corner_radius = 8
 
 // ── Window contents ────────────────────────────────────────────────
 // ── Application interiors ──────────────────────────────────────────
@@ -48,6 +76,13 @@ const catalina_button_text = u32(0x262626)
 const catalina_button_disabled_edge = u32(0xd5d5d5)
 const catalina_button_disabled_face = u32(0xf5f5f5)
 const catalina_button_disabled_text = u32(0xa5a5a5)
+// The flat faces as one-colour palettes, made once: an array literal at the
+// call is a new allocation every time a button is drawn.
+const catalina_button_face_palette = [catalina_button_face, catalina_button_face]
+const catalina_button_disabled_edge_palette = [catalina_button_disabled_edge,
+	catalina_button_disabled_edge]
+const catalina_button_disabled_face_palette = [catalina_button_disabled_face,
+	catalina_button_disabled_face]
 // The default face is the softer blue of docs/catalina-reference/
 // push-buttons-focus-default.png, with tighter corners than the white bezel.
 // Its side edge was measured on rows 4-16; the rows the corners hide continue
@@ -126,7 +161,32 @@ const files_folder_icon = u32(0x5b8def)
 const files_file_icon = u32(0x9aa5b5)
 const files_sidebar_bg = u32(0xf3f5f9)
 const files_sidebar_selected = u32(0xdfe7f5)
-const files_sidebar_icon = u32(0x6d82a0)
+const files_sidebar_glyph = u32(0x586b84)
+// The default theme's Files toolbar: borderless icon buttons, and the views as
+// one segmented control whose chosen segment is a raised white tile.
+const files_toolbar_glyph = u32(0x465264)
+const files_toolbar_glyph_disabled = u32(0xbcc3ce)
+const files_segment_groove = u32(0xebeef3)
+const files_segment_selected = u32(0xffffff)
+const files_segment_shadow = u32(0xcdd3dc)
+const files_segment_glyph = u32(0x6b7588)
+const files_segment_glyph_selected = u32(0x1f2a3c)
+// What a borderless toolbar button is tinted with under the pointer.
+const toolbar_button_tint = u32(0x1d2939)
+// The native apps' shared controls (controls.v): a white push button with a
+// hairline edge, the window's main action in a deeper accent, and a chosen
+// option tinted with the accent rather than filled with it.
+const control_face = u32(0xffffff)
+const control_edge = u32(0xc5ccd7)
+const control_ink = u32(0x30394a)
+const control_disabled_face = u32(0xf5f6f9)
+const control_disabled_edge = u32(0xe3e7ed)
+const control_disabled_ink = u32(0xa3acb9)
+const control_primary_face = u32(0x2f6fe4)
+const control_primary_edge = u32(0x285fc6)
+const control_chosen_face = u32(0xe8f0ff)
+const control_chosen_edge = u32(0xa5c1f3)
+const control_chosen_ink = u32(0x1f56c2)
 
 // Finder in Catalina 10.15.7, which Files becomes under the macOS theme. The
 // toolbar and sidebar come from docs/catalina-reference/installed-finder-window.png,
@@ -155,7 +215,6 @@ const finder_sidebar_rule = u32(0xd4d4d4)
 const finder_sidebar_selected = u32(0xc3c3c3)
 const finder_sidebar_heading = u32(0x6e6e6e)
 const finder_sidebar_icon = u32(0x6c6c6c)
-const finder_sidebar_row_height = 26
 const finder_text = u32(0x262626)
 const finder_text_muted = u32(0x808080)
 const finder_selection = u32(0x0063e1)
@@ -218,6 +277,8 @@ const terminal_button = u32(0x333843)
 const settings_sidebar_bg = u32(0xf3f5f9)
 const settings_category_selected = u32(0xdfe7f5)
 const settings_choice_bg = u32(0xe9edf4)
+// A choice that is in force and cannot be changed: the accent, washed out.
+const settings_choice_fixed = u32(0xc3d6f3)
 
 // ── Desktop shortcuts ──────────────────────────────────────────────
 // Icons sit down the left edge of the wallpaper, out of the way of where
@@ -227,12 +288,14 @@ const shortcut_height = 76
 const shortcut_top = 18
 const shortcut_left = 18
 const shortcut_gap = 6
-const shortcut_icon = 30
+const shortcut_icon = 36
 
 // ── Taskbar ────────────────────────────────────────────────────────
-const taskbar_height = 46
+// Vinix's own bar is compact; the Windows themes keep their original height.
+const taskbar_height = 32
+const classic_taskbar_height = 46
 // A minimised window's entry, dimmed rather than marked with a character.
-const taskbar_item_height = 30
+const taskbar_item_height = 28
 const taskbar_item_width = 168
 // Entries shrink to share the bar before any of them is dropped, but only
 // down to here — narrower than this and a title says nothing useful.
@@ -241,7 +304,9 @@ const taskbar_item_min_width = 84
 // framebuffer's physical density. At 200% the canvas expands it along with the
 // rest of the desktop, so task buttons can never paint over it on an M1.
 const taskbar_clock_width = 132
-// The clock's two lines, right-aligned in that room.
+const compact_clock_width = 104
+const compact_clock_size = 13
+// Classic themes keep the clock's two lines, right-aligned in that room.
 const taskbar_clock_time_size = 17
 const taskbar_clock_date_size = 11
 const taskbar_build_width = 132

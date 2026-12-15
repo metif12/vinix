@@ -8,6 +8,7 @@
  * and page-table operations require their own runtime implementations. */
 #include <linux/init.h>
 #include <asm/pgtable_types.h>
+#include <asm/msr.h>
 
 /* A native spin hint also services TLB shootdowns while IRQs are disabled.
  * Other Linux CPU and task-switch services are not supplied here. */
@@ -18,6 +19,8 @@ void cpu_relax(void);
  * CPU capability, mapping and device transport remain separate contracts. */
 #ifndef VINIX_LINUXKPI_HOST_TEST
 #include <linux/errno.h>
+#include <linux/string.h>
+#include <asm/cpuid.h>
 #include <asm/cpufeatures.h>
 #include <asm/alternative.h>
 #include <asm/special_insns.h>

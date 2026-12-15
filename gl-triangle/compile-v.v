@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
+@[has_globals]
+module main
+
+import glhost
+import os
+
+fn main() { exit(glhost.command(os.args[1..], 'compile')) }

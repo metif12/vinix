@@ -16,21 +16,30 @@ foreground reclaim past 600 locked mappings. It also runs the existing
 private-file page suite. AddressSanitizer and UndefinedBehaviorSanitizer are
 optional via the flag above.
 
+The host fixture now uses functions for allocation counters, failure injection
+and the process used by reclaim tests. On the current V compiler, the original
+fixture failed to compile when a test accessed another module's global. The
+normal and ASan/UBSan paging suites and the mapped-file alias fixture passed
+with this change and the same assertions. Sanitizer leak detection was disabled.
+The before/after logs and `paging-host.sha256` are in
+`~/.local/state/vinix/section14-resume-CUyEUnSR`. The checksum list's SHA-256 is
+`e9ee0422cd776adeeef554cf323c7a2fd568bbd0e99a80573535e7f642a445a3`.
+
 The independent device-policy sanitizer fixture also checks swap claims against
 active writes, pending mounts, mounted extents, overlapping aliases and disjoint
 devices:
 
 ```sh
-V=/path/to/v python3 tests/mounted-disk-policy/host.py
+V=/path/to/v tests/mounted-disk-policy/host
 ```
 
 Build the kernels in isolated worktrees with their untracked dependencies linked,
 then boot the guest on both architectures:
 
 ```sh
-python3 tests/paging/run.py --arch aarch64 --kernel-dir /work/arm/kernel \
+tests/paging/run --arch aarch64 --kernel-dir /work/arm/kernel \
   --memory 256 --pressure --state-dir /tmp/paging-arm
-python3 tests/paging/run.py --arch x86_64 --kernel-dir /work/x86/kernel \
+tests/paging/run --arch x86_64 --kernel-dir /work/x86/kernel \
   --memory 256 --pressure --state-dir /tmp/paging-x86
 ```
 
@@ -39,9 +48,10 @@ device and requires both encrypted-disk/swapoff and final success verdicts.
 The AArch64 build uses `VINIX_AARCH64_SYSROOT` (default
 `build-aarch64-userland/sysroot`); x86-64 uses `CC_AMD64` (default
 `x86_64-linux-musl-gcc`). QEMU and the existing boot-image tools are required.
-Artifact paths must contain no spaces because the AArch64 launcher splits
-`VINIX_QEMU_EXTRA` into arguments. The state directory and transcripts are kept
-for inspection; only its dedicated `swap.img` is recreated on each run.
+The V runner owns QEMU directly and copies the selected prebuilt kernel into
+its state directory. An explicit state directory keeps the artifacts and raw
+serial transcript; default scratch directories are removed. Only its dedicated
+`swap.img` is recreated on each run. `--build-only` prepares without booting.
 
 Guests check mincore residency, private fork isolation, protection changes,
 discard, locked pages, shared fork aliases across remap, concurrent refault with
@@ -51,7 +61,7 @@ explicit pageout, requires the pageout counter to increase and checks all data.
 After warmup, 200 map/pageout/unmap cycles print per-class `PAGING SLAB` deltas;
 compressed storage must return to its pre-churn baseline.
 
-Broader validation uses `tests/desktop-perf/run.py` scenarios `ops,churn,cache`
+Broader validation uses `tests/desktop-perf/run` scenarios `ops,churn,cache`
 and `idle,apps,drag`, together with `tests/kernel-allocs/run.sh`. The allocation
 allowlist must be compared against the repository/compiler baseline rather than
 accepting unrelated allocation warnings.

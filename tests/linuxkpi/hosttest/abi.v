@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Structured native compiler-boundary metadata, without implementation bodies.
 module hosttest
 
@@ -95,13 +96,21 @@ fn abi_native_type(value string, types map[string]map[string]AbiValue) !string {
 	if value.starts_with('&') { return abi_native_type(value[1..], types)! + ' *' }
 	if value in types {
 		metadata := types[value]
-		name := abi_name(metadata, 'name')!
 		kind := abi_text(metadata, 'kind')!
+		if kind == 'const_pointer' {
+			if !abi_keys(metadata, ['vtype', 'kind', 'pointee'])
+				|| abi_text(metadata, 'pointee')! != 'char' {
+				return error('Invalid native const character pointer: ${value}')
+			}
+			return 'const char *'
+		}
+		name := abi_name(metadata, 'name')!
 		if kind == 'struct' { return 'struct ' + name }
 		if kind == 'typedef' { return name }
 		return error('Unknown native declaration kind: ${kind}')
 	}
-	types_by_name := {'voidptr': 'void *', 'usize': 'size_t', 'u32': 'uint32_t', 'i32': 'int32_t',
+	// V's platform-width uint lowers to size_t, like the older usize spelling.
+	types_by_name := {'voidptr': 'void *', 'uint': 'size_t', 'usize': 'size_t', 'u32': 'uint32_t', 'i32': 'int32_t',
 		'u64': 'uint64_t', 'i64': 'int64_t', 'u16': 'uint16_t', 'i16': 'int16_t',
 		'u8': 'uint8_t', 'i8': 'int8_t', 'bool': 'bool'}
 	if value !in types_by_name { return error('Unsupported native declaration type: ${value}') }
@@ -190,7 +199,11 @@ fn abi_atomic_adapter(metadata map[string]AbiValue, exported map[string]AbiExpor
 	if operation == 'compare_exchange' { lines << '__typeof__(*${p}) ${old} = (old);' }
 	lines << '__typeof__(*${p}) ${value} = (value);'
 	lines << '__typeof__(*${p}) ${out};'
-	lines << '(void)sizeof(__atomic_load_n(${p}, __ATOMIC_RELAXED));'
+	// A generic, unevaluated witness accepts original one-word page-table
+	// records without loading storage. Remove result qualifiers only for the
+	// compiler check; the typed value/result and real V bit backend stay intact.
+	lines << '_Static_assert(__builtin_classify_type(*${p}) == 1 || __builtin_classify_type(*${p}) == 5 || ((__builtin_classify_type(*${p}) == 12 || __builtin_classify_type(*${p}) == 13) && sizeof(*${p}) <= 8 && __alignof__(*${p}) >= sizeof(*${p})), "atomic storage must be integer, pointer or naturally aligned word aggregate");'
+	lines << '(void)sizeof((__atomic_load(${p}, (__typeof__((0, *${p})) *)&${out}, __ATOMIC_RELAXED), 0));'
 	lines << '_Static_assert(!__builtin_types_compatible_p(__typeof__(${p}), const __typeof__(*${p}) *), "atomic storage must be writable");'
 	accepted := [1, 2, 4, 8, 16].map('sizeof(*${p}) == ${it}').join(' || ')
 	lines << '_Static_assert(${accepted}, "unsupported native atomic width");'
@@ -206,13 +219,28 @@ fn abi_atomic_adapter(metadata map[string]AbiValue, exported map[string]AbiExpor
 	return '#define ' + name + '(' + expected.join(', ') + ') ({' + continuation + lines.map('    ' + it).join(continuation) + continuation + '})'
 }
 
-fn abi_call_adapter(metadata map[string]AbiValue, exported map[string]AbiExport) !string {
+fn abi_call_adapter(metadata map[string]AbiValue, exported map[string]AbiExport, symbols map[string]AbiSymbol) !string {
 	name := abi_name(metadata, 'name')!
 	parameters := abi_list(metadata, 'parameters')!.map(abi_identifier(it)!)
 	mut locals := []string{}
 	mut lines := []string{}
 	for value in abi_list(metadata, 'steps')! {
 		step := abi_object(value)!
+		if 'typecheck' in step {
+			parameter := abi_name(step, 'typecheck')!
+			if !abi_keys(step, ['typecheck', 'type']) || parameter !in parameters
+				|| abi_text(step, 'type')! != 'unsigned_long' {
+				return error('Invalid native flags type check: ${name}')
+			}
+			check := symbols['typecheck'] or { return error('Missing original typecheck import: ${name}') }
+			if check.kind != 'native_helper' || check.kinds != ['type', 'operand'] {
+				return error('Invalid original typecheck import: ${name}')
+			}
+			// Keep the pinned compiler witness, including its qualifier and
+			// diagnostic behavior, before the real IRQ-saving operation.
+			lines << '(void)typecheck(unsigned long, (' + parameter + '));'
+			continue
+		}
 		if 'result' in step {
 			result := abi_name(step, 'result')!
 			if result !in locals { return error('Unknown result in ${name}: ${result}') }
@@ -223,9 +251,20 @@ fn abi_call_adapter(metadata map[string]AbiValue, exported map[string]AbiExport)
 		mut operands := []string{}
 		for argument in abi_list(step, 'arguments')! {
 			if argument is map[string]AbiValue {
-				address := abi_name(argument, 'address')!
-				if address !in parameters { return error('Unknown address argument in ${name}: ${address}') }
-				operands << '&(' + address + ')'
+				if 'source_location' in argument {
+					if !abi_keys(argument, ['source_location']) {
+						return error('Invalid native source location: ${name}')
+					}
+					location := abi_text(argument, 'source_location')!
+					if location !in ['file', 'line'] { return error('Unknown native source location: ${location}') }
+					operands << if location == 'file' { '__FILE__' } else { '__LINE__' }
+				} else {
+					address := abi_name(argument, 'address')!
+					if !abi_keys(argument, ['address']) || address !in parameters {
+						return error('Unknown address argument in ${name}: ${address}')
+					}
+					operands << '&(' + address + ')'
+				}
 			} else {
 				argument_name := abi_identifier(argument)!
 				if argument_name !in parameters && argument_name !in locals { return error('Unknown argument in ${name}: ${argument_name}') }
@@ -445,7 +484,7 @@ pub fn generate_abi(schema_path string, source_root string, output string) ! {
 	}
 	for _, value in exported { text << value.prototype }
 	for metadata in atomic_adapters { text << abi_atomic_adapter(metadata, exported)! }
-	for metadata in call_adapters { text << abi_call_adapter(metadata, exported)! }
+	for metadata in call_adapters { text << abi_call_adapter(metadata, exported, symbols)! }
 	for metadata in intrinsics { text << abi_intrinsic(metadata)! }
 	for metadata in expressions {
 		name := abi_name(metadata, 'name')!

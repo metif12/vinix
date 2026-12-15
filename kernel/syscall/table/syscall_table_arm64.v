@@ -75,7 +75,7 @@ const seccomp_verdict_nr = u64(511)
 fn syscall_seccomp_verdict(_ voidptr) (u64, u64) {
 	e := proc.current_thread().seccomp_errno
 	if e == 0 {
-		return 0, 0
+		return proc.current_thread().seccomp_return, 0
 	}
 	return errno.err, e
 }
@@ -84,24 +84,24 @@ fn syscall_seccomp_verdict(_ voidptr) (u64, u64) {
 // call itself, or the stand-in returning their verdict. A call is killed
 // here with SIGSYS when that is the verdict.
 fn seccomp_entry(mut t proc.Thread, gpr &cpulocal.GPRState, nr u64) u64 {
-	process := t.process
-	if process.seccomp_mode == proc.seccomp_mode_strict {
+	t.seccomp_return = 0
+	if proc.seccomp_mode(t) == proc.seccomp_mode_strict {
 		// read, write, exit and rt_sigreturn are all strict mode allows.
 		if nr == 63 || nr == 64 || nr == 93 || nr == 139 {
 			return nr
 		}
-		security.audit_seccomp(nr, gpr.pc, proc.seccomp_ret_kill_process)
-		userland.exit_with_fatal_signal(u8(9))
+		security.audit_seccomp(nr, gpr.pc, proc.seccomp_ret_kill_thread)
+		userland.exit_thread_with_fatal_signal(u8(9))
 		return seccomp_verdict_nr
 	}
-	verdict := proc.seccomp_verdict(process.seccomp, nr, gpr.pc, [gpr.x0, gpr.x1, gpr.x2, gpr.x3,
+	verdict := proc.seccomp_verdict(t, nr, gpr.pc, [gpr.x0, gpr.x1, gpr.x2, gpr.x3,
 		gpr.x4, gpr.x5]!)
 	if verdict & proc.seccomp_ret_action_full != proc.seccomp_ret_allow {
 		t.audit_sequence = security.audit_seccomp(nr, gpr.pc, verdict)
 	}
 	match verdict & proc.seccomp_ret_action_full {
 		proc.seccomp_ret_allow, proc.seccomp_ret_log {
-			return nr
+			return if nr == seccomp_verdict_nr { u64(linux_syscall_max) } else { nr }
 		}
 		proc.seccomp_ret_errno {
 			mut e := u64(verdict & proc.seccomp_ret_data)
@@ -112,8 +112,10 @@ fn seccomp_entry(mut t proc.Thread, gpr &cpulocal.GPRState, nr u64) u64 {
 			return seccomp_verdict_nr
 		}
 		proc.seccomp_ret_trap {
-			userland.sendsig(t, u8(31))
-			t.seccomp_errno = errno.enosys
+			userland.force_seccomp_signal(mut t, nr, gpr.pc, verdict & proc.seccomp_ret_data)
+			// syscall_rollback preserves the original argument in x0.
+			t.seccomp_return = gpr.x0
+			t.seccomp_errno = 0
 			return seccomp_verdict_nr
 		}
 		proc.seccomp_ret_trace, proc.seccomp_ret_user_notif {
@@ -121,8 +123,13 @@ fn seccomp_entry(mut t proc.Thread, gpr &cpulocal.GPRState, nr u64) u64 {
 			t.seccomp_errno = errno.enosys
 			return seccomp_verdict_nr
 		}
+		proc.seccomp_ret_kill_thread {
+			userland.exit_thread_with_fatal_signal(u8(31))
+			return seccomp_verdict_nr
+		}
 		else {
-			userland.exit_with_fatal_signal(u8(31))
+			// The saved PC is after SVC. Retain the rejected instruction site.
+			userland.exit_with_user_fault(u8(31), gpr.pc - 4, gpr.sp, gpr.x29)
 			return seccomp_verdict_nr
 		}
 	}
@@ -133,7 +140,10 @@ fn seccomp_entry(mut t proc.Thread, gpr &cpulocal.GPRState, nr u64) u64 {
 pub fn syscall_trace(gpr_state voidptr) u64 {
 	proc.cpu_enter_kernel()
 	gpr := unsafe { &cpulocal.GPRState(gpr_state) }
-	nr := gpr.x8
+	// Linux checks the C-int selector as an unsigned table index. Zero
+	// extension also keeps it safe for the assembly's signed bounds branch.
+	// The saved x8 remains intact for signal frames and syscall restart.
+	nr := u64(u32(gpr.x8))
 	// A busy userspace workload can keep the HVF scheduler out of its normal
 	// idle polling loop. This throttled, input-only call keeps the desktop
 	// responsive while translated applications occupy every virtual CPU.
@@ -148,10 +158,12 @@ pub fn syscall_trace(gpr_state voidptr) u64 {
 		userland.exit_with_fatal_signal(u8(6))
 	}
 	current_thread.syscall_x0 = gpr.x0
-	current_thread.syscall_nr = i64(nr)
+	current_thread.syscall_nr = i64(i32(nr))
 	current_thread.syscall_x1 = gpr.x1
 	current_thread.syscall_x2 = gpr.x2
 	current_thread.syscall_x3 = gpr.x3
+	current_thread.begin_syscall_sample(nr, [gpr.x0, gpr.x1, gpr.x2, gpr.x3, gpr.x4, gpr.x5]!,
+		gpr.sp, gpr.pc, gpr.x29)
 	pid := u64(current_thread.process.pid)
 	// Debug: detect x30=0x220000 corruption at syscall entry
 	if pid == 3 && gpr.x30 == u64(0x220000) {
@@ -179,12 +191,14 @@ pub fn syscall_trace(gpr_state voidptr) u64 {
 	sc_ring[idx].pid = pid
 	sc_trace_gpr_state = u64(gpr_state)
 	sc_trace_active = true
-	if current_thread.process.seccomp_mode != proc.seccomp_mode_disabled {
+	if proc.seccomp_mode(current_thread) != proc.seccomp_mode_disabled {
 		slot := seccomp_entry(mut current_thread, gpr, nr)
-		if slot != nr {
+		if slot == seccomp_verdict_nr || slot != nr {
 			return slot
 		}
 	}
+	// Only an actual filter/pledge verdict may select the private slot.
+	if nr == seccomp_verdict_nr { return u64(linux_syscall_max) }
 	if current_thread.process.pledge != 0 {
 		return pledge_entry(mut current_thread, gpr, nr)
 	}
@@ -197,6 +211,7 @@ pub fn syscall_trace_ret(ret u64, err u64) {
 	security.audit_complete(current_thread.audit_sequence, ret, err)
 	current_thread.audit_sequence = 0
 	current_thread.syscall_nr = -1
+	current_thread.end_syscall_sample()
 	if !sc_trace_active {
 		return
 	}
@@ -305,7 +320,7 @@ fn syscall_linux_fstatat(gpr_state voidptr, dirfd int, path charptr, linux_buf u
 	// Neither the filesystem fill nor the checked conversion retains this scratch.
 	stat_storage := unsafe { &stat.Stat(C.vinix_stack_alloc(sizeof(stat.Stat))) }
 	unsafe { *stat_storage = stat.Stat{} }
-	ret, err := fs.syscall_fstatat(gpr_state, dirfd, path, stat_storage, flags)
+	ret, err := linux_fstatat_lookup(gpr_state, dirfd, path, stat_storage, flags)
 	if err != 0 {
 		return ret, err
 	}
@@ -320,7 +335,7 @@ fn syscall_linux_fstat(gpr_state voidptr, fdnum int, linux_buf u64) (u64, u64) {
 	// Neither the filesystem fill nor the checked conversion retains this scratch.
 	stat_storage := unsafe { &stat.Stat(C.vinix_stack_alloc(sizeof(stat.Stat))) }
 	unsafe { *stat_storage = stat.Stat{} }
-	ret, err := fs.syscall_fstat(gpr_state, fdnum, stat_storage)
+	ret, err := fs.syscall_fstat(gpr_state, int(u32(fdnum)), stat_storage)
 	if err != 0 {
 		return ret, err
 	}
@@ -358,12 +373,20 @@ pub fn init_syscall_table() {
 	syscall_table[seccomp_verdict_nr] = voidptr(syscall_seccomp_verdict)
 	syscall_table[19] = voidptr(file.syscall_eventfd2) // __NR_eventfd2
 	syscall_table[23] = voidptr(syscall_linux_dup) // __NR_dup
-	syscall_table[24] = voidptr(file.syscall_dup3) // __NR_dup3
-	syscall_table[25] = voidptr(file.syscall_fcntl) // __NR_fcntl
+	syscall_table[24] = voidptr(syscall_linux_dup3) // __NR_dup3
+	syscall_table[25] = voidptr(syscall_linux_fcntl) // __NR_fcntl
 	syscall_table[26] = voidptr(fs.syscall_inotify_init) // __NR_inotify_init1
 	syscall_table[27] = voidptr(fs.syscall_inotify_add_watch) // __NR_inotify_add_watch
 	syscall_table[28] = voidptr(fs.syscall_inotify_rm_watch) // __NR_inotify_rm_watch
 	syscall_table[29] = voidptr(fs.syscall_ioctl) // __NR_ioctl
+	syscall_table[30] = voidptr(proc.syscall_ioprio_set) // __NR_ioprio_set
+	syscall_table[31] = voidptr(proc.syscall_ioprio_get) // __NR_ioprio_get
+	syscall_table[92] = voidptr(proc.syscall_personality) // __NR_personality
+	syscall_table[116] = voidptr(syscall_syslog) // __NR_syslog
+	syscall_table[128] = voidptr(syscall_restart_syscall) // __NR_restart_syscall
+	syscall_table[138] = voidptr(userland.syscall_rt_sigqueueinfo) // __NR_rt_sigqueueinfo
+	syscall_table[240] = voidptr(userland.syscall_rt_tgsigqueueinfo) // __NR_rt_tgsigqueueinfo
+	syscall_table[241] = voidptr(file.syscall_perf_event_open) // __NR_perf_event_open
 	syscall_table[34] = voidptr(fs.syscall_mkdirat) // __NR_mkdirat
 	syscall_table[35] = voidptr(fs.syscall_unlinkat) // __NR_unlinkat
 	syscall_table[36] = voidptr(fs.syscall_symlinkat) // __NR_symlinkat
@@ -379,12 +402,12 @@ pub fn init_syscall_table() {
 	syscall_table[54] = voidptr(fs.syscall_fchownat) // __NR_fchownat
 	syscall_table[55] = voidptr(fs.syscall_fchown) // __NR_fchown
 	syscall_table[56] = voidptr(syscall_linux_openat) // __NR_openat
-	syscall_table[57] = voidptr(fs.syscall_close) // __NR_close
+	syscall_table[57] = voidptr(syscall_linux_close) // __NR_close
 	syscall_table[59] = voidptr(pipe.syscall_pipe_checked) // __NR_pipe2
 	syscall_table[61] = voidptr(syscall_linux_getdents64) // __NR_getdents64
-	syscall_table[62] = voidptr(fs.syscall_seek) // __NR_lseek
-	syscall_table[63] = voidptr(fs.syscall_read) // __NR_read
-	syscall_table[64] = voidptr(fs.syscall_write) // __NR_write
+	syscall_table[62] = voidptr(syscall_linux_lseek) // __NR_lseek
+	syscall_table[63] = voidptr(syscall_linux_read) // __NR_read
+	syscall_table[64] = voidptr(syscall_linux_write) // __NR_write
 	syscall_table[65] = voidptr(syscall_linux_readv) // __NR_readv
 	syscall_table[66] = voidptr(syscall_linux_writev) // __NR_writev
 	syscall_table[67] = voidptr(syscall_linux_pread64) // __NR_pread64
@@ -394,7 +417,7 @@ pub fn init_syscall_table() {
 	syscall_table[72] = voidptr(file.syscall_pselect6) // __NR_pselect6
 	syscall_table[73] = voidptr(file.syscall_ppoll) // __NR_ppoll
 	syscall_table[74] = voidptr(userland.syscall_signalfd4) // __NR_signalfd4
-	syscall_table[78] = voidptr(fs.syscall_readlinkat) // __NR_readlinkat
+	syscall_table[78] = voidptr(syscall_linux_readlinkat) // __NR_readlinkat
 	syscall_table[79] = voidptr(syscall_linux_fstatat) // __NR_fstatat / newfstatat
 	syscall_table[80] = voidptr(syscall_linux_fstat) // __NR_fstat
 	syscall_table[75] = voidptr(pipe.syscall_vmsplice) // __NR_vmsplice
@@ -418,9 +441,13 @@ pub fn init_syscall_table() {
 	syscall_table[287] = voidptr(syscall_linux_pwritev2) // __NR_pwritev2
 	syscall_table[291] = voidptr(syscall_linux_statx) // __NR_statx
 	syscall_table[436] = voidptr(file.syscall_close_range) // __NR_close_range
+	syscall_table[428] = voidptr(fs.syscall_open_tree) // __NR_open_tree
+	syscall_table[429] = voidptr(fs.syscall_move_mount) // __NR_move_mount
 	syscall_table[437] = voidptr(syscall_linux_openat2) // __NR_openat2
 	syscall_table[439] = voidptr(syscall_linux_faccessat2) // __NR_faccessat2
+	syscall_table[440] = voidptr(syscall_linux_process_madvise) // __NR_process_madvise
 	syscall_table[441] = voidptr(file.syscall_epoll_pwait2) // __NR_epoll_pwait2
+	syscall_table[442] = voidptr(fs.syscall_mount_setattr) // __NR_mount_setattr
 
 	// Process control
 	syscall_table[93] = voidptr(userland.syscall_exit) // __NR_exit
@@ -434,6 +461,7 @@ pub fn init_syscall_table() {
 	syscall_table[113] = voidptr(sys.syscall_clock_gettime) // __NR_clock_gettime
 	syscall_table[114] = voidptr(sys.syscall_clock_getres) // __NR_clock_getres
 	syscall_table[115] = voidptr(sys.syscall_clock_nanosleep) // __NR_clock_nanosleep
+	syscall_table[117] = voidptr(userland.syscall_ptrace) // __NR_ptrace
 	syscall_table[118] = voidptr(syscall_linux_sched_setparam) // __NR_sched_setparam
 	syscall_table[119] = voidptr(syscall_linux_sched_setscheduler) // __NR_sched_setscheduler
 	syscall_table[120] = voidptr(syscall_linux_sched_getscheduler) // __NR_sched_getscheduler
@@ -479,6 +507,8 @@ pub fn init_syscall_table() {
 	syscall_table[148] = voidptr(userland.syscall_getresuid) // __NR_getresuid
 	syscall_table[149] = voidptr(userland.syscall_setresgid) // __NR_setresgid
 	syscall_table[150] = voidptr(userland.syscall_getresgid) // __NR_getresgid
+	syscall_table[151] = voidptr(proc.syscall_setfsuid) // __NR_setfsuid
+	syscall_table[152] = voidptr(proc.syscall_setfsgid) // __NR_setfsgid
 	syscall_table[174] = voidptr(userland.syscall_getuid) // __NR_getuid
 	syscall_table[175] = voidptr(userland.syscall_geteuid) // __NR_geteuid
 	syscall_table[176] = voidptr(userland.syscall_getgid) // __NR_getgid
@@ -486,8 +516,9 @@ pub fn init_syscall_table() {
 	syscall_table[178] = voidptr(syscall_linux_gettid) // __NR_gettid
 	syscall_table[179] = voidptr(sys.syscall_sysinfo) // __NR_sysinfo
 	syscall_table[168] = voidptr(numa.syscall_getcpu) // __NR_getcpu
-	syscall_table[235] = voidptr(numa.syscall_mbind) // __NR_mbind
-	syscall_table[236] = voidptr(numa.syscall_get_mempolicy) // __NR_get_mempolicy
+	syscall_table[235] = voidptr(mmap.syscall_mbind) // __NR_mbind
+	syscall_table[236] = voidptr(syscall_linux_get_mempolicy) // __NR_get_mempolicy
+	syscall_table[239] = voidptr(syscall_linux_move_pages) // __NR_move_pages
 	syscall_table[237] = voidptr(numa.syscall_set_mempolicy) // __NR_set_mempolicy
 
 	// Resource / file locking
@@ -497,7 +528,7 @@ pub fn init_syscall_table() {
 	syscall_table[22] = voidptr(file.syscall_epoll_pwait) // __NR_epoll_pwait
 
 	syscall_table[32] = voidptr(file.syscall_flock) // __NR_flock
-	syscall_table[46] = voidptr(file.syscall_ftruncate) // __NR_ftruncate
+	syscall_table[46] = voidptr(syscall_linux_ftruncate) // __NR_ftruncate
 	syscall_table[71] = voidptr(syscall_linux_sendfile) // __NR_sendfile
 	syscall_table[88] = voidptr(fs.syscall_utimensat) // __NR_utimensat
 	syscall_table[102] = voidptr(syscall_linux_getitimer) // __NR_getitimer
@@ -514,6 +545,7 @@ pub fn init_syscall_table() {
 	syscall_table[167] = voidptr(syscall_linux_prctl) // __NR_prctl
 	syscall_table[270] = voidptr(syscall_linux_process_vm_readv) // process_vm_readv
 	syscall_table[271] = voidptr(syscall_linux_process_vm_writev) // process_vm_writev
+	syscall_table[272] = voidptr(userland.syscall_kcmp) // __NR_kcmp
 	syscall_table[38] = voidptr(fs.syscall_renameat) // __NR_renameat
 	syscall_table[276] = voidptr(fs.syscall_renameat2) // __NR_renameat2
 	syscall_table[43] = voidptr(fs.syscall_statfs) // __NR_statfs
@@ -523,7 +555,19 @@ pub fn init_syscall_table() {
 	syscall_table[435] = voidptr(userland.syscall_clone3) // __NR_clone3
 	syscall_table[424] = voidptr(userland.syscall_pidfd_send_signal)
 	syscall_table[434] = voidptr(userland.syscall_pidfd_open)
+	syscall_table[438] = voidptr(userland.syscall_pidfd_getfd)
 	syscall_table[223] = voidptr(file.syscall_fadvise64) // __NR_fadvise64
+	syscall_table[213] = voidptr(file.syscall_readahead) // __NR_readahead
+	syscall_table[449] = voidptr(futex.syscall_waitv) // __NR_futex_waitv
+	syscall_table[450] = voidptr(mmap.syscall_set_mempolicy_home_node) // __NR_set_mempolicy_home_node
+	syscall_table[451] = voidptr(fs.syscall_cachestat) // __NR_cachestat
+	syscall_table[452] = voidptr(fs.syscall_fchmodat2) // __NR_fchmodat2
+	syscall_table[454] = voidptr(futex.syscall_futex2_wake) // __NR_futex_wake
+	syscall_table[455] = voidptr(futex.syscall_futex2_wait) // __NR_futex_wait
+	syscall_table[456] = voidptr(futex.syscall_futex2_requeue) // __NR_futex_requeue
+	syscall_table[457] = voidptr(fs.syscall_statmount) // __NR_statmount
+	syscall_table[458] = voidptr(fs.syscall_listmount) // __NR_listmount
+	syscall_table[462] = voidptr(mmap.syscall_mseal) // __NR_mseal
 
 	// Sockets
 	syscall_table[198] = voidptr(socket.syscall_socket) // __NR_socket
@@ -560,6 +604,7 @@ pub fn init_syscall_table() {
 	syscall_table[214] = voidptr(mmap.syscall_brk) // __NR_brk
 	syscall_table[215] = voidptr(mmap.syscall_munmap) // __NR_munmap
 	syscall_table[216] = voidptr(mmap.syscall_mremap) // __NR_mremap
+	syscall_table[234] = voidptr(mmap.syscall_remap_file_pages) // __NR_remap_file_pages
 	syscall_table[220] = voidptr(userland.syscall_clone) // __NR_clone
 	syscall_table[221] = voidptr(userland.syscall_execve) // __NR_execve
 	syscall_table[222] = voidptr(syscall_linux_mmap) // __NR_mmap

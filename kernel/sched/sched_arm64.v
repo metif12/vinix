@@ -2,6 +2,7 @@
 module sched
 
 import kbudget
+import cpuidle
 import aarch64.cpu
 import aarch64.cpu.local as cpulocal
 import aarch64.gic
@@ -323,6 +324,9 @@ pub fn gpu_exec_fiq_trace(phase u64, cntv_ctl u64) {
 }
 
 pub fn initialise() {
+	gic.set_sync_core_handler(answer_sync_core)
+	configure_cpu_capacities()
+	time.register_deadline_wakeup(timer_deadline_changed)
 	// The kernel acts with every capability: file permissions are lifted by
 	// capabilities, not by a uid of zero, and kernel threads create files
 	// wherever the initramfs puts them.
@@ -402,36 +406,7 @@ pub fn get_timer_handler() fn (voidptr) {
 // until its next tick. Answering it costs a lap of the queue, so it is only
 // ever asked on a machine that has a real-time thread to answer it about.
 fn realtime_work_pending(cpu_number u64) bool {
-	now_ns := timer.get_ns()
-	if realtime_throttled(cpu_number, now_ns) {
-		return false
-	}
-	scheduler_queue_lock.acquire()
-	defer {
-		scheduler_queue_lock.release()
-	}
-
-	for i := 0; i < max_running_threads; i++ {
-		mut t := scheduler_running_queue[i]
-		if unsafe { t == nil } {
-			continue
-		}
-		if katomic.load(&t.is_dead) {
-			continue
-		}
-		if !t.sched.is_realtime() || t.l.is_held() {
-			continue
-		}
-		if !may_run_here(t, cpu_number) {
-			continue
-		}
-		if t.sched.policy == proc.sched_deadline && !replenish_deadline(mut t, now_ns) {
-			continue
-		}
-		return true
-	}
-
-	return false
+ return !realtime_throttled(cpu_number, timer.get_ns()) && queue_realtime_pending(cpu_number)
 }
 
 __global (
@@ -454,7 +429,7 @@ fn deliver_signal_on_tick(t &proc.Thread, state &cpulocal.GPRState) {
 	}
 	deliverable := ~t.masked_signals | (u64(1) << 8) | (u64(1) << 18)
 	job_stop := t.process != unsafe { nil } && katomic.load(&t.process.job_stop_signal) != 0
-	if !katomic.load(&t.must_exit) && !job_stop && katomic.load(&t.pending_signals) & deliverable == 0 {
+	if !katomic.load(&t.must_exit) && !job_stop && proc.pending_signals(t) & deliverable == 0 {
 		return
 	}
 	hook := unsafe { UserSignalHook(user_signal_hook) }
@@ -478,12 +453,8 @@ fn cgroup_parks(t &proc.Thread, state &cpulocal.GPRState) bool {
 }
 
 fn get_next_thread() &proc.Thread {
-	scheduler_queue_lock.acquire()
-	defer {
-		scheduler_queue_lock.release()
-	}
-	mut cpu_local := cpulocal.current()
-	return pick_next_thread(cpu_local.cpu_number, int(cpu_local.numa_node), &cpu_local.last_run_queue_index)
+ mut cpu_local := cpulocal.current()
+ return pick_next_thread(cpu_local.cpu_number, int(cpu_local.numa_node), &cpu_local.last_run_queue_index)
 }
 
 fn scheduler_timer_handler(_gpr_state voidptr) {
@@ -521,6 +492,7 @@ fn scheduler_timer_handler(_gpr_state voidptr) {
 
 	gpr_state := unsafe { &cpulocal.GPRState(_gpr_state) }
 	timer.stop()
+	warmboot_checkpoint(cpu.read_tpidr_el1())
 	if trace_gpu_dispatch {
 		println('exec[gpu]/sched: scheduler interrupts disabled and timer stopped')
 	}
@@ -579,6 +551,10 @@ fn scheduler_timer_handler(_gpr_state voidptr) {
 		proc.charge_cgroup_cpu(mut current_thread, now_ns)
 		proc.tick_cpu_time(mut current_thread, now_ns)
 		if unsafe { _gpr_state != nil } {
+			current_thread.tick_pc = gpr_state.pc
+			current_thread.tick_lr = gpr_state.x30
+			current_thread.tick_sp = gpr_state.sp
+			current_thread.tick_pstate = gpr_state.pstate
 			deliver_signal_on_tick(current_thread, gpr_state)
 		}
 	}
@@ -682,17 +658,12 @@ fn scheduler_timer_handler(_gpr_state voidptr) {
 		// scan. Drop its lock before parking, but retain the outgoing thread's
 		// lock until the assembly handoff has changed stacks.
 		//
-		// That scan must come to the candidate first. The one that found it
-		// left this CPU's place in the queue on it, so the next lap started
-		// just past it and reached it last -- after the thread being put
-		// down, which is runnable again by then. A thread that gave the CPU
-		// up with sched_yield(2) took it straight back, every time, and one
-		// waiting for a CPU with every CPU busy never got one: with a worker
-		// pinned to each, qemu-core's concurrent-wakeups coordinator ran only
-		// when something else happened to wake, and took minutes.
+		// The speculative scan rotated the candidate to its queue's tail.
+		// Return it to the head before dropping its lock, or a same-queue
+		// thread that just yielded can take the CPU back on every idle scan.
 		if unsafe { next_thread != nil } {
+			retry_run_queue_candidate(next_thread)
 			next_thread.l.release()
-			cpu_local.last_run_queue_index = (cpu_local.last_run_queue_index + max_running_threads - 1) % max_running_threads
 		}
 		if trace_gpu_interrupt {
 			clear_gpu_exec_interrupt_trace()
@@ -716,6 +687,7 @@ fn scheduler_timer_handler(_gpr_state voidptr) {
 		proc.set_current_thread(cpu_local.cpu_number, unsafe { nil })
 		publish_dispatch_priority(cpu_local.cpu_number, unsafe { nil }, now_ns)
 		katomic.store(mut &cpu_local.is_idle, true)
+		cpu_local.idle_dispatch_pending = true
 		kernel_pagemap.switch_to()
 		// Nothing was running here: this is await()'s own poll asking for work
 		// and finding none, so returning to its loop is exactly right.
@@ -723,6 +695,10 @@ fn scheduler_timer_handler(_gpr_state voidptr) {
 	}
 
 	current_thread = next_thread
+	if cpu_local.idle_dispatch_pending {
+		cpu_local.idle_dispatch_pending = false
+		proc.account_idle_dispatch(current_thread.process)
+	}
 	publish_dispatch_priority(cpu_local.cpu_number, current_thread, now_ns)
 	trace_gpu_restore := trace_gpu_next || trace_gpu_interrupt
 	if trace_gpu_restore {
@@ -733,6 +709,7 @@ fn scheduler_timer_handler(_gpr_state voidptr) {
 		println('exec[gpu]/sched: replacement published; starting CPU-time accounting')
 	}
 	proc.begin_cpu_time(mut current_thread, now_ns)
+	proc.account_task_perf_dispatch(mut current_thread, cpu_local.cpu_number)
 	if trace_gpu_restore {
 		println('exec[gpu]/sched: CPU-time accounting started')
 	}
@@ -828,6 +805,7 @@ pub fn enqueue_thread_traced(_thread &proc.Thread, by_signal bool) bool {
 
 fn enqueue_thread_impl(_thread &proc.Thread, by_signal bool, trace bool) bool {
 	mut t := unsafe { _thread }
+	if katomic.load(&t.not_started) { return false }
 	if trace {
 		println('exec[gpu]/sched: entered enqueue_thread')
 		first_cpu := cpu.read_tpidr_el1()
@@ -846,78 +824,11 @@ fn enqueue_thread_impl(_thread &proc.Thread, by_signal bool, trace bool) bool {
 		katomic.store(mut &t.enqueued_by_signal, true)
 	}
 
-	if trace {
-		println('exec[gpu]/sched: acquiring run-queue lock')
-	}
-	scheduler_queue_lock.acquire()
-
-	// A torn-down thread may still be referenced by event listener slots it
-	// never got to detach; never let it back onto the run queue.
-	if katomic.load(&t.is_dead) == true {
-		scheduler_queue_lock.release()
-		if trace {
-			println('exec[gpu]/sched: run-queue lock acquired; ERROR replacement thread already dead')
-		}
-		return false
-	}
-
-	if t.is_in_queue == true {
-		scheduler_queue_lock.release()
-		if trace {
-			println('exec[gpu]/sched: run-queue lock acquired; replacement thread was already queued')
-		}
-		return true
-	}
-
-	for i := u64(0); i < max_running_threads; i++ {
-		if katomic.cas[&proc.Thread](mut &scheduler_running_queue[i], unsafe { nil }, t) {
-			katomic.store(mut &t.is_in_queue, true)
-
-			// Wake an idle CPU for ordinary work. The traced exec handoff stays
-			// pinned to its current CPU until that CPU has acquired the new
-			// thread, avoiding a cross-CPU race while diagnosing the M1 path.
-			if !trace {
-				request_enqueue_preemption(t)
-			}
-
-			scheduler_queue_lock.release()
-			if trace {
-				C.kprintf(c'exec[gpu]/sched: run-queue lock acquired; installed thread in slot %lld\n',
-					i64(i))
-				println('exec[gpu]/sched: deferred wakeup for same-CPU exec handoff')
-				println('exec[gpu]/sched: enqueue complete; run-queue lock released')
-			}
-			return true
-		}
-	}
-
-	scheduler_queue_lock.release()
-	if trace {
-		println('exec[gpu]/sched: run-queue lock acquired; ERROR no free slot; lock released')
-	}
-	return false
+	return queue_enqueue(t, !trace)
 }
 
-pub fn dequeue_thread(_thread &proc.Thread) bool {
-	mut t := unsafe { _thread }
-	scheduler_queue_lock.acquire()
-	defer {
-		scheduler_queue_lock.release()
-	}
-
-	was_enqueued := t.is_in_queue
-	mut removed := false
-	for i := u64(0); i < max_running_threads; i++ {
-		if katomic.cas[&proc.Thread](mut &scheduler_running_queue[i], t, unsafe { nil }) {
-			// Remove every occurrence. This also repairs a queue corrupted by an
-			// older kernel's concurrent-wakeup race instead of leaving a stale
-			// pointer behind when the Thread is freed.
-			removed = true
-		}
-	}
-	katomic.store(mut &t.is_in_queue, false)
-
-	return removed || !was_enqueued
+pub fn dequeue_thread(t &proc.Thread) bool {
+	return queue_dequeue(t)
 }
 
 pub fn intercept_thread(_thread &proc.Thread) ? {
@@ -929,17 +840,31 @@ pub fn intercept_thread(_thread &proc.Thread) ? {
 
 	dequeue_thread(t)
 
-	running_on := t.running_on
-	if running_on == u64(-1) {
-		return
-	}
+	running_on := katomic.load(&t.running_on)
+	if running_on != u64(-1) { send_reschedule(running_on) }
 
-	// On ARM64, send an SGI (software-generated interrupt) to wake the target CPU.
-	// For now, use SEV as a simple cross-CPU notification.
-	cpu.sev()
-
+	// A dispatch or switch-away can hold this lock while running_on is -1.
+	// Drain the handoff before a sibling classifies the saved context.
 	t.l.acquire()
 	t.l.release()
+}
+
+// The caller has pinned and marked this thread dead. Wait through a scheduler
+// handoff as well as execution; no timeout permits early resource teardown.
+pub fn stop_thread_for_good(_thread &proc.Thread) {
+	mut t := unsafe { _thread }
+	mut kicked_cpu := u64(-1)
+	for {
+		dequeue_thread(t)
+		on := katomic.load(&t.running_on)
+		if on == u64(-1) {
+			if !t.l.is_held() { return }
+		} else if on != kicked_cpu {
+			send_reschedule(on)
+			kicked_cpu = on
+		}
+		asm volatile aarch64 { yield; ; ; memory }
+	}
 }
 
 @[noreturn]
@@ -1020,6 +945,8 @@ pub fn yield(save_ctx bool) {
 			C.yield_dispatch(voidptr(scheduler_timer_handler))
 
 			// Re-arm timer for next polling tick
+			ticks = freq * idle_wakeup_us(if virtual_idle && cpu.read_tpidr_el1() != 0 { u64(50000) } else { 1000000 / idle_tick_hz }) / 1000000
+			if ticks == 0 { ticks = 1 }
 			cpu.write_cntv_tval_el0(ticks)
 			cpu.write_cntv_ctl_el0(1)
 		} else if proc.scheduling_policies_in_use() {
@@ -1035,6 +962,8 @@ pub fn yield(save_ctx bool) {
 				if realtime_work_pending(cpu.read_tpidr_el1()) {
 					cpu.write_cntv_ctl_el0(0x2)
 					C.yield_dispatch(voidptr(scheduler_timer_handler))
+					ticks = freq * idle_wakeup_us(if virtual_idle && cpu.read_tpidr_el1() != 0 { u64(50000) } else { 1000000 / idle_tick_hz }) / 1000000
+					if ticks == 0 { ticks = 1 }
 					cpu.write_cntv_tval_el0(ticks)
 					cpu.write_cntv_ctl_el0(1)
 				}
@@ -1140,13 +1069,10 @@ fn dequeue_and_die_impl(trace bool) {
 	proc.account_context_switch(t, true)
 	proc.charge_cpu_time(mut t, timer.get_ns())
 	if trace {
-		println('exec[gpu]/sched: CPU time charged; disarming interval timer')
+		println('exec[gpu]/sched: CPU time charged')
 	}
-	// tick_itimers() keeps a raw pointer to every armed thread, so the entry
-	// has to go before the Thread struct can be recycled.
-	set_itimer_real(t, 0, 0)
 	if trace {
-		println('exec[gpu]/sched: interval timer disarmed; releasing thread lock')
+		println('exec[gpu]/sched: releasing thread lock')
 	}
 	// A running thread holds its own lock, taken by get_next_thread(). Nothing
 	// will ever deschedule us to release it, and intercept_thread() would spin
@@ -1221,6 +1147,7 @@ fn hand_over_to_reaper(cpu_number u64, t &proc.Thread) {
 }
 
 fn free_thread_memory(t &proc.Thread) {
+	proc.seccomp_release(mut unsafe { t })
 	if t.kernel_stack != 0 {
 		memory.kernel_stack_free(t.kernel_stack - kernel_stack_size)
 	}
@@ -1283,6 +1210,8 @@ pub fn syscall_new_thread(_ voidptr, pc voidptr, stack u64) (u64, u64) {
 	}
 
 	mut new_thread := new_user_thread(process, false, pc, unsafe { nil }, stack, empty_string_array, empty_string_array, unsafe { nil }, false) or { return errno.err, errno.get() }
+	new_thread.numa_policy = current_thread.numa_policy
+	new_thread.numa_interleave = current_thread.numa_interleave
 
 	enqueue_thread(new_thread, false)
 
@@ -1351,8 +1280,12 @@ pub fn new_user_thread(_process &proc.Process, want_elf bool, pc voidptr, arg vo
 	mut t := unsafe { &proc.Thread(thread_mem) }
 	unsafe { *t = proc.Thread{
 		kernel_charge: charge
+		no_new_privs: proc.no_new_privs_state(proc.current_thread())
+		securebits: proc.securebits_state(proc.current_thread())
 		process: process
 		ttbr0: process.pagemap.tagged_root()
+		sched_nice_override: initial_user_nice(process)
+		sched_has_nice_override: true
 		gpr_state: gpr_state
 		timeslice: 5000
 		running_on: u64(-1)
@@ -1458,9 +1391,12 @@ pub fn new_cloned_thread(_process &proc.Process, _source &proc.Thread, state &cp
 	mut t := unsafe { &proc.Thread(thread_mem) }
 	unsafe { *t = proc.Thread{
 		kernel_charge: charge
+		no_new_privs: proc.no_new_privs_state(source)
+		securebits: proc.securebits_state(source)
 		process: process
 		ttbr0: process.pagemap.tagged_root()
 		gpr_state: state
+		not_started: true
 		timeslice: source.timeslice
 		running_on: u64(-1)
 		kernel_stack: u64(kernel_stack_base) + kernel_stack_size
@@ -1470,8 +1406,17 @@ pub fn new_cloned_thread(_process &proc.Process, _source &proc.Thread, state &cp
 		sigactions: source.sigactions
 		masked_signals: source.masked_signals
 		comm: source.comm.clone()
+		comm_named: source.comm_named
 		affinity_mask: source.affinity_mask
 		sched: inherited_sched_params(source)
+		sched_nice_override: inherited_nice(source)
+		sched_has_nice_override: true
+		timer_slack_ns: source.timer_slack_ns
+		ioprio_value: proc.inherited_io_priority(source)
+		ioprio_context: proc.inherited_io_context(source)
+		personality: source.personality
+		numa_policy: source.numa_policy
+		numa_interleave: source.numa_interleave
 	} }
 	charge_transferred = true
 
@@ -1513,6 +1458,12 @@ pub fn configure_virtual_idle(enabled bool, fast_timer bool) {
 	virtual_idle_hz = if fast_timer { idle_tick_hz } else { u64(250) }
 }
 
+// Whether the idle loop runs in a virtual machine, where it waits in WFI.
+// For cpuidle, which offers that state only where the loop uses it.
+pub fn idle_is_virtual() bool {
+	return virtual_idle
+}
+
 pub fn await() {
 	await_impl(false)
 }
@@ -1526,7 +1477,7 @@ fn await_impl(trace_gpu_handoff bool) {
 	}
 	freq := cpu.read_cntfrq_el0()
 	idle_hz := if virtual_idle { virtual_idle_hz } else { idle_tick_hz }
-	mut ticks := freq / idle_hz
+	mut ticks := freq * idle_wakeup_us(1000000 / idle_hz) / 1000000
 	if ticks == 0 {
 		ticks = 1
 	}
@@ -1556,6 +1507,8 @@ fn await_impl(trace_gpu_handoff bool) {
 			intid := gic.poll_iar1()
 			if intid < 1020 {
 				gic.dispatch_polled(intid, unsafe { nil })
+				ticks = freq * idle_wakeup_us(if virtual_idle && cpu.read_tpidr_el1() != 0 { u64(50000) } else { 1000000 / idle_hz }) / 1000000
+				if ticks == 0 { ticks = 1 }
 				cpu.write_cntv_tval_el0(ticks)
 				cpu.write_cntv_ctl_el0(1)
 			}
@@ -1587,6 +1540,8 @@ fn await_impl(trace_gpu_handoff bool) {
 			}
 
 			// Re-arm timer for next tick
+			ticks = freq * idle_wakeup_us(if virtual_idle && cpu.read_tpidr_el1() != 0 { u64(50000) } else { 1000000 / idle_hz }) / 1000000
+			if ticks == 0 { ticks = 1 }
 			cpu.write_cntv_tval_el0(ticks)
 			cpu.write_cntv_ctl_el0(1)
 		} else if proc.scheduling_policies_in_use() {
@@ -1606,14 +1561,25 @@ fn await_impl(trace_gpu_handoff bool) {
 				time.advance_to_ns(now_ns)
 				if realtime_work_pending(cpu.read_tpidr_el1()) {
 					scheduler_timer_handler(unsafe { nil })
+					ticks = freq * idle_wakeup_us(if virtual_idle && cpu.read_tpidr_el1() != 0 { u64(50000) } else { 1000000 / idle_hz }) / 1000000
+					if ticks == 0 { ticks = 1 }
 					cpu.write_cntv_tval_el0(ticks)
 					cpu.write_cntv_ctl_el0(1)
 				}
 			}
 		}
 
-		if virtual_idle && !proc.scheduling_policies_in_use() {
-			cpu.wfi()
+		if cpuidle.waits(virtual_idle) && !proc.scheduling_policies_in_use() {
+			if !virtual_idle {
+				// Poll platform input once per wake. The idle timer wakes
+				// the CPU every tick.
+				poll_platform_input()
+			}
+			// The WFI this loop has always executed here, now chosen, timed
+			// and counted by cpuidle. Interrupts are still masked, so one
+			// that arrives before the WFI ends it at once; see
+			// cpuidle/driver_arm64.v. `ticks` is what the timer was armed for.
+			cpuidle.idle_wait(cpu.read_tpidr_el1(), ticks * 1000000 / freq)
 		} else {
 			// The physical bring-up path still polls input without IRQs.
 			poll_platform_input()
@@ -1640,5 +1606,5 @@ fn user_hwcaps() (u64, u64) {
 fn arm_thread_timer(slice u64) {
     current := proc.current_thread()
     if current != unsafe { nil } && current.user_page_fault { timer.stop() }
-    else { timer.oneshot(slice) }
+    else { timer.oneshot(time.next_wakeup_us(slice)) }
 }

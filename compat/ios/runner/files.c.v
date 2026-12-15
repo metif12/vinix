@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
 
 import os
 
 #include <fcntl.h>
+#include <sys/stat.h>
 
 fn C.open(&char, int, ...int) int
 fn C.shm_open(&char, i32, u32) i32
@@ -23,6 +25,22 @@ fn C.ios_mkdir(&char, u32) i32
 fn C.access(&char, int) int
 fn C.rmdir(&char) i32
 fn C.getcwd(&char, usize) &char
+fn C.chmod(&char, u32) int
+fn C.fchmod(int, u32) int
+
+fn darwin_file_result(result int) int {
+	if result < 0 { darwin_set_errno(darwin_native_error(unsafe { *C.ios_errno_address() })) }
+	return result
+}
+
+// Darwin mode_t is 16 bits; the Linux syscall/libc interface uses 32 bits.
+fn darwin_chmod(path &char, mode u16) int {
+	return darwin_file_result(C.chmod(path, u32(mode)))
+}
+
+fn darwin_fchmod(fd int, mode u16) int {
+	return darwin_file_result(C.fchmod(fd, u32(mode)))
+}
 
 fn darwin_stat_result(path &char, fd i32, kind i32, output u64) i32 {
 	if output == 0 { darwin_set_errno(14); return -1 }
@@ -77,21 +95,88 @@ fn darwin_shm_open(path &char, flags i32, mode u32) i32 {
 }
 
 fn darwin_mmap(address voidptr, size usize, protection i32, flags i32, file i32, offset i64) voidptr {
+	result := darwin_mmap_impl(address, size, protection, flags, file, offset)
+	vm_probe_record(c'mmap', u64(address), u64(size), [u64(u32(protection)), u64(u32(flags)), u64(u32(file)), u64(offset), 0, 0, 0, 0, 0, 0]!, i64(result))
+	return result
+}
+
+fn darwin_mmap_impl(address voidptr, size usize, protection i32, flags i32, file i32, offset i64) voidptr {
 	$if linux {
 		if flags & ~i32(1 | 2 | 0x10 | 0x40 | 0x1000) != 0 || protection & ~i32(7) != 0 {
 			darwin_set_errno(45)
 			return unsafe { voidptr(-1) }
 		}
 		mut native := flags & (1 | 2 | 0x10)
-		if flags & 0x1000 != 0 { native |= C.MAP_ANONYMOUS }
+		mut native_file := file
+		mut native_offset := offset
+		if flags & 0x1000 != 0 {
+			// Darwin uses the descriptor's high byte as an anonymous VM tag.
+			// Accounting tags need no Linux descriptor; other VM semantics
+			// (superpages, purgable memory, 4GB chunks) remain unsupported.
+			native_file = darwin_mmap_anonymous_file(file) or {
+				darwin_set_errno(45)
+				return unsafe { voidptr(-1) }
+			}
+			native_offset = 0
+			native |= C.MAP_ANONYMOUS
+		}
 		if flags & 0x40 != 0 { native |= C.MAP_NORESERVE }
-		return C.mmap(address, size, protection, native, file, offset)
+		if native & C.MAP_FIXED != 0 { return darwin_mmap_fixed(address, size, protection, native, native_file, native_offset) }
+		return C.mmap(address, size, protection, native, native_file, native_offset)
 	}
+	if flags & C.MAP_FIXED != 0 { return darwin_mmap_fixed(address, size, protection, flags, file, offset) }
 	return C.mmap(address, size, protection, flags, file, offset)
+}
+
+fn darwin_mmap_anonymous_file(file i32) ?i32 {
+	if file != -1 && u32(file) & 0x00ffffff != 0 { return none }
+	return -1
+}
+
+fn darwin_mmap_fixed(address voidptr, size usize, protection i32, flags i32, file i32, offset i64) voidptr {
+	C.ios_mach_threads_lock(); defer { C.ios_mach_threads_unlock() }
+	if mach_mapping_overlaps(u64(address), u64(size)) { darwin_set_errno(45); return unsafe { voidptr(-1) } }
+	return C.mmap(address, size, protection, flags, file, offset)
+}
+
+fn darwin_munmap(address voidptr, size usize) i32 {
+	result := darwin_munmap_impl(address, size)
+	vm_probe_record(c'munmap', u64(address), u64(size), [10]u64{}, result)
+	return result
+}
+
+fn darwin_munmap_impl(address voidptr, size usize) i32 {
+	C.ios_mach_threads_lock(); defer { C.ios_mach_threads_unlock() }
+	if mach_mapping_overlaps(u64(address), u64(size)) { darwin_set_errno(45); return -1 }
+	return i32(C.munmap(address, size))
+}
+
+fn darwin_mprotect(address voidptr, size usize, protection i32) i32 {
+	result := darwin_mprotect_impl(address, size, protection)
+	vm_probe_record(c'mprotect', u64(address), u64(size), [u64(u32(protection)), 0, 0, 0, 0, 0, 0, 0, 0, 0]!, result)
+	return result
+}
+
+fn darwin_mprotect_impl(address voidptr, size usize, protection i32) i32 {
+	C.ios_mach_threads_lock(); defer { C.ios_mach_threads_unlock() }
+	if mach_mapping_overlaps(u64(address), u64(size)) { darwin_set_errno(45); return -1 }
+	return i32(C.mprotect(address, size, protection))
 }
 
 fn files_symbol(symbol string) ?u64 {
 	return match symbol {
+		'_pipe' { u64(unsafe { voidptr(darwin_pipe) }) }
+		'_poll' { u64(unsafe { voidptr(darwin_poll) }) }
+		'_fcntl' { u64(unsafe { voidptr(C.ios_fcntl) }) }
+		'_ioctl' { u64(unsafe { voidptr(C.ios_ioctl) }) }
+		'_fsync' { u64(unsafe { voidptr(darwin_fsync) }) }
+		'_flock' { u64(unsafe { voidptr(darwin_flock) }) }
+		'_mkstemp' { u64(unsafe { voidptr(darwin_mkstemp) }) }
+		'_chmod' { u64(unsafe { voidptr(darwin_chmod) }) }
+		'_fchmod' { u64(unsafe { voidptr(darwin_fchmod) }) }
+		'_utime' { u64(unsafe { voidptr(darwin_utime) }) }
+		'_readlink' { u64(unsafe { voidptr(darwin_readlink) }) }
+		'_symlink' { u64(unsafe { voidptr(darwin_symlink) }) }
 		'_stat', '_stat$INODE64' { u64(unsafe { voidptr(darwin_stat) }) }
 		'_pread' { u64(unsafe { voidptr(C.pread) }) }
 		'_pwrite' { u64(unsafe { voidptr(C.pwrite) }) }
@@ -110,8 +195,9 @@ fn files_symbol(symbol string) ?u64 {
 		'_write' { u64(unsafe { voidptr(C.write) }) }
 		'_lseek' { u64(unsafe { voidptr(C.lseek) }) }
 		'_mmap' { u64(unsafe { voidptr(darwin_mmap) }) }
-		'_munmap' { u64(unsafe { voidptr(C.munmap) }) }
-		'_mprotect' { u64(unsafe { voidptr(C.mprotect) }) }
+		'_munmap' { u64(unsafe { voidptr(darwin_munmap) }) }
+		'_mprotect' { u64(unsafe { voidptr(darwin_mprotect) }) }
+		'_madvise' { u64(unsafe { voidptr(darwin_madvise) }) }
 		'_mlock' { u64(unsafe { voidptr(C.mlock) }) }
 		'_munlock' { u64(unsafe { voidptr(C.munlock) }) }
 		else { return none }

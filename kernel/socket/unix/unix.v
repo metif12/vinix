@@ -25,9 +25,14 @@ const msg_ctrunc = 0x08
 const msg_peek = 0x02
 const msg_trunc = 0x20
 const msg_dontwait = 0x40
+const msg_nosignal = 0x4000
 const msg_waitall = 0x100
 const cmsg_header_size = u64(16)
 const cmsg_align = u64(8)
+const peer_login_idle = u32(0)
+const peer_login_connecting = u32(1)
+const peer_login_connected = u32(2)
+const peer_login_closed = u32(3)
 
 pub struct SockaddrUn {
 pub mut:
@@ -40,6 +45,9 @@ pub mut:
 struct AbstractSocketEntry {
 mut:
 	in_use   bool
+	// The network namespace the name was bound in: Linux scopes the abstract
+	// namespace to it, so a sandbox cannot reach the host's abstract sockets.
+	netns    u64
 	name_len u32
 	name     [108]u8
 	socket   &UnixSocket = unsafe { nil }
@@ -88,6 +96,13 @@ pub mut:
 	peer_pid  int
 	peer_uid  u32
 	peer_gid  u32
+	// Immutable account-session labels travel with these scalar snapshots;
+	// descriptors may outlive or be transferred away from their creator.
+	owner_login_uid     u32
+	owner_login_session u32
+	// Published as one atomic tuple; readers never observe half an identity.
+	peer_login_value u64
+	peer_login_state u32
 
 	// shutdown(2) state. `read_closed` and `write_closed` are this socket's own
 	// halves; `peer_finished` records that the other end promised to send
@@ -128,6 +143,9 @@ pub mut:
 	freed   u32
 	// The interface box every descriptor and the pathname hold; freed with it.
 	box &resource.Resource = unsafe { nil }
+	// The original filesystem inode owns its one reference until this endpoint
+	// retires. Path operations use it even while descriptors use the endpoint.
+	namespace_resource &resource.Resource = unsafe { nil }
 
 	data      &u8 = unsafe { nil }
 	read_ptr  u64
@@ -204,6 +222,13 @@ fn (mut this UnixSocket) maybe_free() {
 	}
 	if !katomic.cas(mut &this.freed, u32(0), u32(1)) {
 		return
+	}
+	if this.namespace_resource != unsafe { nil } {
+		mut backing := this.namespace_resource
+		// A successful filesystem rename can remove a name without calling
+		// unlink again. The VFS publishes its final link count on the endpoint.
+		backing.stat.nlink = this.stat.nlink
+		fs.release_resource_after_grace(backing)
 	}
 	fs.free_after_grace(voidptr(this.box))
 	fs.free_charged_after_grace(voidptr(this), this.kernel_charge)
@@ -372,12 +397,32 @@ pub fn (this &UnixSocket) linger() (int, int) {
 }
 
 fn (mut this UnixSocket) read(_handle voidptr, buf voidptr, _loc u64, _count u64) ?i64 {
+	return this.recv_stream(_handle, buf, _count, 0)
+}
+
+pub fn (mut this UnixSocket) recv_stream(handle voidptr, buf voidptr, count u64, flags int) ?i64 {
+	deadline := deadline_after(this.recv_timeout_ns)
+	waitall := flags & 0x100 != 0 && unsafe { (&file.Handle(handle)).flags } & resource.o_nonblock == 0
+	mut done := u64(0)
+	for {
+		got := this.read_stream_once(handle, unsafe { voidptr(u64(buf) + done) }, count - done, flags, deadline) or {
+			if done != 0 { return i64(done) }
+			return none
+		}
+		done += u64(got)
+		if flags & msg_peek != 0 || !waitall || got == 0 || done >= count { return i64(done) }
+	}
+	return none
+}
+
+fn (mut this UnixSocket) read_stream_once(_handle voidptr, buf voidptr, _count u64, flags int, deadline u64) ?i64 {
 	// A SOCK_SEQPACKET or SOCK_DGRAM read still returns exactly one record;
 	// the framed path owns the boundary bookkeeping.
 	if this.keeps_boundaries() {
-		return this.recv_seqpacket(_handle, buf, _count, 0, unsafe { nil }, unsafe { nil })
+		return this.recv_seqpacket(_handle, buf, _count, flags, unsafe { nil }, unsafe { nil })
 	}
 
+	if _count == 0 { return 0 }
 	mut count := _count
 
 	this.l.acquire()
@@ -392,12 +437,12 @@ fn (mut this UnixSocket) read(_handle voidptr, buf voidptr, _loc u64, _count u64
 		return 0
 	}
 
-	deadline := deadline_after(this.recv_timeout_ns)
 	// If pipe is empty, block or return if nonblock
-	for katomic.load(&this.used) == 0 {
+	for katomic.load(&this.used) == 0 || (flags & (msg_peek | 0x100) == (msg_peek | 0x100) && this.used < count && this.used < this.capacity && !this.peer_finished) {
 		// The peer shut its write half: drain first, then end of file. Without
 		// this a reader waits for data that can never arrive.
 		if this.peer_finished {
+			if this.used != 0 { break }
 			return 0
 		}
 		// Return EOF if the pipe was closed
@@ -408,8 +453,9 @@ fn (mut this UnixSocket) read(_handle voidptr, buf voidptr, _loc u64, _count u64
 			errno.set(errno.ewouldblock)
 			return none
 		}
+		generation := event.generation(mut this.event)
 		this.l.release()
-		if !wait_on(&this.event, deadline, false, 0) {
+		if !wait_on(&this.event, deadline, true, generation) {
 			this.l.acquire()
 			return none
 		}
@@ -455,6 +501,8 @@ fn (mut this UnixSocket) read(_handle voidptr, buf voidptr, _loc u64, _count u64
 		unsafe { C.memcpy(voidptr(u64(buf) + before_wrap), this.data, after_wrap) }
 	}
 
+	if flags & msg_peek != 0 { return i64(count) }
+
 	this.read_ptr = new_ptr_loc
 	this.used -= count
 
@@ -477,7 +525,8 @@ fn (mut this UnixSocket) read(_handle voidptr, buf voidptr, _loc u64, _count u64
 		event.trigger(mut this.event, false)
 	}
 
-	if this.used == 0 {
+	// EOF remains readable after the last buffered byte has been consumed.
+	if this.used == 0 && !this.peer_finished && !this.read_closed {
 		this.status &= ~file.pollin
 	}
 
@@ -589,7 +638,7 @@ pub fn (mut this UnixSocket) recv_seqpacket(_handle voidptr, buf voidptr, count 
 			event.trigger(mut this.peer.event, false)
 		}
 		event.trigger(mut this.event, false)
-		if this.nothing_queued() {
+		if this.nothing_queued() && !this.peer_finished && !this.read_closed {
 			this.status &= ~file.pollin
 		}
 	}
@@ -863,11 +912,12 @@ pub fn (mut this UnixSocket) send_datagram_to(_handle voidptr, buf voidptr, coun
 		return none
 	}
 	mut target := lookup_bound(addr, addrlen)?
+	defer { target.unref(unsafe { nil }) or {} }
 	return this.send_datagram(mut target, _handle, buf, count, []&file.FD{})
 }
 
 // The socket bound at a sockaddr_un: a name in the abstract namespace, or a
-// path.
+// path. Returns one owned resource reference, released by the transport caller.
 fn lookup_bound(_addr voidptr, addrlen u32) ?&UnixSocket {
 	addr := unix_address(_addr, addrlen)?
 
@@ -879,9 +929,12 @@ fn lookup_bound(_addr voidptr, addrlen u32) ?&UnixSocket {
 			abstract_sockets_lock.release()
 		}
 		for i in 0 .. 64 {
-			if abstract_sockets[i].in_use && abstract_sockets[i].name_len == name_len {
+			if abstract_sockets[i].in_use && abstract_sockets[i].name_len == name_len
+				&& abstract_sockets[i].netns == current_network_namespace() {
 				if unsafe { C.memcmp(&abstract_sockets[i].name[0], &addr.sun_path[0], name_len) } == 0 {
-					return abstract_sockets[i].socket
+					mut target := abstract_sockets[i].socket
+					katomic.inc(mut &target.refcount)
+					return target
 				}
 			}
 		}
@@ -894,16 +947,13 @@ fn lookup_bound(_addr voidptr, addrlen u32) ?&UnixSocket {
 	defer {
 		unsafe { path.free() }
 	}
-	target := fs.get_node(proc.current_directory_of(t.process), path, true) or { return none }
-	// Connecting to a socket by name asks "unix" of pledge(2) and "w" of
-	// unveil(2), as on OpenBSD.
-	if !fs.policy_check(target, proc.policy_socket | proc.policy_write) {
-		return none
-	}
-	mut target_res := target.resource
+	// The VFS excludes namespace retirement during policy/DAC/MAC checks and
+	// hands back a pin that covers the complete transport operation.
+	mut target_res := fs.resolve_socket_target(proc.current_directory_of(t.process), path)?
 	if mut target_res is UnixSocket {
 		return target_res
 	}
+	resource.release_resource(mut target_res)
 	errno.set(errno.econnrefused)
 	return none
 }
@@ -968,6 +1018,7 @@ fn (mut this UnixSocket) close_endpoint() {
 		return
 	}
 	this.closed = true
+	katomic.store(mut &this.peer_login_state, peer_login_closed)
 	this.listening = false
 	this.read_closed = true
 	this.write_closed = true
@@ -1038,11 +1089,15 @@ fn (mut this UnixSocket) close_endpoint() {
 }
 
 fn (mut this UnixSocket) unref(handle voidptr) ? {
+	// Metadata-only descriptions retain the inode, without owning the live
+	// transport. Handle.unref keeps its flags valid throughout this callback.
+	path_only := handle != unsafe { nil }
+		&& unsafe { &file.Handle(handle) }.flags & resource.o_path != 0
 	still_referenced := katomic.dec(mut &this.refcount)
 	// A nil handle is the VFS dropping a pathname, or an epoll wait letting go,
 	// not an open socket being closed. If a descriptor is still alive it must
 	// retain the endpoint.
-	if handle == unsafe { nil } && still_referenced {
+	if (handle == unsafe { nil } || path_only) && still_referenced {
 		// The last thing keeping a closed socket may just have gone.
 		this.maybe_free()
 		return
@@ -1056,14 +1111,20 @@ fn (mut this UnixSocket) unref(handle voidptr) ? {
 	this.maybe_free()
 }
 
-fn (mut this UnixSocket) link(_handle voidptr) ? {
-	return none
+fn (mut this UnixSocket) link(handle voidptr) ? {
+	if this.namespace_resource == unsafe { nil } { errno.set(errno.einval); return none }
+	mut backing := this.namespace_resource
+	backing.stat.nlink = this.stat.nlink
+	backing.link(handle)?
+	this.stat.nlink = backing.stat.nlink
 }
 
-fn (mut this UnixSocket) unlink(_handle voidptr) ? {
-	// The VFS owns the socket path. Once it has passed its namespace checks,
-	// there is no backing store operation left for a UNIX socket to perform.
-	return
+fn (mut this UnixSocket) unlink(handle voidptr) ? {
+	if this.namespace_resource == unsafe { nil } { errno.set(errno.einval); return none }
+	mut backing := this.namespace_resource
+	backing.stat.nlink = this.stat.nlink
+	backing.unlink(handle)?
+	this.stat.nlink = backing.stat.nlink
 }
 
 fn (mut this UnixSocket) grow(_handle voidptr, _new_size u64) ? {
@@ -1100,19 +1161,31 @@ fn (mut this UnixSocket) shutdown(_handle voidptr, how int) ? {
 		return none
 	}
 
+	// Receive paths clear readiness under this lock. Publish shutdown under
+	// the same lock so draining the queue cannot erase its EOF notification.
+	this.l.acquire()
 	if how == sock_pub.shut_rd || how == sock_pub.shut_rdwr {
 		this.read_closed = true
 		this.status |= file.pollin
-		event.trigger(mut &this.event, false)
 	}
-
 	if how == sock_pub.shut_wr || how == sock_pub.shut_rdwr {
 		this.write_closed = true
-
-		mut peer := this.peer
-		if this.connected && peer != unsafe { nil } {
+	}
+	mut peer := this.peer
+	connected := this.connected
+	this.l.release()
+	if how == sock_pub.shut_rd || how == sock_pub.shut_rdwr {
+		event.trigger(mut &this.event, false)
+	}
+	if how == sock_pub.shut_wr || how == sock_pub.shut_rdwr {
+		// The syscall holds this endpoint's open description, which keeps its
+		// peer link alive. Never hold both endpoint locks: simultaneous shutdown
+		// of opposite ends must be able to complete.
+		if connected && peer != unsafe { nil } {
+			peer.l.acquire()
 			peer.peer_finished = true
 			peer.status |= file.pollin
+			peer.l.release()
 			event.trigger(mut &peer.event, false)
 		}
 	}
@@ -1172,6 +1245,27 @@ pub fn (this &UnixSocket) peer_credentials() ?sock_pub.UCred {
 		uid: this.peer_uid
 		gid: this.peer_gid
 	}
+}
+
+pub fn (this &UnixSocket) peer_login() ?sock_pub.PeerLogin {
+	if katomic.load(&this.peer_login_state) != peer_login_connected {
+		errno.set(errno.enotconn)
+		return none
+	}
+	identity := katomic.load(&this.peer_login_value)
+	return sock_pub.PeerLogin{
+		login_uid: u32(identity)
+		login_session: u32(identity >> 32)
+	}
+}
+
+fn (mut this UnixSocket) publish_peer_login(uid u32, session u32) {
+	// ARM's compare-and-swap is relaxed. Complete the tuple store before it
+	// makes the connected state visible to an acquire-loading reader.
+	// Only the connect owner writes it. A close cannot be made ready again.
+	katomic.store(mut &this.peer_login_value, u64(uid) | (u64(session) << 32))
+	katomic.sync()
+	katomic.cas(mut &this.peer_login_state, peer_login_connecting, peer_login_connected)
 }
 
 fn (mut this UnixSocket) setsockopt(_handle voidptr, level int, optname int, value int) ? {
@@ -1250,11 +1344,29 @@ fn (mut this UnixSocket) accept(_handle voidptr) ?&resource.Resource {
 	event.trigger(mut this.event, false)
 
 	print('unix accept: done\n')
+	// The new open description belongs to the accepting credentials. Peer
+	// credentials remain the identities captured when the connection formed.
+	process := proc.current_thread().process
+	connection_socket.stat.uid = process.euid
+	connection_socket.stat.gid = process.egid
 	return connection_socket.boxed()
 }
 
 fn (mut this UnixSocket) connect(_handle voidptr, _addr voidptr, addrlen u32) ? {
+	client := proc.current_thread().process
+	login_uid, login_session := proc.login_identity(client.pid)
+	stream := !this.is_datagram()
+	if stream && !katomic.cas(mut &this.peer_login_state, peer_login_idle, peer_login_connecting) {
+		state := katomic.load(&this.peer_login_state)
+		errno.set(if state == peer_login_connected { errno.eisconn } else if state == peer_login_closed { errno.econnrefused } else { errno.ealready })
+		return none
+	}
+	defer {
+		// Failed connects remain retryable; success and close cannot be reset.
+		if stream { katomic.cas(mut &this.peer_login_state, peer_login_connecting, peer_login_idle) }
+	}
 	mut socket := lookup_bound(_addr, addrlen)?
+	defer { socket.unref(unsafe { nil }) or {} }
 
 	// A datagram socket joins no listener: connect(2) only names where its
 	// sends go, as syslog(3) does with /dev/log.
@@ -1310,6 +1422,7 @@ fn (mut this UnixSocket) connect(_handle voidptr, _addr voidptr, addrlen u32) ? 
 		refcount:  1
 		peer:      this
 		connected: true
+		peer_login_state: peer_login_connecting
 		name:      socket.name
 		name_len:  socket.name_len
 		status:    file.pollout
@@ -1317,22 +1430,25 @@ fn (mut this UnixSocket) connect(_handle voidptr, _addr voidptr, addrlen u32) ? 
 		owner_pid: socket.owner_pid
 		owner_uid: socket.owner_uid
 		owner_gid: socket.owner_gid
+		owner_login_uid: socket.owner_login_uid
+		owner_login_session: socket.owner_login_session
 	}
 	connection_socket.stat.mode = stat.ifsock | 0o777
-	client := proc.current_thread().process
 	connection_socket.peer_pid = client.pid
 	connection_socket.peer_uid = client.euid
 	connection_socket.peer_gid = client.egid
+	connection_socket.publish_peer_login(login_uid, login_session)
 
 	// Each end points at the other, and the listener queues the new one.
 	hold(mut connection_socket)
 	hold(mut this)
 	hold(mut connection_socket)
 	this.peer = connection_socket
-	this.connected = true
 	this.peer_pid = socket.owner_pid
 	this.peer_uid = socket.owner_uid
 	this.peer_gid = socket.owner_gid
+	this.publish_peer_login(socket.owner_login_uid, socket.owner_login_session)
+	this.connected = true
 	this.status |= file.pollout
 	socket.backlog << connection_socket
 
@@ -1391,7 +1507,8 @@ fn (mut this UnixSocket) bind(_handle voidptr, _addr voidptr, addrlen u32) ? {
 		}
 		// Check for duplicate
 		for i in 0 .. 64 {
-			if abstract_sockets[i].in_use && abstract_sockets[i].name_len == name_len {
+			if abstract_sockets[i].in_use && abstract_sockets[i].name_len == name_len
+				&& abstract_sockets[i].netns == current_network_namespace() {
 				if unsafe { C.memcmp(&abstract_sockets[i].name[0], &addr.sun_path[0], name_len) } == 0 {
 					errno.set(errno.eaddrinuse)
 					return none
@@ -1402,6 +1519,7 @@ fn (mut this UnixSocket) bind(_handle voidptr, _addr voidptr, addrlen u32) ? {
 		for i in 0 .. 64 {
 			if !abstract_sockets[i].in_use {
 				abstract_sockets[i].in_use = true
+				abstract_sockets[i].netns = current_network_namespace()
 				abstract_sockets[i].name_len = name_len
 				unsafe { C.memcpy(&abstract_sockets[i].name[0], &addr.sun_path[0], name_len) }
 				abstract_sockets[i].socket = unsafe { this }
@@ -1424,14 +1542,16 @@ fn (mut this UnixSocket) bind(_handle voidptr, _addr voidptr, addrlen u32) ? {
 		unsafe { path.free() }
 	}
 
-	mut node := fs.create(proc.current_directory_of(t.process), path, stat.ifsock | 0o777) or {
+	this.path_bound = true
+	// UNIX pathname sockets mask their requested mode before ACL inheritance.
+	// Abstract names have already returned and have no filesystem permissions.
+	mode := stat.ifsock | (u32(0o777) & ~t.process.umask)
+	fs.create_with_resource(proc.current_directory_of(t.process), path, mode,
+		this.boxed(), unsafe { &this.namespace_resource }) or {
+		this.path_bound = false
 		return none
 	}
-
-	this.stat = node.resource.stat
-	this.path_bound = true
 	bound = true
-	fs.replace_resource(mut node, this.boxed())
 
 	this.name = *addr
 	this.name_len = u32(sizeof(u16)) + u32(path.len) + 1
@@ -1456,7 +1576,9 @@ fn (mut this UnixSocket) listen(_handle voidptr, backlog int) ? {
 }
 
 fn (mut this UnixSocket) recvmsg(_handle voidptr, msg &sock_pub.MsgHdr, flags int) ?u64 {
-	if flags & ~msg_cmsg_cloexec != 0 {
+	// Linux accepts MSG_NOSIGNAL on receive as an inert flag. WebKit uses it
+	// for its Unix IPC reads; receiving cannot generate a SIGPIPE in any case.
+	if flags & ~(msg_cmsg_cloexec | msg_nosignal) != 0 {
 		errno.set(errno.eopnotsupp)
 		return none
 	}
@@ -1762,7 +1884,7 @@ fn (mut this UnixSocket) recvmsg(_handle voidptr, msg &sock_pub.MsgHdr, flags in
 
 	C.printf(c'Successfully received %llu bytes\n', transferred)
 
-	if this.nothing_queued() {
+	if this.nothing_queued() && !this.peer_finished && !this.read_closed {
 		this.status &= ~file.pollin
 	}
 
@@ -1771,6 +1893,7 @@ fn (mut this UnixSocket) recvmsg(_handle voidptr, msg &sock_pub.MsgHdr, flags in
 
 pub fn create(@type int) ?&UnixSocket {
 	process := proc.current_thread().process
+	login_uid, login_session := proc.login_identity(process.pid)
 	charge := proc.reserve_kernel_for(proc.kernel_owner(), .socket, 8192)?
 	mut ret := &UnixSocket{
 		kernel_charge: charge
@@ -1779,6 +1902,8 @@ pub fn create(@type int) ?&UnixSocket {
 		owner_pid: process.pid
 		owner_uid: process.euid
 		owner_gid: process.egid
+		owner_login_uid: login_uid
+		owner_login_session: login_session
 	}
 	ret.name.sun_family = sock_pub.af_unix
 	ret.socktype = @type & sock_pub.sock_type_mask
@@ -1786,37 +1911,50 @@ pub fn create(@type int) ?&UnixSocket {
 	// A socket by its file type too, as the other families' are: fstat(2)
 	// says so, and read(2) and write(2) keep its messages whole by it.
 	ret.stat.mode = stat.ifsock | 0o777
+	ret.stat.uid = process.euid
+	ret.stat.gid = process.egid
 	return ret
 }
 
 pub fn create_pair(@type int) ?(&UnixSocket, &UnixSocket) {
 	process := proc.current_thread().process
+	login_uid, login_session := proc.login_identity(process.pid)
 	a_charge := proc.reserve_kernel_for(proc.kernel_owner(), .socket, 8192)?
 	mut a := &UnixSocket{
 		kernel_charge: a_charge
 		refcount:  1
 		peer:      unsafe { nil }
+		peer_login_state: peer_login_connecting
 		owner_pid: process.pid
 		owner_uid: process.euid
 		owner_gid: process.egid
+		owner_login_uid: login_uid
+		owner_login_session: login_session
 	}
 	a.name.sun_family = sock_pub.af_unix
 	a.socktype = @type & sock_pub.sock_type_mask
 	a.status |= file.pollout
 	a.stat.mode = stat.ifsock | 0o777
+	a.stat.uid = process.euid
+	a.stat.gid = process.egid
 	b_charge := proc.reserve_kernel_for(proc.kernel_owner(), .socket, 8192) or { a.close_endpoint(); a.maybe_free(); return none }
 	mut b := &UnixSocket{
 		kernel_charge: b_charge
 		refcount:  1
 		peer:      unsafe { nil }
+		peer_login_state: peer_login_connecting
 		owner_pid: process.pid
 		owner_uid: process.euid
 		owner_gid: process.egid
+		owner_login_uid: login_uid
+		owner_login_session: login_session
 	}
 	b.name.sun_family = sock_pub.af_unix
 	b.socktype = @type & sock_pub.sock_type_mask
 	b.status |= file.pollout
 	b.stat.mode = stat.ifsock | 0o777
+	b.stat.uid = process.euid
+	b.stat.gid = process.egid
 
 	// The two ends were never joined up, so socketpair(2) handed back a pair
 	// that was not connected to anything: a write dereferenced a nil peer and a
@@ -1825,14 +1963,16 @@ pub fn create_pair(@type int) ?(&UnixSocket, &UnixSocket) {
 	b.peer = a
 	hold(mut a)
 	hold(mut b)
-	a.connected = true
-	b.connected = true
 	a.peer_pid = b.owner_pid
 	a.peer_uid = b.owner_uid
 	a.peer_gid = b.owner_gid
+	a.publish_peer_login(b.owner_login_uid, b.owner_login_session)
 	b.peer_pid = a.owner_pid
 	b.peer_uid = a.owner_uid
 	b.peer_gid = a.owner_gid
+	b.publish_peer_login(a.owner_login_uid, a.owner_login_session)
+	a.connected = true
+	b.connected = true
 
 	return a, b
 }
@@ -1855,4 +1995,13 @@ fn (mut this UnixSocket) ensure_queue_capacity(records int, rights int) ? {
 	this.pending_fd_groups.ensure_cap(capacity)
 	kbudget.shrink(mut this.kernel_charge, u64(this.queue_capacity) * unit)
 	this.queue_capacity = capacity
+}
+
+fn current_network_namespace() u64 {
+	task := proc.current_thread()
+	if task == unsafe { nil } || task.process == unsafe { nil }
+		|| task.process.ns.net == unsafe { nil } {
+		return 0
+	}
+	return task.process.ns.net.id
 }

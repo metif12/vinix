@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -26,6 +32,16 @@ static void run_program(int native, const char *image, const char *left, const c
         close(descriptors[1]);
         char *arguments[] = { "/opt/ios/run-ios", (char *)image,
             (char *)left, (char *)op, (char *)right, NULL };
+        if (!strcmp(image,"/opt/ios/pthread-sched") && op && !strcmp(op,"--unsupported-native")) {
+            struct sched_param parameters={0};
+            /* musl's process scheduling entry is an ENOSYS stub; its pthread
+             * APIs and this raw syscall reach the real kernel scheduler. */
+            if(syscall(SYS_sched_setscheduler,0,SCHED_BATCH,&parameters))_exit(125);
+        }
+        if (!strcmp(image,"/opt/ios/pthread-sched") && op && !strcmp(op,"--unprivileged")) {
+            struct rlimit limit={0,0};
+            if(setrlimit(RLIMIT_RTPRIO,&limit))_exit(125);
+        }
         execv(native ? image : arguments[0], native ? arguments + 1 : arguments);
         _exit(127);
     }
@@ -63,6 +79,49 @@ static void run_program(int native, const char *image, const char *left, const c
 static void run(const char *image, const char *left, const char *op,
                 const char *right, int expected_status, const char *expected_output) {
     run_program(0, image, left, op, right, expected_status, expected_output);
+}
+
+static void memory_group_write(const char *path, const char *value) {
+    int fd=open(path,O_WRONLY);
+    if(fd<0) fail("memory budget control open");
+    ssize_t count=write(fd,value,strlen(value));
+    int cleanup=close(fd);
+    if(count!=(ssize_t)strlen(value) || cleanup) fail("memory budget control write");
+}
+
+static void test_memory_budget(void) {
+    /* A mount point containing a space exercises mountinfo's octal escaping.
+       The Mach-O process inherits the harness's actual kernel membership. */
+    const char *root="/ios memory-cgroup", *parent="/ios memory-cgroup/ios-budget",
+        *child="/ios memory-cgroup/ios-budget/child";
+    if(mkdir(root,0700) || mount("none",root,"cgroup2",0,NULL)) fail("memory budget mount");
+    run("/opt/ios/proc-memory",NULL,NULL,NULL,0,
+        "IOS-PROC-MEMORY: unmanaged budget, touched pages, released mappings, errno and eight threads\n");
+    if(mkdir(parent,0700) || mkdir(child,0700)) fail("memory budget groups");
+    memory_group_write("/ios memory-cgroup/ios-budget/memory.max","536870912");
+    memory_group_write("/ios memory-cgroup/ios-budget/child/memory.max","805306368");
+    char pid[32];snprintf(pid,sizeof(pid),"%d",getpid());
+    memory_group_write("/ios memory-cgroup/ios-budget/child/cgroup.procs",pid);
+    run("/opt/ios/proc-memory","limited",child,parent,0,
+        "IOS-PROC-MEMORY: real nested budgets, touched pages, released mappings, live limit changes and eight threads\n");
+    memory_group_write("/ios memory-cgroup/cgroup.procs",pid);
+    if(rmdir(child) || rmdir(parent) || umount(root) || rmdir(root)) fail("memory budget cleanup");
+    puts("iOS PASS: native hierarchical app memory budgets and live accounting");
+}
+
+static void test_atfork(void) {
+    run("/opt/ios/atfork","--adapter",NULL,NULL,0,
+        "IOS-ATFORK: real forks, ordered callbacks, eight-thread registration/forking, image TLS, guarded wait status, signals and errno\n");
+    const char *root="/ios-fork-cgroup",*group="/ios-fork-cgroup/fork-limit";
+    if(mkdir(root,0700) || mount("none",root,"cgroup2",0,NULL) || mkdir(group,0700))
+        fail("fork quota fixture setup");
+    char pid[32];snprintf(pid,sizeof(pid),"%d",getpid());
+    memory_group_write("/ios-fork-cgroup/fork-limit/cgroup.procs",pid);
+    run("/opt/ios/atfork","--fork-failure",group,NULL,0,
+        "IOS-ATFORK: native fork failure, Darwin EAGAIN, parent callbacks and unlocked registry\n");
+    memory_group_write("/ios-fork-cgroup/cgroup.procs",pid);
+    if(rmdir(group) || umount(root) || rmdir(root)) fail("fork quota fixture cleanup");
+    puts("iOS PASS: image-owned fork callbacks, real cloning and Darwin wait status");
 }
 
 extern void test_uikit(void);
@@ -104,6 +163,95 @@ int main(void) {
     run("/opt/ios/stack-probe", NULL, NULL, NULL, 0,
         "IOS-STACK-PROBE: 32 KiB frames, integer/FP arguments and eight native threads");
     puts("iOS PASS: Darwin stack probes preserve native arguments");
+    run("/opt/ios/libsystem-safety", NULL, NULL, NULL, 0,
+        "IOS-LIBSYSTEM-SAFETY: descriptor limits, unlimited bitmaps, overlap, padding and fortified strings");
+    const char *overflow_modes[] = {"memcpy", "memmove", "memset", "strncpy", "strcat", "unterminated", "zero-capacity"};
+    for (unsigned index = 0; index < sizeof(overflow_modes)/sizeof(*overflow_modes); index++)
+        run("/opt/ios/libsystem-safety", overflow_modes[index], NULL, NULL, -SIGTRAP,
+            "iOS: fortified operation exceeds destination");
+    puts("iOS PASS: Darwin descriptor checks and fortified operations with SIGTRAP");
+    run("/opt/ios/runes", NULL, NULL, NULL, 0,
+        "IOS-RUNES: full Unicode fingerprints, C/UTF-8 locales, masks, digit values, widths and eight threads");
+    puts("iOS PASS: Darwin Unicode rune flags and locale selection");
+    run("/opt/ios/sockets", NULL, NULL, NULL, 0,
+        "IOS-SOCKETS: IPv4/IPv6 TCP, UDP, socketpair, truncation, timeouts, flags, errors and eight threads");
+    puts("iOS PASS: Darwin socket addresses, options and native network I/O");
+    run("/opt/ios/exit-handlers", NULL, NULL, NULL, 0,
+        "IOS-EXIT: main completed\nIOS-EXIT: mixed LIFO, reentrant registration, DSO filtering and eight threads");
+    run("/opt/ios/exit-handlers", "explicit", NULL, NULL, 7,
+        "IOS-EXIT: main completed\nIOS-EXIT: mixed LIFO, reentrant registration, DSO filtering and eight threads");
+    run("/opt/ios/exit-handlers", "immediate", NULL, NULL, 8,
+        "IOS-EXIT: immediate exit skips callbacks");
+    puts("iOS PASS: image-scoped exit callbacks and real process termination");
+    run("/opt/ios/numeric", NULL, NULL, NULL, 0,
+        "IOS-NUMERIC: decimal/hex floats, signed zero, subnormals, integer limits and eight-thread errno/fenv");
+    puts("iOS PASS: Darwin floating and integer conversion errors");
+    run("/opt/ios/nan", NULL, NULL, NULL, 0,
+        "IOS-NAN: decimal/octal/hex payloads, overflow, malformed tags, errno, floating state and eight threads\n");
+    puts("iOS PASS: Darwin NaN payloads and floating state preservation");
+    run("/opt/ios/poll", NULL, NULL, NULL, 0,
+        "IOS-POLL: real pipes/socket I/O, band flags, endpoint readiness, EOF, timeouts, guarded arrays and eight threads\n");
+    puts("iOS PASS: Darwin pipes, polling filters and native readiness waits");
+    run("/opt/ios/permissions", "/opt/ios/permissions-loop", NULL, NULL, 0,
+        "IOS-PERMISSIONS: real file modes, unlinked descriptors, Darwin errors and eight threads");
+    puts("iOS PASS: Darwin file permissions and descriptor lifetime");
+    run("/opt/ios/dispatch", NULL, NULL, NULL, 0,
+        "IOS-DISPATCH: FIFO blocks/functions, concurrent workers, serial targets, deadlines and finalizers\n");
+    puts("iOS PASS: Darwin dispatch queues, deadlines and callback ownership");
+    run("/opt/ios/fcntl", NULL, NULL, NULL, 0,
+        "IOS-FCNTL: shared status and offsets, descriptor flags, duplicates, native flush and nonblocking sockets\n");
+    puts("iOS PASS: Darwin descriptor controls and real file synchronization");
+    run("/opt/ios/netdb", NULL, NULL, NULL, 0,
+        "IOS-NETDB: owned Darwin address lists, native names, IPv4/IPv6, mapped addresses, errors and eight-thread UDP I/O\n");
+    puts("iOS PASS: Darwin name resolution, address ownership and network I/O");
+    run("/opt/ios/interfaces", NULL, NULL, NULL, 0,
+        "IOS-INTERFACES: real native snapshots, Darwin link addresses, flags, masks, indices and eight-thread ownership\n");
+    puts("iOS PASS: Darwin network interfaces, snapshots and address ownership");
+    run("/opt/ios/system-queries", "--database-fixture", NULL, NULL, 0,
+        "IOS-SYSTEM-QUERIES: native limits, credentials, hostname, account/protocol ownership and Darwin resource usage\n");
+    puts("iOS PASS: Darwin system queries, account records and resource usage");
+    run("/opt/ios/process", "--database-fixture", NULL, NULL, 0,
+        "IOS-PROCESS: real groups, permission failures, signal queries and eight-thread allocation capacities\n");
+    run("/opt/ios/process", "usr1", NULL, NULL, -SIGUSR1,
+        "IOS-PROCESS: delivering Darwin SIGUSR1\n");
+    run("/opt/ios/process", "usr2", NULL, NULL, -SIGUSR2,
+        "IOS-PROCESS: delivering Darwin SIGUSR2\n");
+    run("/opt/ios/process", "bus", NULL, NULL, -SIGBUS,
+        "IOS-PROCESS: delivering Darwin SIGBUS\n");
+    puts("iOS PASS: Darwin process credentials, signal delivery and allocation sizes");
+    test_memory_budget();
+    test_atfork();
+    run("/opt/ios/pthread-attr",NULL,NULL,NULL,0,
+        "IOS-PTHREAD-ATTR: guarded layouts, copied attributes, rounded sizes, real user stacks, 256 KiB frames, errno and eight threads\n");
+    run("/opt/ios/pthread-attr","--detached",NULL,NULL,0,
+        "IOS-PTHREAD-ATTR: real detached thread rejects joining\n");
+    puts("iOS PASS: Darwin thread attributes, native user stacks and detached creation");
+    run("/opt/ios/pthread-condattr","--adapter",NULL,NULL,0,
+        "IOS-CONDATTR: guarded attributes, native sharing bits, repeated destruction, copied private conditions, timed waits, signals, broadcasts and eight threads\n");
+    puts("iOS PASS: Darwin condition attributes and native private synchronization");
+    run("/opt/ios/pthread-identity",NULL,NULL,NULL,0,
+        "IOS-PTHREAD-IDENTITY: native handles, process main thread, worker forks, explicit exits, guarded join values and three destructor passes in eight threads\n");
+    puts("iOS PASS: native thread identities, explicit exit and key destructor iterations");
+    run("/opt/ios/pthread-sched","--adapter",NULL,NULL,0,
+        "IOS-PTHREAD-SCHED: guarded Darwin parameters, copied inputs, optional outputs, native FIFO/RR changes, yielding and eight threads\n");
+    run("/opt/ios/pthread-sched","--adapter","--unprivileged",NULL,0,
+        "IOS-PTHREAD-SCHED: native privilege denial preserves ordinary policy and errno\n");
+    run("/opt/ios/pthread-sched","--adapter","--unsupported-native",NULL,0,
+        "IOS-PTHREAD-SCHED: unsupported inherited native policy preserves outputs and restores ordinary scheduling\n");
+    puts("iOS PASS: native thread scheduling, guarded Darwin parameters and privilege enforcement");
+    run("/opt/ios/pthread-mach",NULL,NULL,NULL,0,
+        "IOS-PTHREAD-MACH: real thread identities, borrowed ports, owned send references, native scheduling, fork isolation and destructor lifetime in eight threads\n");
+    run("/opt/ios/pthread-mach","--saturated",NULL,NULL,0,
+        "IOS-PTHREAD-MACH: native send references saturate and remain pinned\n");
+    run("/opt/ios/pthread-mach","--create-failure",NULL,NULL,0,
+        "IOS-PTHREAD-MACH: failed native creation preserves outputs and releases unpublished lifetime objects\n");
+    puts("iOS PASS: native Mach thread ports, send references and namespace lifetime");
+    run("/opt/ios/ioctl", NULL, NULL, NULL, 0,
+        "IOS-IOCTL: descriptor flags, shared nonblocking I/O, queued bytes, native interfaces and eight threads\n");
+    puts("iOS PASS: Darwin ioctl controls, socket bytes and interface queries");
+    run("/opt/ios/calendar", NULL, NULL, NULL, 0,
+        "IOS-CALENDAR: signed timestamps, normalization, timezone names, DST, guarded layouts, process clocks and eight threads\n");
+    puts("iOS PASS: Darwin calendars, timezone configuration and native process clocks");
     run("/opt/ios/mach-memory", NULL, NULL, NULL, 0,
         "IOS-MACH-VM: aliases, offsets, occupied targets, real errors and independent mapping lifetimes");
     puts("iOS PASS: native Mach VM aliases and mapping lifetime");

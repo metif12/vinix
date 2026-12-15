@@ -8,16 +8,18 @@
 
 ## Status and scope
 
-This driver implements the base M1 (`apple,t8103`) ANS2 transport and read-only
+This driver implements the ANS2 transport of the base M1 (`apple,t8103`) and, not yet
+run on one, of the M5 Pro and Max, and read-only
 namespace/GPT block devices. It is not a generic PCI NVMe probe. It discovers
 NVMe, ASC, mailbox, SART, reset and power resources from the bootloader's Linux
 DeviceTree, starts the preloaded ANS firmware using RTKit, and submits commands
 through ANS2 linear queues and the NVMMU.
 
-**The full V/kernel build and a physical M1 SSD test have not been performed.**
-Host tests exercise the production C with synthetic firmware/MMIO/DMA, not real
-hardware. The production C cross-compiles as freestanding AArch64. The V binding
-and hardware cache coherency still need end-to-end validation.
+ARM64 kernel builds and synthetic transport tests pass. A physical J313 boot
+reached namespace enumeration and exposed the Identify quirk described below;
+successful SSD reads and mounts still require validation. Host tests exercise
+the production V transport with synthetic firmware/MMIO/DMA. The binding and
+hardware cache coherency still need end-to-end validation.
 
 **This revision does not provide a writable SSD root filesystem or switch root
 to the SSD.** The existing initramfs remains the root filesystem and recovery
@@ -147,12 +149,25 @@ submission queues must not be applied to this ANS2 linear mode. NVMMU TCBs are
 contract. Completion tags, queue IDs, phases, status and TCB invalidation are
 checked before a command can be reused.
 
-Identify/controller, Identify/namespace, Identify/active-list, single-I/O-queue
+Identify/controller, Identify/namespace, single-I/O-queue
 setup and NVM Read are the only admitted commands. Up to eight active namespaces
 with 512-byte or 4096-byte logical blocks and no metadata/protection information
 are supported. Read sizes respect MDTS and the 64 KiB bounce limit. PRP1,
 direct PRP2 and one-page PRP lists are supported. Arbitrary byte-aligned reads
 are assembled through the bounce buffer with overflow and extent validation.
+
+ANS only implements Identify CNS 0/1. Sending CNS 2 (Active Namespace List)
+with NSID 0 produces the stage-5 `NVMe status 0xb` failure seen on the J313
+on 2026-10-18. The driver now probes IDs 1 through the controller's `NN`
+individually, with a maximum scan window of 1024 IDs and eight active slots.
+An Invalid Namespace completion or successful zero-size response denotes an
+absent/inactive ID. Other completion errors, malformed metadata and transport
+faults remain fatal. CNS 2 is also rejected by command authorization before
+submission. This follows the
+[Apple driver's Identify CNS quirk](https://github.com/torvalds/linux/blob/master/drivers/nvme/host/apple.c)
+and [sequential namespace scanning](https://github.com/torvalds/linux/blob/master/drivers/nvme/host/core.c).
+The persistent-volume check still refuses to continue when the requested
+filesystem cannot be mounted safely.
 
 All waits have timer deadlines and finite iteration bounds, including a stopped
 counter guard. RTKit messages are serviced during initialization and I/O; there
@@ -160,6 +175,38 @@ is no dedicated runtime mailbox thread or IRQ handler. Commands are polled.
 The V lock masks interrupts during the operation, so a hardware fault can delay
 the system until its timeout. This is a conservative bring-up implementation,
 not a low-latency, high-throughput block scheduler.
+
+### The M5 Pro and Max
+
+Where the kernel was started by iBoot itself (`apple-boot/`) and `/chosen` gives
+`chip-id` 0x6050, the same transport drives that controller. Its registers come from
+iBoot's tree: `/arm-io/ans` (`role` ANS2, `iop,ascwrap-v6`, `nvme-linear-sq`, an empty
+`nvme-secure-bar` and no `nvme-secure-reg-layout`), of whose `reg` the first is the ASC
+with the mailbox at 0x8000, the fourth the NVMMU with the doorbells of the linear
+queues, the tenth NVMe; and the SART that its `iommu-parent` names, of `sart-version` 4.
+What differs is what Linux's driver does for `apple,t6050-nvme-ans2` (Omarchy's
+`integration/aurora-7.3`, 830da4ecf29a) and m1n1 for a controller fresh from iBoot
+(the same branch, a72754eb92, `src/nvme.c`):
+
+- iBoot leaves the firmware running, before the one handshake. It is neither reset --
+  the reset is answered with an SError -- nor started. A controller somebody else has
+  already set up (`NVMMU_ASQ_BASE` or the queue sizes are not 0) is refused unwritten.
+- The debug endpoint is started too, and this side's power asked for after the
+  firmware's is on. Each answer may take about three seconds.
+- The addresses of queues and TCBs are written as two words. Those of the I/O queues
+  are written to 0x1200 and 0x1208 as well once Create SQ is through.
+- Queue sizes are all zero-based, entries 64 bytes (`IOSQES` 6). The linear queues are
+  on already; `LINEAR_SQ_CTRL` and the registers U-Boot writes on the M1 are left alone.
+- A SART entry has its flags at 0, its address at 0x60 and its size at 0xc0.
+- No Set Features. Only namespace 1 is looked at: the others are the firmware's, and a
+  Flush to one faults the controller.
+- FUA is not known to be durable there. A write goes without, and a Flush follows every
+  one before it is reported done. A command has 30 seconds.
+- At the end: Flush, shutdown notice, disabled. The queues are not deleted, and the
+  firmware is left running with its buffers, since it crashes when told to stop then.
+
+`tests/apple-ans/m5fixture` is a model of that controller that takes nothing else;
+`tests/apple-ans/run.sh` runs the same core against it. **It has not been run on an M5.**
 
 ### Partition and userspace interface
 

@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
+
+import os
+
+fn (mut a TextEditorApp) choose_open_document() {
+	if a.portal_open { return }
+	directory:=os.dir(editor_bytes_text(a.path))
+	defer { unsafe { directory.free() } }
+	a.portal_open=session_dialog_open('editor.open',0,'Open document',if directory.starts_with('/') { directory } else { desktop_home },'', 'text/plain')
+	if !a.portal_open { a.open_document() }
+}
 
 enum EditorPendingAction { none_ close new_document open_document }
 
@@ -107,8 +118,7 @@ fn (mut a TextEditorApp) create_save_as() bool {
 	path := editor_bytes_text(a.save_as_path).clone()
 	defer { unsafe { path.free() } }
 	if !editor_valid_save_path(path) { a.set_status('editor.workflow.invalid_path') return false }
-	result := editor_create_file(path, a.text)
-	if result != '' { a.set_status(result) return false }
+	if !a.save_through_document_service(path, true) { return false }
 	a.set_path(path)
 	a.document_path.clear()
 	editor_append(mut a.document_path, path)

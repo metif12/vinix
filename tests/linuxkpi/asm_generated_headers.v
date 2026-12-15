@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Pinned Kbuild/header compiler controls; no mapping or MMIO runtime is supplied.
+// Copyright (c) 2026 Alexander Medvednikov
+// Pinned Kbuild/header controls; no mapping, MMIO or IRQ-frame runtime is supplied.
 module main
 
 import os
@@ -39,7 +40,7 @@ fn uncomment(text string) string {
 	return (result + remaining).trim_left(' \t\r\n\v\f')
 }
 
-fn derive_wrappers(work string, linux string, archive string, owned []string, pin map[string]json2.Any) !map[string]json2.Any {
+fn derive_wrappers(work string, linux string, archive string, owned []string, uapi_owned []string, pin map[string]json2.Any) !map[string]json2.Any {
 	require(hosttest.file_digest(archive)! == pin['sha256']!.str(), 'Kbuild wrapper archive differs from the pinned source')!
 	reference := os.join_path(work, 'kbuild-reference')
 	scripts := ['scripts/Kbuild.include', 'scripts/Makefile.asm-generic']
@@ -54,17 +55,25 @@ fn derive_wrappers(work string, linux string, archive string, owned []string, pi
 	// Only borrowed input directories are links. Kbuild's generated sibling is private.
 	os.symlink(os.join_path(linux, 'include'), os.join_path(reference, 'include'))!
 	arch_include := os.join_path(reference, 'arch/x86/include')
-	os.mkdir_all(arch_include)!
+	os.mkdir_all(os.join_path(arch_include, 'uapi'))!
 	os.symlink(os.join_path(linux, 'arch/x86/include/asm'), os.join_path(arch_include, 'asm'))!
+	os.symlink(os.join_path(linux, 'arch/x86/include/uapi/asm'), os.join_path(arch_include, 'uapi/asm'))!
 	argv := [hosttest.env_default('MAKE', 'make'), '-f', 'scripts/Makefile.asm-generic',
 		'srctree=' + reference, 'obj=arch/x86/include/generated/asm', 'generic=include/asm-generic',
 		'SRCARCH=x86']
 	built := command(argv, reference)!
 	os.write_file(os.join_path(reference, 'make.log'), built.stdout + built.stderr)!
 	require(built.code == 0, 'Original Kbuild wrapper generation failed:\n' + built.stderr)!
+	uapi_argv := [hosttest.env_default('MAKE', 'make'), '-f', 'scripts/Makefile.asm-generic',
+		'srctree=' + reference, 'obj=arch/x86/include/generated/uapi/asm',
+		'generic=include/uapi/asm-generic', 'SRCARCH=x86']
+	uapi_built := command(uapi_argv, reference)!
+	os.write_file(os.join_path(reference, 'make-uapi.log'), uapi_built.stdout + uapi_built.stderr)!
+	require(uapi_built.code == 0, 'Original Kbuild UAPI wrapper generation failed:\n' + uapi_built.stderr)!
 	mut wrappers := map[string]json2.Any{}
-	for path in owned {
-		original := os.join_path(arch_include, 'generated/asm', os.file_name(path))
+	for path in [...owned, ...uapi_owned] {
+		generated_dir := if path in uapi_owned { 'generated/uapi/asm' } else { 'generated/asm' }
+		original := os.join_path(arch_include, generated_dir, os.file_name(path))
 		generated := os.read_bytes(original)!
 		require(uncomment(os.read_file(path)!).bytes() == generated, 'Overlay differs from original Kbuild wrapper: ' + os.file_name(path))!
 		wrappers[os.file_name(path)] = map[string]json2.Any{
@@ -78,6 +87,7 @@ fn derive_wrappers(work string, linux string, archive string, owned []string, pi
 	}
 	return {
 		'argv':           json2.Any(hosttest.strings(argv))
+		'uapi_argv':      hosttest.strings(uapi_argv)
 		'archive_sha256': pin['sha256']!
 		'scripts_sha256': hosttest.string_map(script_hashes)
 		'wrappers':       wrappers
@@ -106,15 +116,17 @@ fn run_profile(keep string) ! {
 	x86_kbuild := os.join_path(linux, 'arch/x86/include/asm/Kbuild')
 	generic_kbuild := os.join_path(linux, 'include/asm-generic/Kbuild')
 	require('early_ioremap.h' in entries(x86_kbuild, 'generic-y')!, 'Pinned x86 Kbuild no longer selects generic early_ioremap')!
-	for name in ['kmap_size.h', 'mmiowb.h'] {
+	for name in ['kmap_size.h', 'mmiowb.h', 'irq_regs.h'] {
 		require(name in entries(generic_kbuild, 'mandatory-y')!, 'Pinned generic Kbuild no longer requires ' + name)!
 	}
-	for name in ['early_ioremap.h', 'kmap_size.h', 'mmiowb.h'] {
+	for name in ['early_ioremap.h', 'kmap_size.h', 'mmiowb.h', 'irq_regs.h'] {
 		require(!os.exists(os.join_path(linux, 'arch/x86/include/asm', name)), 'Pinned x86 now owns the header: ' + name)!
 		require(name !in entries(x86_kbuild, 'generated-y')!, 'Pinned x86 now generates the header itself: ' + name)!
 	}
-	owned := ['early_ioremap.h', 'kmap_size.h', 'mmiowb.h'].map(os.join_path(here, 'include/asm', it))
+	owned := ['early_ioremap.h', 'kmap_size.h', 'mmiowb.h', 'irq_regs.h'].map(os.join_path(here, 'include/asm', it))
 	originals := owned.map(os.join_path(linux, 'include/asm-generic', os.file_name(it)))
+	uapi_owned := ['fcntl.h', 'bpf_perf_event.h'].map(os.join_path(here, 'include/asm', it))
+	uapi_originals := uapi_owned.map(os.join_path(linux, 'include/uapi/asm-generic', os.file_name(it)))
 	fixmap := os.join_path(linux, 'arch/x86/include/asm/fixmap.h')
 	compiler := hosttest.env_default('CC', 'clang')
 	compiler_argv := hosttest.shell_split(compiler)!
@@ -123,11 +135,11 @@ fn run_profile(keep string) ! {
 	defer { if keep == '' { hosttest.remove_work_dir(work) or { eprintln(err) } } }
 	mut guarded := [@FILE, os.join_path(here, 'upstream.json'),
 		os.join_path(here, 'include/generated/autoconf.h'), x86_kbuild, generic_kbuild, fixmap,
-		...owned, ...originals]
+		...owned, ...originals, ...uapi_owned, ...uapi_originals]
 	guarded << os.walk_ext(os.join_path(root, 'tests/linuxkpi/hosttest'), '.v')
 	guarded << os.walk_ext(os.join_path(here, 'abi'), '.json')
 	before := hosttest.hashes(guarded)!
-	kbuild := derive_wrappers(work, linux, archive, owned, pin)!
+	kbuild := derive_wrappers(work, linux, archive, owned, uapi_owned, pin)!
 	include := os.join_path(work, 'include')
 	hosttest.audit_headers(include)!
 	mut results := []json2.Any{}
@@ -136,7 +148,9 @@ fn run_profile(keep string) ! {
 			tag := standard + '-' + profile
 			mut flags := ['--target=x86_64-unknown-none', '-std=' + standard, '-O2', '-ffreestanding',
 				'-fwrapv', '-nostdinc', '-mno-red-zone', '-mcmodel=kernel', '-fno-PIC', '-Wall',
-				'-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-D__KERNEL__',
+				// Original thread_info.h compares a checked int with size_t.
+				'-Wextra', '-Werror', '-Wno-error=sign-compare', '-Wno-unused-parameter',
+				'-Wno-unused-function', '-D__KERNEL__',
 				'-include', 'linux/kconfig.h', '-include',
 				os.join_path(linux, 'include/linux/compiler_types.h'), '-isystem',
 				os.join_path(root, 'kernel/freestnd-c-hdrs')]
@@ -190,7 +204,7 @@ fn run_profile(keep string) ! {
 				expected.sort()
 				require(imported == expected && (probe.name != 'declarations' || symbols.stdout.trim_space() == ''), 'Probe supplied storage or changed runtime symbols:\n' + symbols.stdout)!
 				inputs := hosttest.dependency_paths(os.read_file(dependencies)!, obj)!
-				for path in [...owned, ...originals, fixmap] {
+				for path in [...owned, ...originals, fixmap, uapi_owned[0], uapi_originals[0]] {
 					require(hosttest.resolve_path(path)! in inputs, 'Compiler omitted actual header: ' + path)!
 				}
 				probe_results << json2.Any(map[string]json2.Any{
@@ -234,22 +248,25 @@ fn run_profile(keep string) ! {
 	}
 	require(before == hosttest.hashes(guarded)!, 'Production/controller inputs changed during isolated checks')!
 	hosttest.write_json(os.join_path(work, 'result.json'), map[string]json2.Any{
-		'scope':            json2.Any('Compiler-only generated-header forwarding. No early mapping, MMIO cache policy, native fixmap/page ownership or GPU runtime is supplied. Production initialization and MMIOWB tracking are original configuration-disabled no-ops; the additional profile checks declarations only.')
+		'scope':            json2.Any('Compiler-only generated-header forwarding. No early mapping, MMIO cache policy, native fixmap/page ownership, IRQ-frame storage/projection or GPU runtime is supplied. Production initialization and MMIOWB tracking are original configuration-disabled no-ops; the additional profile checks declarations only.')
 		'linux_version':    pin['version']!
 		'kbuild_selection': hosttest.string_map({
 			'early_ioremap.h': 'x86 generic-y'
 			'kmap_size.h':     'mandatory-y with no x86 implementation'
 			'mmiowb.h':        'mandatory-y with no x86 implementation'
+			'irq_regs.h':      'mandatory-y with no x86 implementation'
+			'fcntl.h':         'UAPI mandatory-y with no x86 implementation'
+			'bpf_perf_event.h': 'UAPI mandatory-y with no x86 implementation'
 		})
 		'original_kbuild':  kbuild
 		'source_sha256':    hosttest.string_map(hosttest.hashes([x86_kbuild, generic_kbuild, fixmap,
-			...owned, ...originals, @FILE])!)
+			...owned, ...originals, ...uapi_owned, ...uapi_originals, @FILE])!)
 		'results':          results
 	})!
 }
 
 fn main() {
-	keep := hosttest.parse_keep_dir(os.args[1..], 'Usage: asm_generated_headers.v [--keep-dir DIRECTORY]', 'Compile pinned generated asm headers without inventing mapping services.') or {
+	keep := hosttest.parse_keep_dir(os.args[1..], 'Usage: asm_generated_headers.v [--keep-dir DIRECTORY]', 'Compile pinned generated asm headers without inventing mapping or IRQ-frame services.') or {
 		eprintln(err.msg())
 		exit(2)
 	}
@@ -261,14 +278,17 @@ fn main() {
 
 const declarations = '
 #include <linux/threads.h>
+#include <uapi/linux/fcntl.h>
 #include <asm/early_ioremap.h>
 #include <asm/kmap_size.h>
+#include <asm/irq_regs.h>
 #include <asm/fixmap.h>
 #include <asm/mmiowb.h>
 /* Repeated use relies on the original headers\' include guards. */
 #include <asm/kmap_size.h>
 #include <asm/early_ioremap.h>
 #include <asm/mmiowb.h>
+#include <asm/irq_regs.h>
 
 #if defined(CONFIG_MMIOWB) || defined(CONFIG_ARCH_HAS_MMIOWB)
 #error production x86 has no MMIO write-barrier tracking configuration
@@ -279,9 +299,14 @@ const declarations = '
 
 _Static_assert(CONFIG_MMU == 1 && CONFIG_X86_5LEVEL == 1 &&
                CONFIG_PGTABLE_LEVELS == 5, "production MMU/type profile");
+_Static_assert(__builtin_types_compatible_p(off_t, __kernel_off_t) &&
+               sizeof(off_t) == 8, "x86-64 Linux file offset ABI");
+_Static_assert(O_CLOEXEC == 02000000 && F_GETFL == 3, "original fcntl ABI");
 #define FUNCTION_ABI(name, type) \\
     _Static_assert(__builtin_types_compatible_p(__typeof__(&(name)), type), \\
                    "original " #name " ABI")
+FUNCTION_ABI(get_irq_regs, struct pt_regs *(*)(void));
+FUNCTION_ABI(set_irq_regs, struct pt_regs *(*)(struct pt_regs *));
 FUNCTION_ABI(early_ioremap, void *(*)(resource_size_t, unsigned long));
 FUNCTION_ABI(early_memremap, void *(*)(resource_size_t, unsigned long));
 FUNCTION_ABI(early_memremap_ro, void *(*)(resource_size_t, unsigned long));

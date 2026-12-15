@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 module main
 
-import ui2
+import ui
 
 struct SnapAssistPointerTestApp {
 mut:
@@ -9,8 +10,8 @@ mut:
 	releases int
 }
 
-fn (mut app SnapAssistPointerTestApp) build(_ ui2.Rect) !ui2.Element {
-	return ui2.screen(0, [])
+fn (mut app SnapAssistPointerTestApp) build(_ ui.Rect) !ui.Element {
+	return ui.screen(0, [])
 }
 
 fn (mut app SnapAssistPointerTestApp) handle(_ string) ! {}
@@ -29,7 +30,7 @@ fn snap_assist_fixture() Desktop {
 	return Desktop{ canvas: Canvas{ width: 801, height: 601 } }
 }
 
-fn snap_assist_named(element ui2.Element, id string) ?ui2.Element {
+fn snap_assist_named(element ui.Element, id string) ?ui.Element {
 	if element.id == id { return element }
 	for child in element.children {
 		found := snap_assist_named(child, id) or { continue }
@@ -38,7 +39,7 @@ fn snap_assist_named(element ui2.Element, id string) ?ui2.Element {
 	return none
 }
 
-fn snap_assist_has_image(element ui2.Element, path string) bool {
+fn snap_assist_has_image(element ui.Element, path string) bool {
 	if element.image_path == path { return true }
 	for child in element.children {
 		if snap_assist_has_image(child, path) { return true }
@@ -78,7 +79,7 @@ fn test_snap_assist_offers_visible_workspace_candidates_without_moving_them() {
 	panel := snap_assist_named(root, window_snap_assist_panel) or { panic('missing assist panel') }
 	assert panel.frame.x >= 400
 	assert panel.frame.x + panel.frame.width <= 801
-	assert panel.frame.y + panel.frame.height <= desktop_usable_height(601)
+	assert panel.frame.y + panel.frame.height <= desktop_usable_height(601, taskbar_height)
 	assert snap_assist_named(root, desktop.windows[index].id_preview) != none
 	free_tree(root)
 	assert desktop.window_snap_assist_pointer_down(window_snap_assist_dismiss, .desktop)
@@ -130,7 +131,7 @@ fn test_snap_assist_keyboard_selects_opposite_half_and_preserves_restore_frame()
 	assert desktop.windows[index].x == 0
 	assert desktop.windows[index].y == 0
 	assert desktop.windows[index].width == 400
-	assert desktop.windows[index].height == desktop_usable_height(601)
+	assert desktop.windows[index].height == desktop_usable_height(601, taskbar_height)
 	assert desktop.windows[index].restore_x == 250
 	assert desktop.windows[index].restore_y == 140
 	assert desktop.windows[index].restore_width == 340
@@ -281,11 +282,11 @@ fn test_snap_assist_pages_keep_every_candidate_reachable_on_small_screen() {
 	for _ in 0 .. 12 { desktop.spawn('Candidate', .welcome, 30, 30, 220, 130) }
 	desktop.snap_window(anchor, .left)
 	desktop.open_window_snap_assist(anchor)
-	layout := window_snap_assist_layout(.right, 320, 240)
+	layout := window_snap_assist_layout(.right, 320, 240, taskbar_height)
 	assert layout.capacity() == 1
 	assert layout.x >= 160
 	assert layout.x + layout.width <= 320
-	assert layout.y + layout.height <= desktop_usable_height(240)
+	assert layout.y + layout.height <= desktop_usable_height(240, taskbar_height)
 	first := desktop.snap_assist.selected_id
 	for page in 0 .. 12 {
 		assert desktop.snap_assist.page == page

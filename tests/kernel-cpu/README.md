@@ -15,7 +15,7 @@ fatal signals leave through an owned kernel stack.
 After building an isolated AArch64 kernel with `LIMINE_MP=1` for SMP coverage, run:
 
 ```sh
-python3 tests/kernel-cpu/run.py --repo=/path/to/vinix --kernel=/path/to/worktree/kernel --log=/tmp/cpu-regression.log
+tests/kernel-cpu/run --repo=/path/to/vinix --kernel=/path/to/worktree/kernel --log=/tmp/cpu-regression.log
 ```
 
 The repository argument supplies the existing QEMU firmware, small shell
@@ -29,7 +29,7 @@ rounding, separate virtual/prof CPU bases, unlimited/zero limits, soft signal
 rate, and hard-limit precedence:
 
 ```sh
-V=/path/to/v python3 tests/kernel-cpu/logic.py
+V=/path/to/v tests/kernel-cpu/logic
 ```
 
 CPU timers are inline process state and add no per-tick allocation or retained

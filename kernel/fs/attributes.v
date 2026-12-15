@@ -16,6 +16,7 @@
 module fs
 
 import errno
+import lib
 import proc
 import resource
 import security
@@ -31,7 +32,7 @@ const fs_ioc_setflags = u64(0x40086602)
 // none for a resource that keeps no such flags, so syscall_ioctl falls
 // through to the file's own ioctl, which answers ENOTTY as Linux does for a
 // filesystem that does not support them.
-fn file_flags_ioctl(mut node VFSNode, request u64, argp voidptr) ?int {
+fn file_flags_ioctl(mut node VFSNode, request u64, argp voidptr, identity &lib.MountContext) ?int {
 	mut res := node.resource
 	security.mac_require(mut res, if request == fs_ioc_getflags { proc.mac_inspect } else { proc.mac_metadata })?
 	if !resource.can_have_attributes(mut res) {
@@ -65,7 +66,7 @@ fn file_flags_ioctl(mut node VFSNode, request u64, argp voidptr) ?int {
 		errno.set(errno.eperm)
 		return none
 	}
-	if read_only(node) {
+	if read_only_on_description(node, identity) {
 		errno.set(errno.erofs)
 		return none
 	}
@@ -78,6 +79,18 @@ fn file_flags_ioctl(mut node VFSNode, request u64, argp voidptr) ?int {
 	}
 	if new_bits == old_bits {
 		return 0
+	}
+	// An overlay change belongs to its upper inode. Keep origin validation
+	// before copy-up so refused requests leave the lower and upper untouched.
+	res = resource_to_change(node)?
+	if !resource.can_have_attributes(mut res) {
+		errno.set(errno.enotty)
+		return none
+	}
+	security.mac_require(mut res, proc.mac_metadata)?
+	if security.securelevel() > 0 && resource.attributes(mut res) & ~new_bits != 0 {
+		errno.set(errno.eperm)
+		return none
 	}
 	resource.set_attributes(mut res, new_bits) or {
 		return none

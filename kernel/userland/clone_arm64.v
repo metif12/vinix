@@ -29,6 +29,9 @@ import usercopy
 // marshals its arguments into.
 pub fn syscall_clone(_gpr_state voidptr, flags u64, child_stack u64, parent_tid u64, tls u64, child_tid u64) (u64, u64) {
 	state := unsafe { &cpulocal.GPRState(_gpr_state) }
+	if !valid_clone_pidfd(flags, parent_tid, parent_tid) {
+		return errno.err, errno.einval
+	}
 
 	return do_clone(state, flags, child_stack, parent_tid, tls, child_tid)
 }
@@ -37,23 +40,28 @@ pub fn syscall_clone(_gpr_state voidptr, flags u64, child_stack u64, parent_tid 
 pub fn syscall_clone3(_gpr_state voidptr, uargs u64, size u64) (u64, u64) {
 	state := unsafe { &cpulocal.GPRState(_gpr_state) }
 
-	if size < clone_args_size_ver0 {
+	mut args := CloneArgs{}
+	failure := import_clone3_args(mut args, uargs, size)
+	if failure != 0 {
+		return errno.err, failure
+	}
+	tid_failure := import_clone3_tid_vector(unsafe { &args }, size)
+	if tid_failure != 0 {
+		return errno.err, tid_failure
+	}
+	if !valid_clone3_flags(args.flags) {
 		return errno.err, errno.einval
 	}
-	if size > sizeof(CloneArgs) {
-		return errno.err, errno.e2big
-	}
-
-	mut args := CloneArgs{}
-	if !usercopy.copy_from_user(voidptr(&args), uargs, size) {
-		return errno.err, errno.efault
+	if !valid_clone3_exit_signal(args.flags, args.exit_signal) {
+		return errno.err, errno.einval
 	}
 
 	// Unlike clone, clone3 is handed the low end of the stack plus its length
 	// and has to derive the initial stack pointer itself.
 	mut child_sp := u64(0)
 	if args.stack != 0 {
-		if args.stack_size == 0 {
+		// Check the range before adding; Linux does not require mapped pages here.
+		if args.stack_size == 0 || !usercopy.user_range(args.stack, args.stack_size) {
 			return errno.err, errno.einval
 		}
 		child_sp = lib.align_down(args.stack + args.stack_size, 16)
@@ -61,17 +69,47 @@ pub fn syscall_clone3(_gpr_state voidptr, uargs u64, size u64) (u64, u64) {
 		return errno.err, errno.einval
 	}
 
+	if !valid_clone_pidfd(args.flags, args.pidfd, args.parent_tid) {
+		return errno.err, errno.einval
+	}
+
+	// Contradictory sharing precedes cgroup descriptor lookup in Linux.
+	if !valid_clone_sharing(args.flags) {
+		return errno.err, errno.einval
+	}
+
+	// Init cannot create siblings, even when the cgroup descriptor is invalid.
+	if !valid_clone_parent(args.flags) {
+		return errno.err, errno.einval
+	}
+
+	if !valid_clone_pid_namespace(args.flags) {
+		return errno.err, errno.einval
+	}
+
+	// Namespace creation is authorized before cgroup lookup.
+	creation_failure := fs.namespace_creation_failure(proc.current_thread().process, args.flags)
+	if creation_failure != 0 {
+		return errno.err, creation_failure
+	}
+
+	ipc_failure := clone_ipc_failure(args.flags)
+	if ipc_failure != 0 {
+		return errno.err, ipc_failure
+	}
+
 	mut cgroup := voidptr(unsafe { nil })
 	if args.flags & clone_into_cgroup != 0 {
-		if size < sizeof(CloneArgs) {
-			return errno.err, errno.einval
-		}
 		mut cgroup_fd := file.fd_from_fdnum(unsafe { nil }, int(args.cgroup)) or {
 			return errno.err, errno.ebadf
 		}
 		node := unsafe { &fs.VFSNode(cgroup_fd.handle.node) }
+		cgroup = fs.cgroup_for_clone(node) or {
+			cgroup_failure := errno.get()
+			cgroup_fd.unref()
+			return errno.err, cgroup_failure
+		}
 		cgroup_fd.unref()
-		cgroup = fs.cgroup_from_node(node) or { return errno.err, errno.ebadf }
 	}
 
 	return do_clone_into(state, args.flags, child_sp, args.parent_tid, args.tls, args.child_tid,
@@ -84,18 +122,25 @@ fn do_clone(state &cpulocal.GPRState, flags u64, child_stack u64, parent_tid u64
 }
 
 fn do_clone_into(state &cpulocal.GPRState, flags u64, child_stack u64, parent_tid u64, tls u64, child_tid u64, into_cgroup bool, cgroup voidptr) (u64, u64) {
+	if !valid_clone_sharing(flags) { return errno.err, errno.einval }
+	if !valid_clone_parent(flags) { return errno.err, errno.einval }
+	if !valid_clone_pid_namespace(flags) { return errno.err, errno.einval }
+	ipc_failure := clone_ipc_failure(flags)
+	if ipc_failure != 0 { return errno.err, ipc_failure }
+	if !supported_clone_sharing(flags) { return errno.err, errno.enotsup }
 	// Returning a PID while leaving the requested pidfd word untouched would
 	// falsely report success. Descriptor construction/rollback is unsupported.
 	if flags & clone_pidfd != 0 { return errno.err, errno.einval }
+	if flags & proc.unsupported_namespace_flags != 0 { return errno.err, errno.einval }
 	// A new namespace other than a user namespace takes CAP_SYS_ADMIN, and none
 	// can be made for a thread, which shares its process' namespaces.
 	if flags & proc.clone_namespace_flags != 0 {
 		if flags & clone_thread != 0 {
 			return errno.err, errno.einval
 		}
-		if flags & proc.clone_namespace_flags & ~proc.clone_newuser != 0
-			&& !proc.current_has_capability(proc.cap_sys_admin) {
-			return errno.err, errno.eperm
+		creation_failure := fs.namespace_creation_failure(proc.current_thread().process, flags)
+		if creation_failure != 0 {
+			return errno.err, creation_failure
 		}
 	}
 	// pids.max counts threads and processes alike. A group at its limit refuses
@@ -107,9 +152,7 @@ fn do_clone_into(state &cpulocal.GPRState, flags u64, child_stack u64, parent_ti
 	} else if !proc.cgroup_may_add_task(proc.current_thread().process) {
 		return errno.err, errno.eagain
 	}
-	// CLONE_THREAD, not CLONE_VM, decides between a thread and a process:
-	// posix_spawn and vfork ask for CLONE_VM but still expect a child that can
-	// execve without replacing us, which our separate address spaces give them.
+	// CLONE_VM shares the map independently of CLONE_THREAD's task identity.
 	if flags & clone_thread != 0 {
 		return clone_thread_of_current(state, flags, child_stack, parent_tid, tls,
 			child_tid)
@@ -132,6 +175,7 @@ fn clone_thread_of_current(state &cpulocal.GPRState, flags u64, child_stack u64,
 
 	mut new_thread := sched.new_cloned_thread(process, current_thread, state, child_stack,
 		tls, flags & clone_settls != 0) or { return errno.err, errno.eagain }
+	inherit_clone_altstack(mut new_thread, current_thread, flags)
 
 	if flags & clone_child_cleartid != 0 {
 		new_thread.clear_child_tid = child_tid
@@ -149,18 +193,18 @@ fn clone_thread_of_current(state &cpulocal.GPRState, flags u64, child_stack u64,
 		usercopy.copy_to_user(child_tid, voidptr(&tid), sizeof(u32))
 	}
 
-	sched.enqueue_thread(new_thread, false)
+	if flags & clone_sysvsem != 0 { katomic.store(mut &process.sysvsem_undo, true) }
+	sched.publish_cloned_thread(new_thread)
 
 	return u64(tid), 0
 }
 
-// Everything else: a new process with a copy of our address space and
-// descriptor table, running a single thread that resumes where we did.
+// A separate process, with a shared or forked map as requested.
 fn clone_new_process(state &cpulocal.GPRState, flags u64, child_stack u64, parent_tid u64, tls u64, child_tid u64, into_cgroup bool, cgroup voidptr) (u64, u64) {
 	mut old_thread := proc.current_thread()
 	mut old_process := old_thread.process
 
-	mut new_process := sched.new_process_in_group(old_process, unsafe { nil }, if into_cgroup { fs.cgroup_account_of(cgroup) } else { old_process.cgroup_account }) or {
+	mut new_process := sched.new_process_with_vm(old_process, unsafe { nil }, if into_cgroup { fs.cgroup_account_of(cgroup) } else { old_process.cgroup_account }, flags & clone_vm != 0) or {
 		return errno.err, errno.get()
 	}
 
@@ -169,17 +213,6 @@ fn clone_new_process(state &cpulocal.GPRState, flags u64, child_stack u64, paren
 	if into_cgroup {
 		new_process.cgroup = cgroup
 		new_process.cgroup_account = fs.cgroup_account_of(cgroup)
-	}
-
-	// CLONE_PARENT makes the child its creator's sibling: runc's init stages
-	// are all children of the runtime that started the first of them.
-	mut parent_process := old_process
-	if flags & clone_parent != 0 && old_process.ppid > 0 {
-		mut grandparent := processes[old_process.ppid]
-		if grandparent != unsafe { nil } {
-			parent_process = grandparent
-			new_process.ppid = grandparent.pid
-		}
 	}
 
 	// Duplicate the descriptor table, preserving each fd's O_CLOEXEC flag. The
@@ -219,6 +252,8 @@ fn clone_new_process(state &cpulocal.GPRState, flags u64, child_stack u64, paren
 		abandon_new_process(mut new_process)
 		return errno.err, errno.eagain
 	}
+	inherit_clone_altstack(mut new_thread, old_thread, flags)
+	reset_clone_sighand(mut new_thread, flags)
 
 	if flags & clone_child_cleartid != 0 {
 		new_thread.clear_child_tid = child_tid
@@ -240,13 +275,16 @@ fn clone_new_process(state &cpulocal.GPRState, flags u64, child_stack u64, paren
 			sizeof(u32))
 	}
 
-	parent_process.children_lock.acquire()
-	parent_process.children << new_process
-	parent_process.children_lock.release()
+	publish_clone_child(mut new_process, old_process, flags & clone_parent != 0)
 
 	// Another parent thread can reap the child as soon as it runs.
 	pid := proc.pid_in(new_process, viewer)
+	if flags & clone_vfork != 0 {
+		new_process.vfork_pending = true
+		proc.pin_process(new_process)
+	}
 	sched.publish_user_thread(mut new_process, new_thread)
+	if flags & clone_vfork != 0 { await_vfork(mut new_process) }
 
 	return u64(pid), 0
 }
@@ -268,16 +306,9 @@ fn stop_claimed_thread(mut victim proc.Thread) {
 	// Marked first so that an event trigger racing with us cannot put the
 	// thread back on the run queue behind our back.
 	katomic.store(mut &victim.is_dead, true)
-	sched.dequeue_thread(victim)
-	// It may still be on another CPU finishing what it was doing; the
-	// descriptors and address space it could reach are torn down next.
-	for n := 0; n < 1000000 && katomic.load(&victim.running_on) != u64(-1); n++ {
-		asm volatile aarch64 {
-			yield
-			; ; ; memory
-		}
-	}
-	sched.set_itimer_real(victim, 0, 0)
+	sched.stop_thread_for_good(victim)
+	proc.retire_task_perf_clock(mut victim)
+	futex.release_pi_owner(victim, victim.process.pagemap)
 	// A thread that split off its own root and mount namespace -- runc keeps
 	// one in the container's namespace for opening mount sources -- holds a
 	// reference that would otherwise keep the namespace, and every directory it
@@ -293,6 +324,7 @@ fn abandon_new_process(mut new_process proc.Process) {
 	proc.unlock_table()
 	if doomed != unsafe { nil } { mmap.delete_pagemap(mut doomed) or {} }
 	for i in 0 .. new_process.fds.len { file.fdnum_close(&new_process, i, true) or {} }
+	proc.release_workload(mut new_process)
 	fs.release_process_namespaces(mut new_process)
 	proc.free_pid(new_process.pid)
 }

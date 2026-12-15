@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // CommonCrypto ABI over V's cryptographic primitives. No host Apple library
 // supplies guest cryptography. Unsupported algorithms fail explicitly.
 module main
@@ -197,6 +198,7 @@ fn common_crypto_symbol(symbol string) ?u64 {
 		'_CC_SHA512' { u64(unsafe { voidptr(cc_sha512) }) }
 		'_CCHmac' { u64(unsafe { voidptr(cc_hmac) }) }
 		'_CCCrypt' { u64(unsafe { voidptr(cc_crypt) }) }
+		'_CCKeyDerivationPBKDF' { u64(unsafe { voidptr(cc_key_derivation_pbkdf) }) }
 		'_CCRandomGenerateBytes' { u64(unsafe { voidptr(cc_random_generate) }) }
 		else { return none }
 	}

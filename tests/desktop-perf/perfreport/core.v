@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Verdicts for captured guest output. This module does not launch a guest.
 module perfreport
 
@@ -7,13 +8,14 @@ import math
 import math.big
 
 #include <stdio.h>
+#include <stdlib.h>
 
 fn C.strtod(&char, &&char) f64
-fn C.snprintf(&char, usize, &char, ...) i32
+fn C.snprintf(&char, u64, &char, ...) i32
 
 fn float_format(value f64, format string) string {
 	mut bytes := []u8{len: 400}
-	count := unsafe { C.snprintf(&char(bytes.data), usize(bytes.len), &char(format.str), value) }
+	count := unsafe { C.snprintf(&char(bytes.data), u64(bytes.len), &char(format.str), value) }
 	assert count >= 0 && count < bytes.len
 	return bytes[..count].bytestr()
 }
@@ -212,7 +214,7 @@ pub:
 
 fn (identity Identity) key() string { return json2.encode(identity) }
 
-fn quoted(text string) string {
+pub fn quoted(text string) string {
 	quote := if text.contains("'") && !text.contains('"') { '"' } else { "'" }
 	mut output := quote
 	for ch in text.runes() {
@@ -241,11 +243,20 @@ fn quoted(text string) string {
 	return output + quote
 }
 
+// Preserve the original host CLI's decimal digits, separators and integer width.
+pub fn integer_text(text string) !string {
+	return big.integer_from_string(normalize_number(text, true)!)!.str()
+}
+
 fn (identity Identity) repr() string {
 	return '(' + quoted(identity.variant) + ', ' + quoted(identity.scenario) + ', ' + identity.round + ', ' + identity.detail.map(quoted(it)).join(', ') + ')'
 }
 
 pub fn expected(variants []string, selected []string, rounds int) []Identity {
+	return expected_policy(variants, selected, rounds, false)
+}
+
+pub fn expected_policy(variants []string, selected []string, rounds int, historical bool) []Identity {
 	mut plan := map[string]Identity{}
 	for variant in variants {
 		for scenario in selected {
@@ -259,7 +270,7 @@ pub fn expected(variants []string, selected []string, rounds int) []Identity {
 				}
 				'cache' { details << ['PERF-CACHE'] }
 				'ops' {
-					for op in general_ops { details << ['PERF-OPS', op, '/tmp'] }
+					for op in general_ops { if !historical || op != 'fault' { details << ['PERF-OPS', op, '/tmp'] } }
 					for directory in ['/tmp', '/root'] {
 						for op in file_ops { details << ['PERF-OPS', op, directory] }
 					}
@@ -289,9 +300,13 @@ fn identity_for(row Row) Identity {
 }
 
 pub fn inspect(transcript []u8, variants []string, selected []string, rounds int, timed_out bool, exit_code ?Value) Verdict {
+	return inspect_policy(transcript, variants, selected, rounds, timed_out, exit_code, false)
+}
+
+pub fn inspect_policy(transcript []u8, variants []string, selected []string, rounds int, timed_out bool, exit_code ?Value, historical bool) Verdict {
 	mut verdict := Verdict{}
 	mut plan := map[string]Identity{}
-	for identity in expected(variants, selected, rounds) { plan[identity.key()] = identity }
+	for identity in expected_policy(variants, selected, rounds, historical) { plan[identity.key()] = identity }
 	mut seen := map[string]bool{}
 	mut completions := 0
 	for line in byte_lines(transcript) {

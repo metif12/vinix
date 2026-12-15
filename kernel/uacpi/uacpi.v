@@ -127,13 +127,17 @@ pub fn uacpi_kernel_unlock_spinlock(handle voidptr, cpu_flags u64) {
 
 @[export: 'uacpi_kernel_acquire_mutex']
 pub fn uacpi_kernel_acquire_mutex(handle voidptr, timeout u16) UACPIStatus {
-	return unsafe { UACPIStatus(acpisync.wait(handle, timeout)) }
+	note_mutex(handle)
+	// Not wait(): see acpisync.acquire().
+	return unsafe { UACPIStatus(acpisync.acquire(handle, timeout)) }
 }
 
 @[export: 'uacpi_kernel_release_mutex']
 pub fn uacpi_kernel_release_mutex(handle voidptr) {
-	if !acpisync.signal(handle) {
-		C.kprintf(c'uacpi: rejected mutex release by a non-owner\n')
+	// Not signal(): uACPI gives back mutexes from threads that did not take
+	// them. See acpisync.release().
+	if !acpisync.release(handle) {
+		C.kprintf(c'uacpi: release of a mutex that is not held\n')
 	}
 }
 
@@ -200,24 +204,25 @@ pub fn uacpi_kernel_free(ptr voidptr) {
 }
 
 @[export: 'uacpi_kernel_schedule_work']
-pub fn uacpi_kernel_schedule_work(work_type int, work_handler voidptr, handle voidptr) UACPIStatus {
-	return UACPIStatus.unimplemented
+pub fn uacpi_kernel_schedule_work(work_type int, work_handler fn (voidptr), handle voidptr) UACPIStatus {
+	// One thread serves both kinds, in order: see events.v.
+	return schedule_work(work_handler, handle)
 }
 
 @[export: 'uacpi_kernel_wait_for_work_completion']
 pub fn uacpi_kernel_wait_for_work_completion() UACPIStatus {
-	return UACPIStatus.unimplemented
+	return wait_for_work()
 }
 
 @[export: 'uacpi_kernel_install_interrupt_handler']
-pub fn uacpi_kernel_install_interrupt_handler(irq u32, interrupt_handler voidptr,
+pub fn uacpi_kernel_install_interrupt_handler(irq u32, interrupt_handler fn (voidptr) u32,
 	ctx voidptr, out_irq_handle &voidptr) UACPIStatus {
-	return UACPIStatus.ok
+	return install_interrupt(irq, interrupt_handler, ctx, out_irq_handle)
 }
 
 @[export: 'uacpi_kernel_uninstall_interrupt_handler']
 pub fn uacpi_kernel_uninstall_interrupt_handler(interrupt_handler voidptr, irq_handle voidptr) UACPIStatus {
-	return UACPIStatus.ok
+	return uninstall_interrupt(irq_handle)
 }
 
 @[export: 'uacpi_kernel_handle_firmware_request']
@@ -227,10 +232,17 @@ pub fn uacpi_kernel_handle_firmware_request(req voidptr) UACPIStatus {
 
 @[export: 'uacpi_kernel_map']
 pub fn uacpi_kernel_map(phys u64, len u64) voidptr {
-	aligned_len := lib.align_up(len, memory.kernel_page_size)
+	// uACPI asks for a table by its first byte, wherever in a page that is.
+	// The pages it lies in are what is mapped: an address that is not a
+	// page's own, put into a page-table entry as it stands, leaves its low
+	// bits where the entry's flags are. The RSDP at ...014 marked its page of
+	// the direct map user-accessible and uncached that way, so userspace
+	// could reach it and, with SMAP on, the kernel no longer could.
+	base := lib.align_down(phys, memory.kernel_page_size)
+	aligned_len := lib.align_up(phys + len - base, memory.kernel_page_size)
 
 	for i := u64(0); i < aligned_len; i += memory.kernel_page_size {
-		kernel_pagemap.map_page(higher_half + phys + i, phys + i, memory.pte_present | memory.pte_noexec | memory.pte_writable) or {
+		kernel_pagemap.map_page(higher_half + base + i, base + i, memory.pte_present | memory.pte_noexec | memory.pte_writable) or {
 			panic('uacpi_kernel_map() failure')
 		}
 	}

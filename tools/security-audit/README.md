@@ -43,7 +43,7 @@ write may leave a partial final line; the next session starts on a fresh line.
 ```sh
 tests/security-audit/collector-run.sh
 # Guest integration: build each architecture's kernel separately, then run:
-python3 tests/kernel-gaps/run.py --source tests/security-audit/collectorguestfixture/core.v \
+tests/kernel-gaps/run-native --source tests/security-audit/collectorguestfixture/core.v \
   --arch aarch64 --kernel-dir /path/to/isolated/kernel \
   --expect 'SECURITY AUDIT COLLECTOR VM PASS' --fail 'SECURITY AUDIT COLLECTOR VM FAIL'
 # One authorized snapshot, including a session end:
@@ -53,7 +53,7 @@ python3 tests/kernel-gaps/run.py --source tests/security-audit/collectorguestfix
 `--interval-ms` accepts 10 through 60000. `--log` must be an absolute secure path;
 `--source` selects a snapshot source for controlled diagnostics and still
 requires authorization to read the canonical kernel audit endpoint. The helper
-`build-support/security-tools/stage.py --arch aarch64 --staging /path/to/root`
+`build-support/security-tools/stage --arch aarch64 --staging /path/to/root`
 generates the native V cores and packages a static collector and launcher
 using the target musl compiler. V bindings use the target libc stat and signal
 layouts and call its syscall ABI directly. Both userland and desktop image

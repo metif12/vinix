@@ -10,56 +10,61 @@ import event.eventstruct
 import klock
 import katomic
 import errno
+import wakesrc
+import devcore
+import dev.console
+import dev.mouse.packet as ps2packet
 import x86.kio
 import x86.apic
 import x86.idt
 
 @[inline]
-fn wait(t int) {
+fn wait(t int) bool {
 	mut timeout := 100000
 	if t == 0 {
 		for ; timeout != 0; timeout-- {
-			if kio.port_in[u8](0x64) & (1 << 0) != 0 {
-				return
+			status := kio.port_in[u8](0x64)
+			if status != 0xff && status & 0x21 == 0x21 {
+				return true
 			}
 		}
 	} else {
 		for ; timeout != 0; timeout-- {
 			if kio.port_in[u8](0x64) & (1 << 1) == 0 {
-				return
+				return true
 			}
 		}
 	}
+	return false
 }
 
 @[inline]
-fn write(val u8) {
-	wait(1)
+fn write(val u8) bool {
+	if !wait(1) { return false }
 	kio.port_out[u8](0x64, 0xd4)
-	wait(1)
+	if !wait(1) { return false }
 	kio.port_out[u8](0x60, val)
+	return true
 }
 
 @[inline]
-fn read() u8 {
-	wait(0)
+fn read() ?u8 {
+	if !wait(0) { return none }
 	return kio.port_in[u8](0x60)
 }
 
-fn set_sample_rate(rate u8) bool {
-	write(0xf3)
-	if read() != 0xfa {
-		return false
-	}
-	write(rate)
-	return read() == 0xfa
+fn command(value u8) bool {
+	if !write(value) { return false }
+	ack := read() or { return false }
+	return ack == 0xfa
 }
 
-fn device_id() u8 {
-	write(0xf2)
-	if read() != 0xfa {
-		return 0
-	}
+fn set_sample_rate(rate u8) bool {
+	return command(0xf3) && command(rate)
+}
+
+fn device_id() ?u8 {
+	if !command(0xf2) { return none }
 	return read()
 }
 
@@ -119,6 +124,13 @@ pub mut:
 	pointer_buttons  u32
 	pointer_pressed  u32
 	pointer_released u32
+	// Wheel movement since /dev/pointer was last read.
+	pointer_scroll   int
+	// Relative motion is scaled by this percentage before it is integrated;
+	// zero is 100. The remainders keep what a slow speed has not yet moved.
+	pointer_speed    int
+	pointer_rem_x    int
+	pointer_rem_y    int
 	packet_bytes     int
 	five_buttons     bool
 }
@@ -143,9 +155,11 @@ fn (mut this Pointer) read(_handle voidptr, buf voidptr, _loc u64, count u64) ?i
 		buttons: mouse_res.pointer_buttons
 		pressed: mouse_res.pointer_pressed
 		released: mouse_res.pointer_released
+		scroll: i32(mouse_res.pointer_scroll)
 	}
 	mouse_res.pointer_pressed = 0
 	mouse_res.pointer_released = 0
+	mouse_res.pointer_scroll = 0
 	mouse_res.l.release()
 	this.status &= ~file.pollin
 	this.l.release()
@@ -160,8 +174,40 @@ fn (mut this Pointer) write(_handle voidptr, _buf voidptr, _loc u64, count u64) 
 	return i64(count)
 }
 
+// Pointer speed, the same requests as dev.pointerdev answers on AArch64: how
+// far relative motion moves the position, as a percentage of the device's
+// own counts. The argument is the percentage itself. A USB tablet, which
+// says where it is, is not changed.
+const pointer_set_speed = u64(0x56500001)
+const pointer_get_speed = u64(0x56500002)
+const pointer_speed_min = 25
+const pointer_speed_max = 400
+
 fn (mut this Pointer) ioctl(handle voidptr, request u64, argp voidptr) ?int {
-	return resource.default_ioctl(handle, request, argp)
+	match request {
+		pointer_set_speed {
+			percent := u64(argp)
+			if percent < u64(pointer_speed_min) || percent > u64(pointer_speed_max) {
+				errno.set(errno.einval)
+				return none
+			}
+			mouse_res.l.acquire()
+			mouse_res.pointer_speed = int(percent)
+			mouse_res.pointer_rem_x = 0
+			mouse_res.pointer_rem_y = 0
+			mouse_res.l.release()
+			return 0
+		}
+		pointer_get_speed {
+			mouse_res.l.acquire()
+			speed := mouse_res.pointer_speed
+			mouse_res.l.release()
+			return if speed == 0 { 100 } else { speed }
+		}
+		else {
+			return resource.default_ioctl(handle, request, argp)
+		}
+	}
 }
 
 fn (mut this Pointer) unref(_handle voidptr) ? {
@@ -245,7 +291,28 @@ __global (
 	mouse_res        Mouse
 	pointer_res      Pointer
 	ps2_mouse_vector u8
+	// Set when the mouse has been set up again after a loss of power: the
+	// next byte it sends is the first of a packet, wherever the handler was.
+	ps2_mouse_restart u32
 )
+
+// scale_pointer_delta applies the pointer speed to one relative delta,
+// carrying the fraction a division drops into the next so slow motion is not
+// lost. The caller holds mouse_res.l.
+fn scale_pointer_delta(delta int, vertical bool) int {
+	speed := mouse_res.pointer_speed
+	if speed <= 0 || speed == 100 {
+		return delta
+	}
+	total := delta * speed + if vertical { mouse_res.pointer_rem_y } else { mouse_res.pointer_rem_x }
+	moved := total / 100
+	if vertical {
+		mouse_res.pointer_rem_y = total - moved * 100
+	} else {
+		mouse_res.pointer_rem_x = total - moved * 100
+	}
+	return moved
+}
 
 fn clamp_pointer_axis(value int, maximum int) int {
 	if value < 0 {
@@ -258,62 +325,25 @@ fn clamp_pointer_axis(value int, maximum int) int {
 }
 
 fn handler() {
-	mut handler_cycle := 0
-	mut current_packet := MousePacket{}
-	mut discard_packet := false
-	mut extra := u8(0)
+	mut decoder := ps2packet.Decoder{}
 
 	for {
 		event.await_one(mut int_events[ps2_mouse_vector], true) or {}
-
-		// we will get some spurious packets at the beginning and they will screw
-		// up the alignment of the handler cycle so just ignore everything in
-		// the first 250 milliseconds after boot
-		if monotonic_clock.tv_sec == 0 && monotonic_clock.tv_nsec < 250000000 {
-			kio.port_in[u8](0x60)
+		if katomic.cas(mut &ps2_mouse_restart, u32(1), u32(0)) {
+			decoder = ps2packet.Decoder{}
 		}
-
-		match handler_cycle {
-			0 {
-				current_packet.flags = read()
-				handler_cycle++
-				if current_packet.flags & (1 << 6) != 0 || current_packet.flags & (1 << 7) != 0 {
-					discard_packet = true
-				}
-				if current_packet.flags & (1 << 3) == 0 {
-					discard_packet = true
-				}
-				continue
-			}
-			1 {
-				current_packet.x_mov = read()
-				handler_cycle++
-				continue
-			}
-			2 {
-				current_packet.y_mov = read()
-				if mouse_res.packet_bytes == 4 {
-					handler_cycle = 3
-					continue
-				}
-				handler_cycle = 0
-			}
-			3 {
-				extra = read()
-				handler_cycle = 0
-			}
-			else {}
-		}
-		if discard_packet {
-			discard_packet = false
+		// IRQs can be stale after setup/resume. Never wait for another byte
+		// here or consume a keyboard byte from the shared controller.
+		if kio.port_in[u8](0x64) & 0x21 != 0x21 {
 			continue
 		}
-
-		if current_packet.flags & (1 << 4) != 0 {
-			current_packet.x_mov = u32(i8(u8(current_packet.x_mov)))
-		}
-		if current_packet.flags & (1 << 5) != 0 {
-			current_packet.y_mov = u32(i8(u8(current_packet.y_mov)))
+		report := decoder.push(kio.port_in[u8](0x60), mouse_res.packet_bytes,
+			mouse_res.five_buttons) or { continue }
+		wakesrc.report(.pointer)
+		current_packet := MousePacket{
+			flags: report.flags
+			x_mov: u32(report.x)
+			y_mov: u32(report.y)
 		}
 
 		mouse_res.l.acquire()
@@ -325,16 +355,15 @@ fn handler() {
 		// already have the left/right/middle layout used by PointerPacket.
 		delta_x := int(i32(current_packet.x_mov))
 		delta_y := int(i32(current_packet.y_mov))
-		mouse_res.pointer_x = clamp_pointer_axis(mouse_res.pointer_x + delta_x, mouse_res.pointer_max_x)
-		mouse_res.pointer_y = clamp_pointer_axis(mouse_res.pointer_y - delta_y, mouse_res.pointer_max_y)
-		mut buttons := u32(current_packet.flags & 0x07)
-		if mouse_res.five_buttons && extra & 0xc0 != 0x40 && extra & 0xc0 != 0x80 {
-			// Explorer packets put Back and Forward in bits 4 and 5 of byte 4.
-			buttons |= u32((extra >> 4) & 0x03) << 3
-		}
+		mouse_res.pointer_x = clamp_pointer_axis(mouse_res.pointer_x + scale_pointer_delta(delta_x, false),
+			mouse_res.pointer_max_x)
+		mouse_res.pointer_y = clamp_pointer_axis(mouse_res.pointer_y - scale_pointer_delta(delta_y, true),
+			mouse_res.pointer_max_y)
+		buttons := report.buttons
 		mouse_res.pointer_pressed |= buttons & ~mouse_res.pointer_buttons
 		mouse_res.pointer_released |= mouse_res.pointer_buttons & ~buttons
 		mouse_res.pointer_buttons = buttons
+		mouse_res.pointer_scroll += int(report.scroll)
 		mouse_res.l.release()
 
 		mouse_res.status |= file.pollin
@@ -360,31 +389,6 @@ pub fn initialise() {
 	mouse_res.pointer_y = 383
 	mouse_res.pointer_max_x = 1023
 	mouse_res.pointer_max_y = 767
-	mouse_res.packet_bytes = 3
-	mouse_res.five_buttons = false
-
-	write(0xf6)
-	read()
-	// PS/2 Explorer mice expose side buttons only after switching to the
-	// four-byte IntelliMouse protocol. An ordinary three-button mouse keeps
-	// its original packet format.
-	if set_sample_rate(200) && set_sample_rate(100) && set_sample_rate(80) {
-		id := device_id()
-		if id == 3 || id == 4 {
-			mouse_res.packet_bytes = 4
-		}
-		if set_sample_rate(200) && set_sample_rate(200) && set_sample_rate(80) {
-			mouse_res.five_buttons = device_id() == 4
-		} else if id == 4 {
-			mouse_res.five_buttons = true
-		}
-		if mouse_res.five_buttons {
-			mouse_res.packet_bytes = 4
-		}
-	}
-
-	write(0xf4)
-	read()
 
 	mouse_res.stat.size = 0
 	mouse_res.stat.blocks = 0
@@ -406,8 +410,160 @@ pub fn initialise() {
 	pointer_res.status |= file.pollout
 	fs.devtmpfs_add_device(&pointer_res, 'pointer')
 
+	// Keep /dev/pointer available for USB even on a machine without i8042.
+	// Command replies must be consumed here, with IRQ12 held off.
+	if !console.pointer_interrupt(false) || !negotiate() {
+		C.kprintf(c'mouse: PS/2 mouse unavailable\n')
+		return
+	}
 	ps2_mouse_vector = idt.allocate_vector()
 	apic.io_apic_set_irq_redirect(cpu_locals[0].lapic_id, ps2_mouse_vector, 12, true)
+	console.pointer_interrupt(true)
+	C.kprintf(c'mouse: PS/2 mouse ready (%d-byte packets)\n', mouse_res.packet_bytes)
+
+	// Resumed with the other devices, after the keyboard controller it is
+	// reached through: that one is registered first.
+	if _ := devcore.register_driver(devcore.Driver{
+		name:    'psmouse'
+		bus:     .platform
+		suspend: mouse_suspend
+		resume:  mouse_resume
+	})
+	{
+		devcore.claim_platform('i8042-aux', 'pnp0f13', 'psmouse')
+	}
 
 	spawn handler()
+}
+
+// Tell the mouse what it is to be: defaults, the packet format it can do, and
+// to start reporting. At boot, and again when it has been without power.
+fn negotiate() bool {
+	mouse_res.packet_bytes = 3
+	mouse_res.five_buttons = false
+
+	if !command(0xf5) || !command(0xf6) { return false }
+	// PS/2 Explorer mice expose side buttons only after switching to the
+	// four-byte IntelliMouse protocol. An ordinary three-button mouse keeps
+	// its original packet format.
+	if !set_sample_rate(200) || !set_sample_rate(100) || !set_sample_rate(80) {
+		return false
+	}
+	mut id := device_id() or { return false }
+	if id == 3 {
+		if !set_sample_rate(200) || !set_sample_rate(200) || !set_sample_rate(80) {
+			return false
+		}
+		id = device_id() or { return false }
+	}
+	mouse_res.five_buttons = id == 4
+	mouse_res.packet_bytes = if id == 3 || id == 4 { 4 } else { 3 }
+	return command(0xf4)
+}
+
+fn mouse_suspend(mut _ devcore.Device) bool {
+	return true
+}
+
+// After a suspend to RAM the mouse is as it is after power-on: not
+// reporting, in the three-byte format. It is set up as at boot, with its
+// interrupt held off in the controller meanwhile: the answers to the commands
+// are read here, and the handler would take them for movement. After a
+// suspend to idle it lost nothing and is left alone.
+fn mouse_resume(mut _ devcore.Device) bool {
+	if !devcore.power_lost() {
+		return true
+	}
+	// All ones is a machine with no keyboard controller, and so no mouse on
+	// it.
+	if kio.port_in[u8](0x64) == 0xff {
+		return true
+	}
+	// Off already if the keyboard controller was resumed first, as it is.
+	if !console.pointer_interrupt(false) || !negotiate() { return false }
+	for _ in 0 .. 64 {
+		if kio.port_in[u8](0x64) & 0x21 != 0x21 {
+			break
+		}
+		kio.port_in[u8](0x60)
+	}
+	katomic.store(mut &ps2_mouse_restart, u32(1))
+	return console.pointer_interrupt(true)
+}
+
+// ── A pointer that is not the PS/2 mouse ────────────────────────────────────
+//
+// A USB mouse or tablet (dev/xhci) moves the same pointer, as /dev/pointer
+// gives it: programs read one position whoever moved it. /dev/mouse, which
+// hands out the PS/2 mouse's own packets, hears nothing of these.
+
+// Say that the position changed, to whoever is waiting on /dev/pointer.
+fn pointer_moved() {
+	// A pointer ends a sleep, if it is allowed to.
+	wakesrc.report(.pointer)
+	mut notify := false
+	pointer_res.l.acquire()
+	if pointer_res.status & file.pollin == 0 {
+		pointer_res.status |= file.pollin
+		notify = true
+	}
+	pointer_res.l.release()
+	if notify {
+		event.trigger(mut pointer_res.event, false)
+	}
+}
+
+// A pointer that reports where it is, 0 to `max_x` and 0 to `max_y`, rather
+// than how far it moved, gives /dev/pointer its own range: programs scale
+// from whatever range they are told.
+pub fn usb_declare(absolute bool, max_x int, max_y int) {
+	if !absolute || max_x <= 0 || max_y <= 0 {
+		return
+	}
+	mouse_res.l.acquire()
+	mouse_res.pointer_max_x = max_x
+	mouse_res.pointer_max_y = max_y
+	mouse_res.pointer_x = max_x / 2
+	mouse_res.pointer_y = max_y / 2
+	mouse_res.l.release()
+}
+
+pub fn usb_absolute(x int, y int) {
+	mouse_res.l.acquire()
+	mouse_res.pointer_x = clamp_pointer_axis(x, mouse_res.pointer_max_x)
+	mouse_res.pointer_y = clamp_pointer_axis(y, mouse_res.pointer_max_y)
+	mouse_res.l.release()
+	pointer_moved()
+}
+
+// A USB mouse counts downwards as positive, as the screen does.
+pub fn usb_relative(dx int, dy int) {
+	mouse_res.l.acquire()
+	mouse_res.pointer_x = clamp_pointer_axis(mouse_res.pointer_x + scale_pointer_delta(dx, false),
+		mouse_res.pointer_max_x)
+	mouse_res.pointer_y = clamp_pointer_axis(mouse_res.pointer_y + scale_pointer_delta(dy, true),
+		mouse_res.pointer_max_y)
+	mouse_res.l.release()
+	pointer_moved()
+}
+
+pub fn usb_scroll(delta int) {
+	mouse_res.l.acquire()
+	mouse_res.pointer_scroll += delta
+	mouse_res.l.release()
+	pointer_moved()
+}
+
+// The whole button state, bit 0 the left button, bit 1 the right, bit 2 the
+// middle: the layout /dev/pointer has.
+pub fn usb_buttons(buttons u32) {
+	mouse_res.l.acquire()
+	changed := buttons != mouse_res.pointer_buttons
+	mouse_res.pointer_pressed |= buttons & ~mouse_res.pointer_buttons
+	mouse_res.pointer_released |= mouse_res.pointer_buttons & ~buttons
+	mouse_res.pointer_buttons = buttons
+	mouse_res.l.release()
+	if changed {
+		pointer_moved()
+	}
 }

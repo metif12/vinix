@@ -31,18 +31,26 @@ import event.eventstruct
 import memory.mmap
 import pagecache
 import numa
+import net as utsnet
 import security
 import time
 import pager
 import drm
+import kprint
+import slabreport
 
 pub type NetTcpSnapshot = fn () string
+pub type NetTcpNamespaceSnapshot = fn (&proc.Namespace, &proc.Namespace) string
 
 // Matches what uname(2) reports, so a program that compares the two agrees
 // with itself.
 const uname_release = '0.1.0'
 
 const uname_release_line = uname_release + '\n'
+
+const linux_compat_release = '5.15.0-vinix'
+
+const linux_compat_release_line = linux_compat_release + '\n'
 
 // What a node under /proc describes. Directories are rebuilt on access; the
 // files generate their contents when they are read.
@@ -56,6 +64,8 @@ enum ProcFSKind {
 	process_stat
 	statm
 	status
+	task_syscall
+	task_user_stack
 	meminfo
 	kernel_resources
 	slabinfo
@@ -63,6 +73,12 @@ enum ProcFSKind {
 	allocsites
 	uptime
 	version
+	ostype
+	osrelease
+	boot_id
+	bootlog
+	installed_slot
+	livepatch
 	text
 	cpuinfo
 	machine_stat
@@ -80,18 +96,25 @@ enum ProcFSKind {
 	uid_map
 	gid_map
 	loginuid
+	sessionid
+	seat_session
 	process_cgroup
+	process_cgroup_identity
 	environ
 	sysctl
+	memfd_noexec
 	sysrq_trigger
 	securelevel
 	security_audit
+	security_events
 	net_tcp
+	net_dev
 	activity_io
 	activity_gpu
 	process_io
 	net_tcp6
 	net_if_inet6
+	fdinfo
 }
 
 @[heap]
@@ -103,12 +126,18 @@ pub mut:
 	event    eventstruct.Event
 	status   int
 	can_mmap bool
+	// The node and every description share one box, released with the backend.
+	box &resource.Resource = unsafe { nil }
 
 	kind ProcFSKind
 	// The process and thread this node describes, or zero for the machine-wide
 	// files and the static ones under /proc/sys.
 	pid  int
 	tid  int
+	// The exact task incarnation described by a live sample file.
+	task_sample_identity u64
+	// For an entry of /proc/<pid>/fdinfo, the descriptor it describes.
+	fdnum int
 	text string
 	// A /proc/<pid> or /proc/<pid>/task/<tid> directory is filled in the first
 	// time something looks inside it. Building every entry of every process
@@ -154,16 +183,47 @@ __global (
 	// can run from the middle of path resolution, which does not hold that lock
 	// and must not start to.
 	procfs_lock klock.Lock
-	net_tcp_snapshot NetTcpSnapshot = unsafe { nil }
-	net_tcp6_snapshot NetTcpSnapshot = unsafe { nil }
+	net_tcp_snapshot NetTcpNamespaceSnapshot = unsafe { nil }
+	net_dev_snapshot NetTcpSnapshot = unsafe { nil }
+	net_tcp6_snapshot NetTcpNamespaceSnapshot = unsafe { nil }
 	net_if_inet6_snapshot NetTcpSnapshot = unsafe { nil }
 )
 
-pub fn register_net_tcp_snapshot(snapshot NetTcpSnapshot) {
+pub fn register_net_tcp_snapshot(snapshot NetTcpNamespaceSnapshot) {
 	net_tcp_snapshot = snapshot
 }
 
-pub fn register_net_ipv6_snapshots(tcp NetTcpSnapshot, addresses NetTcpSnapshot) {
+fn (this &ProcFSResource) capture_tcp_view(mut description file.Handle, opener &proc.Process) {
+	if this.kind !in [.net_tcp, .net_tcp6]! { return }
+	proc.lock_table()
+	mut network := opener.ns.net
+	mut user := opener.ns.user
+	if !proc.is_initial_namespace(network) {
+		description.proc_tcp_net_namespace = proc.get_namespace(mut network)
+		if !proc.is_initial_namespace(user) {
+			description.proc_tcp_user_namespace = proc.get_namespace(mut user)
+		}
+	}
+	proc.unlock_table()
+}
+
+fn (this &ProcFSResource) tcp_view_text(handle voidptr) string {
+	snapshot := if this.kind == .net_tcp6 { net_tcp6_snapshot } else { net_tcp_snapshot }
+	if snapshot == unsafe { nil } {
+		return '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+	}
+	if handle == unsafe { nil } {
+		return snapshot(unsafe { nil }, unsafe { nil })
+	}
+	description := unsafe { &file.Handle(handle) }
+	return snapshot(description.proc_tcp_net_namespace, description.proc_tcp_user_namespace)
+}
+
+pub fn register_net_dev_snapshot(snapshot NetTcpSnapshot) {
+	net_dev_snapshot = snapshot
+}
+
+pub fn register_net_ipv6_snapshots(tcp NetTcpNamespaceSnapshot, addresses NetTcpSnapshot) {
 	net_tcp6_snapshot = tcp
 	net_if_inet6_snapshot = addresses
 }
@@ -266,7 +326,7 @@ fn (mut this ProcFS) build_root(parent &VFSNode, name string, view voidptr) &VFS
 	if view != unsafe { nil } {
 		root_resource.stat.ino = 1
 	}
-	root.resource = root_resource
+	root.resource = root_resource.box
 
 	// The machine-wide files never come and go, so they are made once.
 	// Machine counters are cumulative; userspace chooses its sampling interval.
@@ -290,8 +350,14 @@ fn (mut this ProcFS) build_root(parent &VFSNode, name string, view voidptr) &VFS
 	}
 	add_procfs_file(mut root, 'uptime', .uptime)
 	add_procfs_file(mut root, 'version', .version)
+	add_procfs_file(mut root, 'bootlog', .bootlog)
+	add_procfs_file(mut root, 'vinix_installed_slot', .installed_slot)
 	mut audit_node := add_procfs_file(mut root, 'security_audit', .security_audit)
 	audit_node.resource.stat.mode = stat.ifreg | 0o400
+	// Decisions the kernel made and trusted services report; see
+	// security/events.v.
+	mut events_node := add_procfs_file(mut root, 'security_events', .security_events)
+	events_node.resource.stat.mode = stat.ifreg | 0o600
 	mut sysrq := add_procfs_file(mut root, 'sysrq-trigger', .sysrq_trigger)
 	sysrq.resource.stat.mode = stat.ifreg | 0o200
 
@@ -303,13 +369,23 @@ fn (mut this ProcFS) build_root(parent &VFSNode, name string, view voidptr) &VFS
 	add_procfs_text(mut inotify, 'max_user_instances', '128\n')
 	add_procfs_text(mut inotify, 'max_queued_events', '16384\n')
 	mut sys_kernel := add_procfs_directory(mut sys, 'kernel')
-	add_procfs_text(mut sys_kernel, 'ostype', 'Linux\n')
-	add_procfs_text(mut sys_kernel, 'osrelease', uname_release_line)
+	add_procfs_file(mut sys_kernel, 'ostype', .ostype)
+	add_procfs_file(mut sys_kernel, 'osrelease', .osrelease)
+	mut patch_node := add_procfs_file(mut sys_kernel, 'vinix_livepatch', .livepatch)
+	patch_node.resource.stat.mode = stat.ifreg | 0o644
+	mut sys_random := add_procfs_directory(mut sys_kernel, 'random')
+	add_procfs_file(mut sys_random, 'boot_id', .boot_id)
+	// Fixed fallback identity policy. These informational files are read-only.
+	add_procfs_text(mut sys_kernel, 'overflowuid', '65534\n')
+	add_procfs_text(mut sys_kernel, 'overflowgid', '65534\n')
 	add_procfs_text(mut sys_kernel, 'pid_max', decimal_line(proc.max_pid))
 	add_procfs_text(mut sys_kernel, 'threads-max', decimal_line(proc.max_pid))
 	// Writable, so root can raise it; see security.set_securelevel.
 	mut securelevel_node := add_procfs_file(mut sys_kernel, 'securelevel', .securelevel)
 	securelevel_node.resource.stat.mode = stat.ifreg | 0o644
+	// Which login session holds the seat; see proc/login.v.
+	mut seat_node := add_procfs_file(mut sys_kernel, 'seat_session', .seat_session)
+	seat_node.resource.stat.mode = stat.ifreg | 0o644
 	mut sys_kernel_keys := add_procfs_directory(mut sys_kernel, 'keys')
 	add_procfs_text(mut sys_kernel_keys, 'root_maxkeys', '1000000\n')
 	add_procfs_text(mut sys_kernel_keys, 'root_maxbytes', '25000000\n')
@@ -318,11 +394,11 @@ fn (mut this ProcFS) build_root(parent &VFSNode, name string, view voidptr) &VFS
 
 	// `self` is a symlink whose target is the reader's own directory. The
 	// stored target is only what a listing shows; resolution goes through
-	// procfs_self_target().
+	// procfs_dynamic_link_target().
 	mut self_node := create_node(this, root, 'self', false)
 	mut self_resource := new_procfs_resource(.self_link, stat.iflnk | 0o777, 0, 0)
 	self_resource.view = view
-	self_node.resource = self_resource
+	self_node.resource = self_resource.box
 	self_node.symlink_target = 'self'
 	unsafe {
 		root.children['self'] = self_node
@@ -332,7 +408,7 @@ fn (mut this ProcFS) build_root(parent &VFSNode, name string, view voidptr) &VFS
 	mut thread_self_resource := new_procfs_resource(.thread_self_link, stat.iflnk | 0o777,
 		0, 0)
 	thread_self_resource.view = view
-	thread_self.resource = thread_self_resource
+	thread_self.resource = thread_self_resource.box
 	thread_self.symlink_target = 'thread-self'
 	unsafe {
 		root.children['thread-self'] = thread_self
@@ -349,12 +425,15 @@ fn (mut this ProcFS) build_root(parent &VFSNode, name string, view voidptr) &VFS
 	add_procfs_text(mut sys_vm, 'overcommit_memory', '0\n')
 	add_procfs_text(mut sys_vm, 'max_map_count', '1048576\n')
 	add_procfs_text(mut sys_vm, 'mmap_min_addr', '65536\n')
+	mut memfd_policy := add_procfs_file(mut sys_vm, 'memfd_noexec', .memfd_noexec)
+	memfd_policy.resource.stat.mode = stat.ifreg | 0o644
 	mut sys_net := add_procfs_directory(mut sys, 'net')
 	mut sys_net_core := add_procfs_directory(mut sys_net, 'core')
 	add_procfs_text(mut sys_net_core, 'somaxconn', '4096\n')
 	build_net_sysctls(mut sys_net)
 	mut net := add_procfs_directory(mut root, 'net')
 	add_procfs_file(mut net, 'tcp', .net_tcp)
+	add_procfs_file(mut net, 'dev', .net_dev)
 	add_procfs_file(mut net, 'tcp6', .net_tcp6)
 	add_procfs_file(mut net, 'if_inet6', .net_if_inet6)
 
@@ -386,7 +465,7 @@ fn new_procfs_resource(kind ProcFSKind, mode u32, pid int, tid int) &ProcFSResou
 		pid:      pid
 		tid:      tid
 		refcount: 1
-	}
+	} @[freed]
 	new_resource.stat.size = 0
 	new_resource.stat.blocks = 0
 	new_resource.stat.blksize = 512
@@ -400,12 +479,13 @@ fn new_procfs_resource(kind ProcFSKind, mode u32, pid int, tid int) &ProcFSResou
 	new_resource.stat.atim = realtime_clock
 	new_resource.stat.ctim = realtime_clock
 	new_resource.stat.mtim = realtime_clock
+	new_resource.box = new_resource @[freed]
 	return new_resource
 }
 
 fn add_procfs_directory(mut parent VFSNode, name string) &VFSNode {
 	mut node := create_node(parent.filesystem, parent, name, true)
-	node.resource = new_procfs_resource(.directory, stat.ifdir | 0o555, 0, 0)
+	node.resource = new_procfs_resource(.directory, stat.ifdir | 0o555, 0, 0).box
 	node.create_dotentries(parent)
 	unsafe {
 		parent.children[name] = node
@@ -423,7 +503,7 @@ fn add_procfs_sysctl(mut parent VFSNode, name string, default string) &VFSNode {
 	mut res := new_procfs_resource(.sysctl, stat.ifreg | 0o644, 0, 0)
 	res.text = default
 	res.stat.size = u64(default.len)
-	node.resource = res
+	node.resource = res.box
 	unsafe {
 		parent.children[name] = node
 	}
@@ -476,7 +556,7 @@ fn build_net_sysctls(mut sys_net VFSNode) {
 
 fn add_procfs_file(mut parent VFSNode, name string, kind ProcFSKind) &VFSNode {
 	mut node := create_node(parent.filesystem, parent, name, false)
-	node.resource = new_procfs_resource(kind, stat.ifreg | 0o444, 0, 0)
+	node.resource = new_procfs_resource(kind, stat.ifreg | 0o444, 0, 0).box
 	unsafe {
 		parent.children[name] = node
 	}
@@ -487,7 +567,16 @@ fn add_procfs_file(mut parent VFSNode, name string, kind ProcFSKind) &VFSNode {
 // are writable by definition; oom_score_adj is 0644 as on Linux.
 fn add_process_writable(mut parent VFSNode, name string, kind ProcFSKind, pid int) {
 	mut node := create_node(parent.filesystem, parent, name, false)
-	node.resource = new_procfs_resource(kind, stat.ifreg | 0o644, pid, 0)
+	// Vinix keeps per-process files root's, where Linux gives them to the
+	// process. The id map and setgroups files authorize each write
+	// themselves (proc.write_id_map: the target's user namespace capability,
+	// from it or its parent), so the mode must not stop a process configuring
+	// its own new user namespace.
+	mode := match kind {
+		.uid_map, .gid_map, .setgroups { u32(0o666) }
+		else { u32(0o644) }
+	}
+	node.resource = new_procfs_resource(kind, stat.ifreg | mode, pid, 0).box
 	unsafe {
 		parent.children[name] = node
 	}
@@ -529,7 +618,8 @@ fn process_exe_node(pid int) &VFSNode {
 // `value` and a newline, as a /proc/sys file reads, without the string an
 // interpolated number leaves behind.
 fn decimal_line(value i64) string {
-	mut text := lib.new_text(24)
+	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
+	unsafe { *text = lib.new_text(24) }
 	text.add_decimal(value)
 	text.add_byte(`\n`)
 	return text.str()
@@ -553,11 +643,12 @@ fn (this &ProcFSResource) contents() string {
 		.kernel_resources {
 			usage := kbudget.snapshot()
 			mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
-   unsafe { *text = lib.new_text(512) }
+   unsafe { *text = lib.new_text(1024) }
 			text.add('Limit: '); text.add_unsigned(usage.limit)
 			text.add('\nOwnerLimit: '); text.add_unsigned(usage.owner_limit)
 			text.add('\nCharged: '); text.add_unsigned(usage.bytes)
 			text.add('\nAccounts: '); text.add_unsigned(usage.accounts)
+			text.add('\nAccountStorage: '); text.add_unsigned(usage.account_pages * memory.page_size)
 			text.add('\nDenied: '); text.add_unsigned(usage.denials)
 			text.add('\nKind Objects Bytes\n')
 			names := ['file', 'descriptor', 'socket', 'ipc', 'mapping', 'process', 'thread', 'scratch']!
@@ -565,11 +656,27 @@ fn (this &ProcFSResource) contents() string {
 				text.add(names[i]); text.add(' '); text.add_unsigned(usage.objects[i])
 				text.add(' '); text.add_unsigned(usage.charged[i]); text.add('\n')
 			}
+			reasons := ['invalid', 'accounts', 'objects', 'global', 'owner', 'cgroup']!
+			for i in 0 .. kbudget.denial_reasons {
+				text.add('Denied.'); text.add(reasons[i]); text.add(': ')
+				text.add_unsigned(usage.denied_by_reason[i]); text.add('\n')
+			}
+			if usage.last_reason >= 0 && usage.last_reason < kbudget.denial_reasons {
+				text.add('LastDenied: '); text.add(reasons[usage.last_reason])
+				text.add('\nLastDeniedOwner: '); text.add_unsigned(usage.last_owner.slot)
+				text.add('/'); text.add_unsigned(usage.last_owner.generation)
+				text.add('\nLastDeniedKind: '); text.add(names[int(usage.last_kind)])
+				text.add('\nLastDeniedRequested: '); text.add_unsigned(usage.last_requested)
+				text.add('\nLastDeniedGlobalBytes: '); text.add_unsigned(usage.last_global_bytes)
+				text.add('\nLastDeniedOwnerBytes: '); text.add_unsigned(usage.last_owner_bytes)
+				text.add('\n')
+			}
 			return lib.finish_text(*text)
 		}
 		.meminfo {
 			total_kb := memory.total_bytes() / 1024
 			free_kb := memory.free_bytes() / 1024
+			available_kb := free_kb + memory.reclaimable_bytes() / 1024
 			// Cached is the file data the page caches hold; Slab is every page
 			// the kernel heap has, the page caches' own storage included.
 			cached_kb := pagecache.resident_bytes() / 1024
@@ -581,7 +688,7 @@ fn (this &ProcFSResource) contents() string {
 			meminfo_builder.add(' kB\nMemFree:        ')
 			meminfo_builder.add_unsigned(free_kb)
 			meminfo_builder.add(' kB\nMemAvailable:   ')
-			meminfo_builder.add_unsigned(free_kb)
+			meminfo_builder.add_unsigned(if available_kb <= total_kb { available_kb } else { total_kb })
 			meminfo_builder.add(' kB\nBuffers:               0 kB\nCached:         ')
 			meminfo_builder.add_unsigned(cached_kb)
 			swap := pager.snapshot()
@@ -605,9 +712,6 @@ fn (this &ProcFSResource) contents() string {
 			meminfo_builder.add_decimal(memory.pressure_snapshot().level)
 			meminfo_builder.add('\n')
 			return lib.finish_text(*meminfo_builder)
-		}
-		.slabinfo {
-			return slabinfo_text()
 		}
 		// Leak hunting, in an ALLOC_TRACK=1 kernel: see c/alloc_track.c.
 		.allocstart {
@@ -643,10 +747,24 @@ fn (this &ProcFSResource) contents() string {
 			uptime_builder.add_byte(`\n`)
 			return lib.finish_text(*uptime_builder)
 		}
+		.livepatch { return livepatch_status() }
+		.bootlog {
+			return kprint.bootlog_snapshot()
+		}
 		.version {
+			// Match uname's host identity and Linux-compatible UTS namespaces.
+			in_container := utsnet.in_own_uts_namespace()
+			sysname := if in_container { 'Linux' } else { 'Vinix' }
+			release := if in_container { linux_compat_release } else { uname_release }
 			// Freed by read(), as every generated text is.
-			text := 'Linux version ${uname_release} (vinix) #1 SMP\n' @[freed]
+			text := '${sysname} version ${release} (vinix) #1 SMP\n' @[freed]
 			return text
+		}
+		.ostype {
+			return if utsnet.in_own_uts_namespace() { 'Linux\n' } else { 'Vinix\n' }
+		}
+		.osrelease {
+			return if utsnet.in_own_uts_namespace() { linux_compat_release_line } else { uname_release_line }
 		}
 		.cmdline {
 			return proc.process_command_line(this.pid)
@@ -658,7 +776,7 @@ fn (this &ProcFSResource) contents() string {
 			return text_with_ending(proc.process_command(this.pid), `\n`)
 		}
 		.process_stat {
-			return proc.process_stat_line(this.pid, unsafe { &proc.Namespace(this.view) })
+			return proc.process_stat_line(this.pid, this.tid, unsafe { &proc.Namespace(this.view) })
 		}
 		.statm {
 			// Linux's first two fields: the size of the address space and what
@@ -673,7 +791,7 @@ fn (this &ProcFSResource) contents() string {
 			return lib.finish_text(*statm_builder)
 		}
 		.status {
-			return proc.process_status_text(this.pid, unsafe { &proc.Namespace(this.view) })
+			return proc.process_status_text(this.pid, this.tid, unsafe { &proc.Namespace(this.view) })
 		}
 		.cpuinfo {
 			return cpuinfo_text()
@@ -690,15 +808,15 @@ fn (this &ProcFSResource) contents() string {
 		.process_io {
 			return proc.process_io_text(this.pid)
 		}
-		.net_tcp {
-			if net_tcp_snapshot != unsafe { nil } {
-				return net_tcp_snapshot()
-			}
-			return '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+		.fdinfo {
+			return fdinfo_text(this.pid, this.fdnum)
 		}
-		.net_tcp6 {
-			if net_tcp6_snapshot != unsafe { nil } { return net_tcp6_snapshot() }
-			return '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+		.net_dev {
+			if net_dev_snapshot != unsafe { nil } { return net_dev_snapshot() }
+			return 'Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n'
+		}
+		.net_tcp, .net_tcp6 {
+			return this.tcp_view_text(unsafe { nil })
 		}
 		.net_if_inet6 {
 			if net_if_inet6_snapshot != unsafe { nil } { return net_if_inet6_snapshot() }
@@ -707,7 +825,10 @@ fn (this &ProcFSResource) contents() string {
 		.filesystems {
 			// The `nodev` column matters: a container runtime skips those when
 			// choosing what to mount for a rootfs.
-			return 'nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\n\text2\n'
+			if btrfs_mount != unsafe { nil } {
+				return 'nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\n\text2\n\text4\n\tbtrfs\n'
+			}
+			return 'nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\n\text2\n\text4\n'
 		}
 		.self_mounts, .mounts {
 			pid := if this.kind == .self_mounts { proc.current_thread().process.pid } else { this.pid }
@@ -742,7 +863,7 @@ fn (this &ProcFSResource) contents() string {
 			return text.str()
 		}
 		.setgroups {
-			return 'allow\n'
+			return proc.setgroups_text(this.pid)
 		}
 		.uid_map {
 			return proc.id_map_text(this.pid, false)
@@ -750,11 +871,23 @@ fn (this &ProcFSResource) contents() string {
 		.gid_map {
 			return proc.id_map_text(this.pid, true)
 		}
-		.loginuid {
-			return '4294967295\n'
+		.loginuid, .sessionid, .seat_session {
+			mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
+			unsafe { *text = lib.new_text(16) }
+			login_uid, login_session := proc.login_identity(this.pid)
+			text.add_decimal(i64(match this.kind {
+				.loginuid { login_uid }
+				.sessionid { login_session }
+				else { proc.seat_session() }
+			}))
+			text.add_byte(`\n`)
+			return text.str()
 		}
 		.process_cgroup {
-			return process_cgroup_text(this.pid)
+			return process_cgroup_text(this.pid, false)
+		}
+		.process_cgroup_identity {
+			return process_cgroup_text(this.pid, true)
 		}
 		.environ {
 			return ''
@@ -768,6 +901,9 @@ fn (this &ProcFSResource) contents() string {
 		}
 		.security_audit {
 			return security.audit_text()
+		}
+		.security_events {
+			return security.events_text()
 		}
 		else {
 			return ''
@@ -833,9 +969,40 @@ fn add_cpu_stat_fields(mut text lib.Text, user u64, system u64, idle u64) {
 // The files that say where a process keeps things; see proc.may_inspect.
 fn (this &ProcFSResource) shows_layout() bool {
 	return match this.kind {
-		.maps, .smaps, .auxv, .process_io { true }
+		.maps, .smaps, .auxv, .process_io, .fdinfo { true }
 		else { false }
 	}
+}
+
+// Virtual filesystem files have a poll operation even when their contents
+// need no wait. Keep them distinct from ordinary files for epoll admission.
+fn (mut this ProcFSResource) poll_status(_access int) int {
+	return 0x145 // IN | OUT | RDNORM | WRNORM
+}
+
+fn read_boot_id(buf voidptr, loc u64, count u64) ?i64 {
+	mut line := [37]u8{}
+	if loc >= u64(line.len) || count == 0 { return i64(0) }
+	id := security.boot_identity() or {
+		errno.set(errno.eagain)
+		return none
+	}
+	digits := '0123456789abcdef'
+	mut at := 0
+	for index, byte in id {
+		if index == 4 || index == 6 || index == 8 || index == 10 {
+			line[at] = `-`
+			at++
+		}
+		line[at] = digits[byte >> 4]
+		line[at + 1] = digits[byte & 0x0f]
+		at += 2
+	}
+	line[at] = `\n`
+	remaining := u64(line.len) - loc
+	actual := if count < remaining { count } else { remaining }
+	unsafe { C.memcpy(buf, &line[loc], actual) }
+	return i64(actual)
 }
 
 fn (mut this ProcFSResource) read(_handle voidptr, buf voidptr, loc u64, count u64) ?i64 {
@@ -843,12 +1010,25 @@ fn (mut this ProcFSResource) read(_handle voidptr, buf voidptr, loc u64, count u
 		errno.set(errno.eisdir)
 		return none
 	}
+	if this.kind == .slabinfo {
+		return slabinfo_read(buf, loc, count)
+	}
+	if this.kind == .installed_slot {
+		return read_prepared_slot(buf, loc, count)
+	}
+	if this.kind == .memfd_noexec {
+		return memfd_policy_read(buf, loc, count)
+	}
+	if this.kind == .boot_id {
+		return read_boot_id(buf, loc, count)
+	}
 	if (this.kind == .allocstart || this.kind == .allocsites)
 		&& !proc.may_read_kernel_diagnostics() {
 		errno.set(errno.eacces)
 		return none
 	}
-	if this.kind == .security_audit && !security.audit_may_read() {
+	if (this.kind == .security_audit || this.kind == .security_events)
+		&& !security.audit_may_read() {
 		errno.set(errno.eacces)
 		return none
 	}
@@ -856,13 +1036,23 @@ fn (mut this ProcFSResource) read(_handle voidptr, buf voidptr, loc u64, count u
 		errno.set(errno.eacces)
 		return none
 	}
-	if (this.kind == .maps || this.kind == .smaps || this.kind == .net_tcp
-		|| this.kind == .security_audit || this.kind == .net_tcp6 || this.kind == .net_if_inet6)
+	// As on Linux, an entry for a descriptor closed since it was listed reads
+	// as gone rather than empty.
+	if this.kind == .fdinfo && !fdinfo_descriptor_open(this.pid, this.fdnum) {
+		errno.set(errno.enoent)
+		return none
+	}
+	if (this.kind == .bootlog || this.kind == .maps || this.kind == .smaps || this.kind == .net_tcp || this.kind == .net_dev
+		|| this.kind == .security_audit || this.kind == .security_events || this.kind == .net_tcp6 || this.kind == .net_if_inet6 || this.kind == .fdinfo)
 		&& _handle != unsafe { nil } {
 		return this.snapshot_read(_handle, buf, loc, count)
 	}
 
-	text := this.contents()
+	text := match this.kind {
+		.task_syscall { proc.syscall_sample_text(this.pid, this.tid, this.task_sample_identity)? }
+		.task_user_stack { proc.user_stack_sample_text(this.pid, this.tid, this.task_sample_identity)? }
+		else { this.contents() }
+	}
 	// Every kind but the stored ones makes its text afresh for each read, and
 	// it is only needed until copied out.
 	defer {
@@ -874,19 +1064,19 @@ fn (mut this ProcFSResource) read(_handle voidptr, buf voidptr, loc u64, count u
 		return i64(0)
 	}
 	mut actual_count := count
-	if loc + actual_count > u64(text.len) {
+	if actual_count > u64(text.len) - loc {
 		actual_count = u64(text.len) - loc
 	}
 	unsafe { C.memcpy(buf, &u8(text.str) + loc, actual_count) }
 	return i64(actual_count)
 }
 
-fn (mut this ProcFSResource) write(_handle voidptr, buf voidptr, _loc u64, count u64) ?i64 {
-	// The writable tunables a container runtime sets. Vinix keeps only what it
-	// can act on -- oom_score_adj is remembered, the user-namespace id maps are
-	// accepted and applied identity-only -- and takes the rest without storing
-	// it so that a runtime configuring a container is not stopped by an EPERM.
+fn (mut this ProcFSResource) write(_handle voidptr, buf voidptr, loc u64, count u64) ?i64 {
 	match this.kind {
+		.livepatch { return livepatch_write(buf, loc, count) }
+		.memfd_noexec {
+			return memfd_policy_write(buf, loc, count)
+		}
 		.oom_score_adj {
 			// Read in place: copying the bytes out, into a string and a
 			// trimmed string left all three behind on every write.
@@ -917,7 +1107,103 @@ fn (mut this ProcFSResource) write(_handle voidptr, buf voidptr, _loc u64, count
 			security.set_securelevel(value) or { return none }
 			return i64(count)
 		}
-		.uid_map, .gid_map, .setgroups, .loginuid {
+		.uid_map, .gid_map {
+			if loc != 0 || count == 0 || count > u64(proc.user_id_map_write_max) {
+				errno.set(errno.einval)
+				return none
+			}
+			written := unsafe { tos(&u8(buf), int(count)) }
+			proc.write_id_map(this.pid, this.kind == .gid_map, written)?
+			return i64(count)
+		}
+		.setgroups {
+			if count == 0 || count > 16 {
+				errno.set(errno.einval)
+				return none
+			}
+			written := unsafe { tos(&u8(buf), int(count)) }
+			word := written.trim_space()
+			deny := word == 'deny'
+			allow := word == 'allow'
+			unsafe { word.free() }
+			if !deny && !allow {
+				errno.set(errno.einval)
+				return none
+			}
+			proc.write_setgroups(this.pid, deny)?
+			return i64(count)
+		}
+		.security_events {
+			// A trusted service reporting a decision of its own:
+			// "<pid> <0 allowed|1 denied> <label>", one line.
+			if !security.event_may_report() {
+				errno.set(errno.eperm)
+				return none
+			}
+			if count < 5 || count > 128 {
+				errno.set(errno.einval)
+				return none
+			}
+			bytes := unsafe { &u8(buf) }
+			mut at := u64(0)
+			mut pid := 0
+			for at < count && unsafe { bytes[at] } >= `0` && unsafe { bytes[at] } <= `9` && pid < 100000000 {
+				pid = pid * 10 + int(unsafe { bytes[at] } - `0`)
+				at++
+			}
+			if at == 0 || at + 3 >= count || unsafe { bytes[at] } != ` `
+				|| (unsafe { bytes[at + 1] } != `0` && unsafe { bytes[at + 1] } != `1`)
+				|| unsafe { bytes[at + 2] } != ` ` {
+				errno.set(errno.einval)
+				return none
+			}
+			denied := unsafe { bytes[at + 1] } == `1`
+			mut length := count - at - 3
+			if length > 0 && unsafe { bytes[count - 1] } == `\n` {
+				length--
+			}
+			// A view of the caller's bytes: event_report copies what it keeps.
+			label := unsafe { tos(bytes + at + 3, int(length)) }
+			security.event_report(pid, denied, label)
+			return i64(count)
+		}
+		.loginuid, .seat_session {
+			// One decimal number. /proc/self/loginuid starts the caller's
+			// login session; /proc/sys/kernel/seat_session says which login
+			// session holds the seat. See proc/login.v.
+			if count == 0 || count > 16 {
+				errno.set(errno.einval)
+				return none
+			}
+			mut value := u64(0)
+			mut digits := 0
+			for i := u64(0); i < count; i++ {
+				ch := unsafe { (&u8(buf))[i] }
+				if ch == `\n` && i == count - 1 {
+					break
+				}
+				if ch < `0` || ch > `9` {
+					errno.set(errno.einval)
+					return none
+				}
+				value = value * 10 + u64(ch - `0`)
+				digits++
+			}
+			if digits == 0 || value > u64(0xffffffff) {
+				errno.set(errno.einval)
+				return none
+			}
+			if this.kind == .loginuid {
+				proc.start_login_session(this.pid, u32(value))?
+				security.event(security.event_login, false, value, 'login')
+				return i64(count)
+			}
+			if !security.permitted(security.system_seat_set) {
+				errno.set(errno.eperm)
+				return none
+			}
+			proc.set_seat_session(u32(value))
+			security.event(security.event_seat, false, value, 'seat-given')
 			return i64(count)
 		}
 		.sysrq_trigger {
@@ -965,7 +1251,8 @@ fn (mut this ProcFSResource) grow(_handle voidptr, new_size u64) ? {
 			}
 			return
 		}
-		.oom_score_adj, .uid_map, .gid_map, .setgroups, .loginuid, .sysrq_trigger {
+		.oom_score_adj, .uid_map, .gid_map, .setgroups, .loginuid, .seat_session, .security_events,
+		.sysrq_trigger, .memfd_noexec, .livepatch {
 			return
 		}
 		else {
@@ -986,7 +1273,7 @@ fn (mut this ProcFSResource) snapshot_read(handle voidptr, buf voidptr, loc u64,
 	mut index := this.snapshot_index(handle)
 	if index < 0 || loc == 0 {
 		this.l.release()
-		fresh := this.contents()
+		fresh := if this.kind in [.net_tcp, .net_tcp6]! { this.tcp_view_text(handle) } else { this.contents() }
 		this.l.acquire()
 		index = this.snapshot_index(handle)
 		if index < 0 {
@@ -1025,6 +1312,13 @@ fn (this &ProcFSResource) snapshot_index(handle voidptr) int {
 }
 
 fn (mut this ProcFSResource) unref(_handle voidptr) ? {
+	if this.kind in [.net_tcp, .net_tcp6]! && _handle != unsafe { nil } {
+		description := unsafe { &file.Handle(_handle) }
+		mut network := description.proc_tcp_net_namespace
+		mut user := description.proc_tcp_user_namespace
+		if network != unsafe { nil } { release_namespace(mut network) }
+		if user != unsafe { nil } { release_namespace(mut user) }
+	}
 	// A closed file's text goes with it.
 	if _handle != unsafe { nil } && this.snapshots.len > 0 {
 		this.l.acquire()
@@ -1035,7 +1329,16 @@ fn (mut this ProcFSResource) unref(_handle voidptr) ? {
 		}
 		this.l.release()
 	}
-	katomic.dec(mut &this.refcount)
+	if !katomic.dec(mut &this.refcount) {
+		unsafe {
+			this.text.free()
+			this.snapshots.free()
+		}
+		// Lockless metadata readers may still hold the node's resource. Its
+		// namespace reference is released by the node reaper, after its owners.
+		free_after_grace(this.box)
+		free_after_grace(this)
+	}
 }
 
 fn (mut this ProcFSResource) link(_handle voidptr) ? {
@@ -1078,29 +1381,29 @@ fn heap_pages() u64 {
 fn C.alloc_track_start()
 fn C.alloc_track_dump(buf &char, cap u64, min_count u64) u64
 
-fn slabinfo_text() string {
-	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
-	unsafe { *text = lib.new_text(1024) }
-	text.add('# class      size    objects   pages\n')
-	classes := memory.heap_classes()
-	for class in classes {
-		text.add('size-')
-		text.add_unsigned(class.size)
-		text.add_byte(` `)
-		text.add_unsigned(class.size)
-		text.add_byte(` `)
-		text.add_unsigned(class.live)
-		text.add_byte(` `)
-		text.add_unsigned(class.pages)
-		text.add_byte(`\n`)
+fn slabinfo_read(buf voidptr, loc u64, count u64) ?i64 {
+	$if xnu_zone ? {
+		errno.set(errno.eopnotsupp)
+		return none
 	}
-	unsafe { classes.free() }
-	text.add('large - - ')
-	text.add_unsigned(memory.heap_big_pages())
-	text.add('\n# written after free ')
-	text.add_unsigned(memory.heap_written_after_free())
-	text.add_byte(`\n`)
-	return lib.finish_text(text)
+	// Explicit caller-frame storage: no class array, Text buffer or returned
+	// string may allocate while observing the allocator. Nothing escapes this
+	// synchronous read. Shards are still sampled under their individual locks.
+	classes := unsafe { &memory.HeapClass(C.vinix_stack_alloc(18 * sizeof(memory.HeapClass))) }
+	n := memory.heap_classes_into(classes, 18)
+	if n < 0 {
+		errno.set(errno.eio)
+		return none
+	}
+	mut output := unsafe { &slabreport.Writer(C.vinix_stack_alloc(sizeof(slabreport.Writer))) }
+	unsafe { *output = slabreport.writer(buf, loc, count) }
+	output.header()
+	for i in 0 .. n {
+		class := unsafe { classes[i] }
+		output.class(class.size, class.live, class.pages)
+	}
+	output.footer(memory.heap_big_pages(), memory.heap_written_after_free())
+	return i64(output.count())
 }
 
 // What a process maps and has resident; see mmap.process_memory. The table
@@ -1138,8 +1441,10 @@ fn maps_text(pid int, detailed bool) string {
 			proc.unlock_table()
 			return ''
 		}
-		brk_base = process.brk_base
-		brk_current = process.brk_current
+		if process.pagemap != unsafe { nil } {
+			brk_base = katomic.load(&process.pagemap.brk_base)
+			brk_current = katomic.load(&process.pagemap.brk_current)
+		}
 		stack_end = process.stack_end
 		exe_node = unsafe { &VFSNode(process.exe_node) }
 		got := mmap.mappings(process.pagemap, detailed) or {
@@ -1183,7 +1488,12 @@ fn maps_text(pid int, detailed bool) string {
 		text.add_byte(` `)
 		text.add_unsigned(info.ino)
 		text.add_byte(` `)
-		name := mapping_name(info, exe_node, exe_dev, exe_ino, brk_base, brk_current, stack_end)
+		shared_anonymous := info.shared && !info.file && info.ino != 0
+		name := if shared_anonymous {
+			'/dev/zero (deleted)'
+		} else {
+			mapping_name(info, exe_node, exe_dev, exe_ino, brk_base, brk_current, stack_end)
+		}
 		if name.len > 0 {
 			// The name starts in the column Linux pads it out to.
 			for text.len() < line_start + 72 {
@@ -1191,7 +1501,7 @@ fn maps_text(pid int, detailed bool) string {
 			}
 			text.add_byte(` `)
 			text.add(name)
-			unsafe { name.free() }
+			if !shared_anonymous { unsafe { name.free() } }
 		}
 		text.add_byte(`\n`)
 		if detailed {
@@ -1314,7 +1624,7 @@ pub fn procfs_dynamic_link_target(node &VFSNode) string {
 	// Borrowed synchronously by formatting helpers; the owned bytes are consumed below.
 	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
 	unsafe { *text = lib.new_text(40) }
-	text.add('/proc/')
+	// Relative to this procfs root, including alternate mounts and chroots.
 	text.add_decimal(i64(pid))
 	if link.kind == .thread_self_link {
 		text.add('/task/')
@@ -1331,7 +1641,6 @@ pub fn procfs_self_target() string {
 	}
 	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
 	unsafe { *text = lib.new_text(24) }
-	text.add('/proc/')
 	text.add_decimal(i64(proc.own_pid(current.process)))
 	return text.str()
 }
@@ -1368,6 +1677,7 @@ fn procfs_refresh_named_locked(node &VFSNode, name string) {
 		return
 	}
 	mut directory := unsafe { &ProcFSResource(target.resource) }
+	if target.removed { return }
 
 	if directory.lazy && !directory.populated {
 		if name.len > 0 {
@@ -1391,6 +1701,8 @@ fn procfs_refresh_named_locked(node &VFSNode, name string) {
 			refresh_thread_directories(mut target, directory.pid)
 		} else if target.name == 'fd' {
 			refresh_fd_directory(mut target, directory.pid)
+		} else if target.name == 'fdinfo' {
+			refresh_fdinfo_directory(mut target, directory.pid)
 		} else if target.name == 'ns' {
 			refresh_ns_directory(mut target, directory.pid)
 		}
@@ -1400,15 +1712,51 @@ fn procfs_refresh_named_locked(node &VFSNode, name string) {
 // Called for every name looked up in a procfs directory. The descriptor and
 // namespace directories, and a process' exe, cwd and root links, change under
 // a process that is already listed, so they are brought up to date on each
-// lookup; the rest of the tree only when a name is missing.
+// lookup. Cached process roots are checked against registration. A cached task
+// is validated on its own: a bulk thread-list snapshot can temporarily omit
+// live siblings while the list lock is busy.
 fn procfs_lookup_refresh_locked(node &VFSNode, name string) {
-	if unsafe { procfs_root == 0 } || node == unsafe { nil } || node.resource == unsafe { nil }
+	if unsafe { procfs_root == 0 } || node == unsafe { nil } || node.removed || node.resource == unsafe { nil }
 		|| node.children == unsafe { nil } || !is_procfs_resource(node.resource) {
 		return
 	}
 	directory := unsafe { &ProcFSResource(node.resource) }
-	if directory.pid != 0 && (node.name == 'fd' || node.name == 'ns') {
+	if directory.pid == 0 && (voidptr(node) == voidptr(procfs_root)
+		|| directory.view != unsafe { nil }) && name.len > 0 && name[0] >= `0`
+		&& name[0] <= `9` && name in node.children {
+		child := unsafe { node.children[name] }
+		if child != unsafe { nil } && is_procfs_resource(child.resource) {
+			process := unsafe { &ProcFSResource(child.resource) }
+			if process.kind == .directory && process.pid > 0 && process.tid == 0
+				&& !proc.task_attached(process.pid, process.pid) {
+				drop_procfs_directory(mut unsafe { node }, child)
+			}
+		}
+		return
+	}
+	if directory.pid != 0 && directory.tid == 0 && node.name == 'task'
+		&& name in node.children {
+		child := unsafe { node.children[name] }
+		if child != unsafe { nil } && is_procfs_resource(child.resource) {
+			task := unsafe { &ProcFSResource(child.resource) }
+			if task.kind == .directory && task.pid == directory.pid && task.tid > 0
+				&& !proc.task_attached(task.pid, task.tid) {
+				drop_procfs_directory(mut unsafe { node }, child)
+			}
+		}
+		return
+	}
+	if directory.pid != 0 && (node.name == 'fd' || node.name == 'fdinfo' || node.name == 'ns') {
 		procfs_refresh_named_locked(node, '')
+		return
+	}
+	if directory.pid != 0 && (name == 'syscall' || name == 'user_stack') && name in node.children {
+		child := unsafe { node.children[name] }
+		entry := unsafe { &ProcFSResource(child.resource) }
+		if entry.task_sample_identity != proc.sample_task_identity(directory.pid, directory.tid) {
+			drop_procfs_directory(mut unsafe { node }, child)
+			add_process_entry(mut unsafe { node }, directory.pid, name, false)
+		}
 		return
 	}
 	// A process directory is filled in as it is used; do that before looking
@@ -1442,10 +1790,14 @@ fn procfs_lookup_refresh_locked(node &VFSNode, name string) {
 
 // Refresh and copy a directory's child under the same lock. Never pass a map
 // value-storage pointer to the path walker: another procfs lookup can grow or
-// compact that map as soon as this lock is released. Procfs pruning unlinks
-// its nodes without freeing them, so the copied node remains safe to reduce
-// after unlocking, including when reduction recursively follows a symlink.
+// compact that map as soon as this lock is released. Pruned nodes receive the
+// removed-node grace period, so the copied node remains safe to reduce after
+// unlocking, including when reduction recursively follows a symlink.
 fn lookup_child(node &VFSNode, name string) &VFSNode {
+	// /sys loses entries too, under a lock of its own.
+	if is_sysfs_resource(node.resource) {
+		return sysfs_lookup_child(node, name)
+	}
 	protected := is_procfs_resource(node.resource)
 	if protected { procfs_lock.acquire() }
 	defer { if protected { procfs_lock.release() } }
@@ -1459,6 +1811,9 @@ fn lookup_child(node &VFSNode, name string) &VFSNode {
 // Other filesystems keep their existing owned-key listing. Resolving redirects
 // and mounts happens after unlocking, never while holding procfs_lock.
 fn directory_snapshot(node &VFSNode) ([]string, []&VFSNode) {
+	if is_sysfs_resource(node.resource) {
+		return sysfs_directory_snapshot(node)
+	}
 	if !is_procfs_resource(node.resource) {
 		return node.children.keys(), []&VFSNode{}
 	}
@@ -1552,7 +1907,7 @@ fn add_process_directory(mut root VFSNode, pid int, name string, view voidptr) {
 	mut directory := new_procfs_resource(.directory, stat.ifdir | 0o555, pid, 0)
 	directory.lazy = true
 	directory.view = view
-	node.resource = directory
+	node.resource = directory.box
 	node.create_dotentries(root)
 	unsafe {
 		root.children[name] = node
@@ -1570,9 +1925,10 @@ fn populate_process_directory(mut node VFSNode, pid int) {
 // What /proc/<pid> and /proc/<pid>/task/<tid> both hold. A thread's
 // descriptors, namespaces and mounts are its process', since Vinix threads
 // share all three.
-const process_entry_names = ['cmdline', 'comm', 'stat', 'statm', 'status', 'io', 'cgroup', 'environ',
-	'mountinfo', 'mounts', 'mountstats', 'maps', 'smaps', 'auxv', 'limits', 'loginuid',
-	'oom_score_adj', 'uid_map', 'gid_map', 'setgroups', 'root', 'cwd', 'exe', 'fd', 'ns', 'attr']
+
+const process_entry_names = ['cmdline', 'comm', 'stat', 'statm', 'status', 'syscall', 'user_stack', 'io', 'cgroup', 'cgroup_identity', 'environ',
+	'mountinfo', 'mounts', 'mountstats', 'maps', 'smaps', 'auxv', 'limits', 'loginuid', 'sessionid',
+	'oom_score_adj', 'uid_map', 'gid_map', 'setgroups', 'root', 'cwd', 'exe', 'fd', 'fdinfo', 'ns', 'attr']
 
 fn add_process_entries(mut node VFSNode, pid int) {
 	for name in process_entry_names {
@@ -1597,8 +1953,11 @@ fn add_process_entry(mut node VFSNode, pid int, name string, is_process bool) bo
 		'stat' { add_process_file(mut node, 'stat', .process_stat, pid) }
 		'statm' { add_process_file(mut node, 'statm', .statm, pid) }
 		'status' { add_process_file(mut node, 'status', .status, pid) }
+		'syscall' { add_process_file(mut node, 'syscall', .task_syscall, pid) }
+		'user_stack' { add_process_file(mut node, 'user_stack', .task_user_stack, pid) }
 		'io' { add_process_file(mut node, 'io', .process_io, pid) }
 		'cgroup' { add_process_file(mut node, 'cgroup', .process_cgroup, pid) }
+		'cgroup_identity' { add_process_file(mut node, 'cgroup_identity', .process_cgroup_identity, pid) }
 		'environ' { add_process_file(mut node, 'environ', .environ, pid) }
 		'mountinfo' { add_process_file(mut node, 'mountinfo', .mountinfo, pid) }
 		'mounts' { add_process_file(mut node, 'mounts', .mounts, pid) }
@@ -1607,7 +1966,8 @@ fn add_process_entry(mut node VFSNode, pid int, name string, is_process bool) bo
 		'smaps' { add_process_file(mut node, 'smaps', .smaps, pid) }
 		'auxv' { add_process_file(mut node, 'auxv', .auxv, pid) }
 		'limits' { add_process_file(mut node, 'limits', .limits, pid) }
-		'loginuid' { add_process_file(mut node, 'loginuid', .loginuid, pid) }
+		'loginuid' { add_process_writable(mut node, 'loginuid', .loginuid, pid) }
+		'sessionid' { add_process_file(mut node, 'sessionid', .sessionid, pid) }
 		'oom_score_adj' { add_process_writable(mut node, 'oom_score_adj', .oom_score_adj, pid) }
 		'uid_map' { add_process_writable(mut node, 'uid_map', .uid_map, pid) }
 		'gid_map' { add_process_writable(mut node, 'gid_map', .gid_map, pid) }
@@ -1636,6 +1996,12 @@ fn add_process_entry(mut node VFSNode, pid int, name string, is_process bool) bo
 			mut fd_resource := unsafe { &ProcFSResource(descriptors.resource) }
 			fd_resource.pid = pid
 			refresh_fd_directory(mut descriptors, pid)
+		}
+		'fdinfo' {
+			mut infos := add_procfs_directory(mut node, 'fdinfo')
+			mut infos_resource := unsafe { &ProcFSResource(infos.resource) }
+			infos_resource.pid = pid
+			refresh_fdinfo_directory(mut infos, pid)
 		}
 		'ns' {
 			mut namespaces := add_procfs_directory(mut node, 'ns')
@@ -1666,7 +2032,7 @@ fn add_process_entry(mut node VFSNode, pid int, name string, is_process bool) bo
 
 fn add_process_link(mut node VFSNode, name string, pid int) &VFSNode {
 	mut link := create_node(node.filesystem, node, name, false)
-	link.resource = new_procfs_resource(.symlink, stat.iflnk | 0o777, pid, 0)
+	link.resource = new_procfs_resource(.symlink, stat.iflnk | 0o777, pid, 0).box
 	unsafe {
 		node.children[name] = link
 	}
@@ -1782,7 +2148,7 @@ fn refresh_fd_directory(mut descriptors VFSNode, pid int) {
 		// stats these names through the directory, and which runc relies on
 		// when it re-executes itself from a memfd.
 		mut link := create_node(descriptors.filesystem, descriptors, name, false)
-		link.resource = new_procfs_resource(.symlink, stat.iflnk | 0o700, pid, 0)
+		link.resource = new_procfs_resource(.symlink, stat.iflnk | 0o700, pid, 0).box
 		link.magic_target = target
 		link.symlink_target = text
 		unsafe {
@@ -1790,6 +2156,173 @@ fn refresh_fd_directory(mut descriptors VFSNode, pid int) {
 		}
 	}
 	prune_directories(mut descriptors, live)
+}
+
+// /proc/<pid>/fdinfo holds one file per open descriptor, made by the scan
+// /proc/<pid>/fd makes; what each file says is made when it is read. A busy
+// descriptor table leaves the listing as it was.
+fn refresh_fdinfo_directory(mut infos VFSNode, pid int) {
+	mut live := []int{}
+	defer {
+		unsafe { live.free() }
+	}
+	mut scanned := false
+	for attempt := 0; attempt < 4096 && !scanned; attempt++ {
+		proc.lock_table()
+		mut process := proc.process_at(pid)
+		if process == unsafe { nil } {
+			proc.unlock_table()
+			break
+		}
+		if process.fds_lock.test_and_acquire() {
+			scanned = true
+			// Sized first, as in refresh_fd_directory().
+			mut open_count := 0
+			for fdnum := 0; fdnum < process.fds.len; fdnum++ {
+				if process.fds[fdnum] != unsafe { nil } {
+					open_count++
+				}
+			}
+			unsafe { live.free() }
+			live = []int{cap: open_count} @[freed]
+			for fdnum := 0; fdnum < process.fds.len; fdnum++ {
+				if process.fds[fdnum] == unsafe { nil } {
+					continue
+				}
+				entry := unsafe { &file.FD(process.fds[fdnum]) }
+				if entry.handle != unsafe { nil } && entry.handle.resource != unsafe { nil } {
+					live << fdnum
+				}
+			}
+			process.fds_lock.release()
+		}
+		proc.unlock_table()
+	}
+	if !scanned {
+		if proc.process_at(pid) == unsafe { nil } {
+			prune_directories(mut infos, live)
+		}
+		return
+	}
+	for fdnum in live {
+		name := fdnum.str()
+		if name in infos.children {
+			unsafe { name.free() }
+			continue
+		}
+		mut info := create_node(infos.filesystem, infos, name, false)
+		mut info_resource := new_procfs_resource(.fdinfo, stat.ifreg | 0o444, pid, 0)
+		info_resource.fdnum = fdnum
+		info.resource = info_resource.box
+		unsafe {
+			infos.children[name] = info
+		}
+	}
+	prune_directories(mut infos, live)
+}
+
+// Whether `fdnum` is still open in `pid`. A table that stays busy counts as
+// open; the text then says what it can.
+fn fdinfo_descriptor_open(pid int, fdnum int) bool {
+	for attempt := 0; attempt < 4096; attempt++ {
+		proc.lock_table()
+		mut process := proc.process_at(pid)
+		if process == unsafe { nil } {
+			proc.unlock_table()
+			return false
+		}
+		if process.fds_lock.test_and_acquire() {
+			present := fdnum >= 0 && fdnum < process.fds.len && process.fds[fdnum] != unsafe { nil }
+			process.fds_lock.release()
+			proc.unlock_table()
+			return present
+		}
+		proc.unlock_table()
+	}
+	return true
+}
+
+// Pin a descriptor without waiting for its table while holding the process
+// table lock. The caller uses it with both locks released.
+fn procfs_pin_descriptor(pid int, fdnum int) ?&file.FD {
+	for _ in 0 .. 4096 {
+		proc.lock_table()
+		mut process := proc.process_at(pid)
+		if process == unsafe { nil } {
+			proc.unlock_table()
+			errno.set(errno.enoent)
+			return none
+		}
+		if !proc.may_inspect_locked(process) {
+			proc.unlock_table()
+			errno.set(errno.eacces)
+			return none
+		}
+		if process.fds_lock.test_and_acquire() {
+			mut descriptor := &file.FD(unsafe { nil })
+			if fdnum >= 0 && fdnum < process.fds.len && process.fds[fdnum] != unsafe { nil } {
+				mut candidate := unsafe { &file.FD(process.fds[fdnum]) }
+				if candidate.handle != unsafe { nil } && candidate.handle.resource != unsafe { nil } {
+					katomic.inc(mut &candidate.handle.refcount)
+					katomic.inc(mut &candidate.refcount)
+					descriptor = candidate
+				}
+			}
+			process.fds_lock.release()
+			proc.unlock_table()
+			if descriptor == unsafe { nil } {
+				errno.set(errno.enoent)
+				return none
+			}
+			return descriptor
+		}
+		proc.unlock_table()
+	}
+	errno.set(errno.eagain)
+	return none
+}
+
+// Linux's fdinfo: the offset, the open flags with O_CLOEXEC, the mount and the
+// inode, then what the kind of file adds. A descriptor that is gone reads as empty.
+fn fdinfo_text(pid int, fdnum int) string {
+	mut descriptor := procfs_pin_descriptor(pid, fdnum) or { return '' }
+	defer {
+		descriptor.unref()
+	}
+	handle := descriptor.handle
+	// PRIME exports create their descriptions directly with the requested
+	// access mode, without the O_LARGEFILE default from open(2).
+	mut flags := u64(handle.flags) & ~u64(resource.o_creat | resource.o_excl
+		| resource.o_noctty | resource.o_trunc)
+	prime := drm.is_prime_resource(handle.resource)
+	if !prime {
+		flags |= u64(resource.o_largefile)
+	}
+	if descriptor.flags & resource.o_cloexec != 0 {
+		flags |= u64(resource.o_cloexec)
+	}
+	// PRIME exports share the DMA-BUF pseudo-filesystem's internal mount ID.
+	mut mount_id := 0
+	top := lib.mount_context_top(&handle.mount)
+	if top != unsafe { nil } {
+		mount_id = unsafe { &Mount(top) }.public_id
+	} else if prime {
+		mount_id = dma_buf_mount_id
+	}
+	// Formatting helpers borrow the stack builder; finish_text returns owned bytes.
+	mut text := unsafe { &lib.Text(C.vinix_stack_alloc(sizeof(lib.Text))) }
+	unsafe { *text = lib.new_text(160) }
+	text.add('pos:\t')
+	text.add_decimal(handle.loc)
+	text.add('\nflags:\t0')
+	text.add_radix(flags, 8, 0)
+	text.add('\nmnt_id:\t')
+	text.add_decimal(mount_id)
+	text.add('\nino:\t')
+	text.add_unsigned(handle.resource.stat.ino)
+	text.add_byte(`\n`)
+	drm.add_fdinfo(voidptr(handle), mut text)
+	return lib.finish_text(*text)
 }
 
 // The link takes the text, or set_link_text() frees it when it says what the
@@ -1817,11 +2350,22 @@ pub:
 // Recheck on every follow/readlink so an already-listed node cannot bypass
 // a later PR_SET_DUMPABLE or credential change.
 fn procfs_may_follow(node &VFSNode) bool {
+	return procfs_follow_error(node) == 0
+}
+
+// A task disappearing after lookup is distinct from a live task whose
+// credentials deny inspection. Decide both under the same process-table lock.
+fn procfs_follow_error(node &VFSNode) u64 {
 	if node.resource == unsafe { nil } || !is_procfs_resource(node.resource) {
-		return true
+		return 0
 	}
 	link := unsafe { &ProcFSResource(node.resource) }
-	return link.kind != .symlink || link.pid == 0 || proc.may_inspect(link.pid)
+	if link.kind != .symlink || link.pid == 0 { return 0 }
+	proc.lock_table()
+	defer { proc.unlock_table() }
+	target := proc.process_at(link.pid)
+	if target == unsafe { nil } { return errno.enoent }
+	return if proc.may_inspect_locked(target) { u64(0) } else { errno.eacces }
 }
 
 pub fn procfs_anonymous_descriptor(node &VFSNode) ?AnonymousDescriptor {
@@ -1860,7 +2404,8 @@ fn anonymous_descriptor_text(res &resource.Resource) string {
 	}
 	text.add_unsigned(res.stat.ino)
 	text.add_byte(`]`)
-	return text.str()
+	// Consuming the value avoids V boxing this temporary for a mut receiver.
+	return lib.finish_text(text)
 }
 
 // A process's file shows ids as the tree it is in numbers them.
@@ -1870,7 +2415,10 @@ fn add_process_file(mut parent VFSNode, name string, kind ProcFSKind, pid int) {
 	mut pfile := new_procfs_resource(kind, stat.ifreg | 0o444, pid,
 		unsafe { &ProcFSResource(parent.resource) }.tid)
 	pfile.view = unsafe { &ProcFSResource(parent.resource) }.view
-	node.resource = pfile
+	if kind == .task_syscall || kind == .task_user_stack {
+		pfile.task_sample_identity = proc.sample_task_identity(pid, pfile.tid)
+	}
+	node.resource = pfile.box
 	unsafe {
 		parent.children[name] = node
 	}
@@ -1902,7 +2450,7 @@ fn refresh_thread_directories(mut task VFSNode, pid int) {
 		mut directory := new_procfs_resource(.directory, stat.ifdir | 0o555, pid, tid)
 		directory.lazy = true
 		directory.view = view
-		node.resource = directory
+		node.resource = directory.box
 		node.create_dotentries(task)
 		unsafe {
 			task.children[name] = node
@@ -1912,9 +2460,8 @@ fn refresh_thread_directories(mut task VFSNode, pid int) {
 	prune_directories(mut task, numbers)
 }
 
-// Drop the directories whose process or thread has gone. A node is only freed
-// when procfs holds the last reference to its resource; one that a descriptor
-// is still open on is unlinked from the tree and left to that descriptor.
+// Drop the directories whose process or thread has gone. The removed-node
+// reaper keeps path walkers, cwd/root users and descriptors alive through grace.
 //
 // The nodes are gone through by value and known by their own names, which in
 // procfs are their keys: a loop over the keys copies every one, and nothing
@@ -1957,20 +2504,63 @@ fn prune_directories(mut parent VFSNode, live []int) {
 	}
 
 	for stale_node in stale {
-		mut node := unsafe { stale_node }
-		// A pruned link may still be held by a lookup, and must not lead to a
-		// node that goes when its descriptor does.
-		node.magic_target = unsafe { nil }
-		parent.children.delete(node.name)
-		unsafe {
-			if parent.resource.stat.nlink > 2 {
-				parent.resource.stat.nlink--
+		drop_procfs_directory(mut parent, stale_node)
+	}
+}
+
+// Called with procfs_lock held. Retire children before their parent, leaving
+// owned dot redirects for free_node(). Each orphan pins its old parent, so a
+// retained descendant also protects every '..' along the detached subtree.
+fn drop_procfs_directory(mut parent VFSNode, child &VFSNode) {
+	mut node := unsafe { child }
+	if node.removed { return }
+	node.removed = true
+	if node.children != unsafe { nil } {
+		mut children := []&VFSNode{cap: node.children.len} @[freed]
+		for _, entry in node.children {
+			if entry != unsafe { nil } && entry.name != '.' && entry.name != '..' {
+				children << entry
 			}
 		}
-		mut node_resource := node.resource
-		if node_resource != unsafe { nil } {
-			node_resource.stat.nlink = 0
-			node_resource.unref(unsafe { nil }) or {}
+		for entry in children { drop_procfs_directory(mut node, entry) }
+		unsafe { children.free() }
+	}
+	// A pruned link may still be held by a lookup, and must not lead to a
+	// node that goes when its descriptor does.
+	node.magic_target = unsafe { nil }
+	parent.children.delete(node.name)
+	unsafe {
+		if node.resource != unsafe { nil } && stat.isdir(node.resource.stat.mode)
+			&& parent.resource.stat.nlink > 2 {
+			parent.resource.stat.nlink--
 		}
 	}
+	mut node_resource := node.resource
+	if node_resource != unsafe { nil } {
+		node_resource.stat.nlink = 0
+		// Keep the namespace resource reference until the node itself is
+		// reaped, including for proc files and links held through O_PATH.
+		node.directory_resource = true
+		orphan_node(mut node, node_resource.stat.mode)
+	}
+}
+
+// Whether `node` is the root of a procfs tree (the initial one or a pid
+// namespace's), not a directory inside one: a bind of /proc/sys is not a
+// whole proc. Takes procfs_lock.
+fn is_procfs_root(node &VFSNode) bool {
+	if node == unsafe { nil } {
+		return false
+	}
+	procfs_lock.acquire()
+	defer { procfs_lock.release() }
+	if voidptr(node) == voidptr(procfs_root) {
+		return true
+	}
+	for view in procfs_views {
+		if voidptr(view.root) == voidptr(node) {
+			return true
+		}
+	}
+	return false
 }

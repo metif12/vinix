@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Independent raw-RFB/Xlib model: exact protocol bytes and resource ownership.
 @[translated]
 module vncfixture
@@ -15,6 +16,8 @@ module vncfixture
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#flag -I @DIR
+#include <darwin_alias.h>
 @[typedef]
 struct C.Display {
 	fd             i32

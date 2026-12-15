@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Alexander Medvednikov
 // Four independent monotonic timers. Names live inline and never allocate.
 module main
 
-import ui2
+import ui
 
 const clock_timer_limit = 4
 const clock_timer_name_limit = 48
@@ -16,6 +17,8 @@ mut:
 	started_ms   u64
 	running      bool
 	done         bool
+	background   bool
+	id int
 	name         [clock_timer_name_limit]u8
 	name_len     int
 }
@@ -23,6 +26,7 @@ mut:
 fn (mut a ClockApp) initialize_timers() {
 	if a.timer_count > 0 { return }
 	a.timers[0] = ClockTimer{}
+	a.next_timer_id++; a.timers[0].id=a.next_timer_id
 	a.timer_count = 1
 	a.selected_timer = 0
 }
@@ -72,6 +76,7 @@ fn (mut a ClockApp) toggle_timer_at(now u64) {
 	a.update_timer(now)
 	a.selected_timer = selected
 	if a.timers[selected].running {
+		if !a.cancel_background_timer(selected) { return }
 		a.timers[selected].remaining_ms = a.timers[selected].remaining(now)
 		a.timers[selected].running = false
 	} else {
@@ -81,15 +86,30 @@ fn (mut a ClockApp) toggle_timer_at(now u64) {
 		a.timers[selected].started_ms = now
 		a.timers[selected].running = true
 		a.timers[selected].done = false
+		key := 'clock.timer.${a.timers[selected].id}'
+		seconds := ((a.timers[selected].remaining_ms + 999) / 1000).str()
+		args := [key, if a.timer_name(selected).len > 0 { a.timer_name(selected) } else { 'Timer finished' }, seconds, '0']
+		a.timers[selected].background = session_call_ok('alarm', args)
+		unsafe { key.free(); seconds.free(); (&array(&args)).free() }
 	}
 }
 
 fn (mut a ClockApp) reset_timer() {
 	a.initialize_timers()
 	index := a.selected_timer
+	if !a.cancel_background_timer(index) { return }
 	a.timers[index].remaining_ms = a.timers[index].duration_ms
 	a.timers[index].running = false
 	a.timers[index].done = false
+}
+
+fn (mut a ClockApp) cancel_background_timer(index int) bool {
+	if !a.timers[index].background { return true }
+	key := 'clock.timer.${a.timers[index].id}'
+	args := [key]
+	if session_call_ok('alarm.cancel', args) { a.timers[index].background = false }
+	unsafe { key.free(); (&array(&args)).free() }
+	return !a.timers[index].background
 }
 
 fn (mut a ClockApp) set_timer_duration(milliseconds u64) {
@@ -114,6 +134,7 @@ fn (mut a ClockApp) add_timer() bool {
 	a.cancel_duration_edit()
 	a.selected_timer = a.timer_count
 	a.timers[a.timer_count] = ClockTimer{}
+	a.next_timer_id++; a.timers[a.timer_count].id=a.next_timer_id
 	a.timer_count++
 	return true
 }
@@ -121,6 +142,7 @@ fn (mut a ClockApp) add_timer() bool {
 fn (mut a ClockApp) remove_timer() bool {
 	a.initialize_timers()
 	if a.timer_count <= 1 || a.timers[a.selected_timer].running { return false }
+	if !a.cancel_background_timer(a.selected_timer) { return false }
 	for index in a.selected_timer + 1 .. a.timer_count {
 		a.timers[index - 1] = a.timers[index]
 	}
@@ -228,12 +250,12 @@ fn (a &ClockApp) timer_button_text(index int, columns int) string {
 	return result
 }
 
-fn (mut a ClockApp) append_timer(mut children []ui2.Element, width int) {
+fn (mut a ClockApp) append_timer(mut children []ui.Element, width int) {
 	pad := 24
 	inner := width - 2 * pad
 	button_width := (inner - 24) / clock_timer_limit
 	for index in 0 .. a.timer_count {
-		children << ui2.Element{
+		children << ui.Element{
 			...clock_control(clock_timer_actions[index], a.timer_button_text(index, (button_width - 40) / 16),
 				pad + index * (button_width + 8), 148, button_width, a.selected_timer == index)
 			id: frame_owned_text_id
@@ -241,41 +263,41 @@ fn (mut a ClockApp) append_timer(mut children []ui2.Element, width int) {
 		}
 	}
 	mut name_children := frame_elements(1)
-	name_children << ui2.text_field('', tr('clock.timer.name'), a.timer_name(a.selected_timer),
-		ui2.rect(8, 0, f64(inner - 224), 30), ui2.BoxStyle{transparent: true},
-		ui2.TextStyle{color: body_text, size: 12}, 0)
-	children << ui2.clickable_view('clock.timer.name', ui2.rect(f64(pad), 184, f64(inner - 208), 30),
-		ui2.BoxStyle{bg: body_panel, radius: 5, border_color: if a.name_focus { app_accent } else { body_rule },
+	name_children << ui.text_field('', tr('clock.timer.name'), a.timer_name(a.selected_timer),
+		ui.rect(8, 0, f64(inner - 224), 30), ui.BoxStyle{transparent: true},
+		ui.TextStyle{color: body_text, size: 12}, 0)
+	children << ui.clickable_view('clock.timer.name', ui.rect(f64(pad), 184, f64(inner - 208), 30),
+		ui.BoxStyle{bg: body_panel, radius: 5, border_color: if a.name_focus { app_accent } else { body_rule },
 			border_top: 1, border_bottom: 1, border_left: 1, border_right: 1}, name_children)
-	children << ui2.Element{
+	children << ui.Element{
 		...clock_control('clock.timer.add', tr('clock.timer.add'), width - 220, 184, 92, false)
 		enabled: a.timer_count < clock_timer_limit
 	}
-	children << ui2.Element{
+	children << ui.Element{
 		...clock_control('clock.timer.remove', tr('clock.timer.remove'), width - 120, 184, 96, false)
 		enabled: a.timer_count > 1 && !a.timers[a.selected_timer].running
 	}
-	children << ui2.label('', a.timer_text, ui2.rect(f64(pad), 218, f64(inner - 112), 42),
-		ui2.TextStyle{color: clock_stopwatch, font_family: 'mono', size: 28, bold: true, align: .center})
-	children << ui2.Element{
+	children << ui.label('', a.timer_text, ui.rect(f64(pad), 218, f64(inner - 112), 42),
+		ui.TextStyle{color: clock_stopwatch, font_family: 'mono', size: 28, bold: true, align: .center})
+	children << ui.Element{
 		...clock_control('clock.timer.duration', tr('clock.timer.duration'), width - 120, 224, 96, a.duration_editing)
 		enabled: !a.timers[a.selected_timer].running
 	}
 	center := width / 2
 	if a.duration_editing {
 		mut draft_children := frame_elements(1)
-		draft_children << ui2.Element{
-			...ui2.text_field('', tr('clock.timer.duration.field'), a.duration_text(),
-				ui2.rect(8, 0, f64(inner - 208), 30), ui2.BoxStyle{transparent: true},
-				ui2.TextStyle{color: body_text, font_family: 'mono', size: 14}, 0)
+		draft_children << ui.Element{
+			...ui.text_field('', tr('clock.timer.duration.field'), a.duration_text(),
+				ui.rect(8, 0, f64(inner - 208), 30), ui.BoxStyle{transparent: true},
+				ui.TextStyle{color: body_text, font_family: 'mono', size: 14}, 0)
 			focused: true
-			text_selection: ui2.TextSelection{
+			text_selection: ui.TextSelection{
 				anchor: if a.duration_selected { 0 } else { a.duration_length }
 				caret: a.duration_length
 			}
 		}
-		children << ui2.clickable_view('clock.timer.duration.field', ui2.rect(f64(pad), 264, f64(inner - 192), 30),
-			ui2.BoxStyle{bg: body_panel, radius: 5, border_color: app_accent,
+		children << ui.clickable_view('clock.timer.duration.field', ui.rect(f64(pad), 264, f64(inner - 192), 30),
+			ui.BoxStyle{bg: body_panel, radius: 5, border_color: app_accent,
 				border_top: 1, border_bottom: 1, border_left: 1, border_right: 1}, draft_children)
 		children << clock_control('clock.timer.duration.apply', tr('clock.timer.duration.apply'), width - 208, 264, 88, true)
 		children << clock_control('clock.timer.duration.cancel', tr('clock.timer.duration.cancel'), width - 112, 264, 88, false)
@@ -286,16 +308,16 @@ fn (mut a ClockApp) append_timer(mut children []ui2.Element, width int) {
 		children << clock_control('clock.timer.preset.15', tr('clock.timer.preset.15'), center + 36, 264, 66, false)
 		children << clock_control('clock.timer.more', '+1', center + 110, 264, 44, false)
 	}
-	children << ui2.Element{
+	children << ui.Element{
 		...clock_control('clock.timer.toggle', if a.timers[a.selected_timer].running { tr('clock.stop') } else { tr('clock.start') }, center - 118, 300, 112, true)
 		enabled: !a.duration_editing
 	}
 	children << clock_control('clock.timer.reset', tr('clock.reset'), center + 6, 300, 112, false)
-	children << ui2.label('', tr(if a.duration_editing {
+	children << ui.label('', tr(if a.duration_editing {
 		if a.duration_error { 'clock.timer.duration.invalid' } else { 'clock.timer.duration.help' }
 	} else if a.timers[a.selected_timer].done { 'clock.timer.finished' } else { 'clock.timer.legend' }),
-		ui2.rect(f64(pad), 334, f64(inner), 18),
-		ui2.TextStyle{color: if a.duration_error || a.timers[a.selected_timer].done { clock_stop } else { body_muted }, size: 11, align: .center})
-	children << ui2.label('', tr('clock.timer.scope'), ui2.rect(f64(pad), 354, f64(inner), 16),
-		ui2.TextStyle{color: body_muted, size: 10, align: .center})
+		ui.rect(f64(pad), 334, f64(inner), 18),
+		ui.TextStyle{color: if a.duration_error || a.timers[a.selected_timer].done { clock_stop } else { body_muted }, size: 11, align: .center})
+	children << ui.label('', if a.timers[a.selected_timer].background { 'Alarm saved. It continues after Clock closes.' } else { tr('clock.timer.scope') }, ui.rect(f64(pad), 354, f64(inner), 16),
+		ui.TextStyle{color: body_muted, size: 10, align: .center})
 }

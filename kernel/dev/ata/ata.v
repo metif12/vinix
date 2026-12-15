@@ -1,6 +1,8 @@
 module ata
 
 import pci
+import devcore
+import dma
 import stat
 import klock
 import memory
@@ -12,6 +14,7 @@ import errno
 import event.eventstruct
 import katomic
 import proc
+import block.fence
 
 const pci_class = 0x1
 
@@ -60,20 +63,39 @@ pub mut:
 	prdt              &PRDT
 	prdt_phys         u32
 	prdt_cache        &u8
+	// Set for a sleep; see power.v.
+	asleep bool
 }
 
+fn controller_matches(dev &devcore.Device) bool {
+	return dev.is_pci_class(pci_class, pci_subclass, pci_progif)
+}
+
+// Register with the device core, which hands over the machine's IDE
+// controller if it has one.
 pub fn initialise() {
-	// Fetch and setup the PCI device.
-	mut dev := pci.get_device_by_class(pci_class, pci_subclass, pci_progif, 0) or {
-		print('ata: No suitable PCI devices found\n')
-		return
-	}
+	devcore.register_driver(devcore.Driver{
+		name:    'ata'
+		bus:     .pci
+		matches: controller_matches
+		probe:   controller_probe
+		suspend: controller_suspend
+		resume:  controller_resume
+	}) or { return }
+}
+
+fn controller_probe(mut core devcore.Device) bool {
+	mut dev := core.pci
+	// The drives are told physical addresses of this driver's choosing; behind
+	// an IOMMU the controller has to be allowed all of memory to follow them.
+	dma.allow_all(mut core)
 	dev.enable_bus_mastering()
 
 	// Probe ports and add devices.
 	mut index := 0
 	for i in 0 .. ata_ports.len {
 		drive := init_ata_drive(i, mut dev) or { continue }
+		remember_drive(drive)
 		// The device node keeps the name.
 		mut text := lib.new_text(8)
 		text.add('ata')
@@ -84,6 +106,8 @@ pub fn initialise() {
 			name.str, i64(drive.stat.size))
 		index += 1
 	}
+	// A controller with no drive on it is still this driver's.
+	return true
 }
 
 fn init_ata_drive(port_index int, mut pci_device pci.PCIDevice) ?&ATADrive {
@@ -146,7 +170,10 @@ fn init_ata_drive(port_index int, mut pci_device pci.PCIDevice) ?&ATADrive {
 		return none
 	}
 
-	mut timeout := 0
+	// By the clock: this loop used to count to a number it never counted
+	// towards, and waited for ever on a port that neither errored nor asked
+	// for data. A drive answers IDENTIFY in milliseconds.
+	identify_wait := devcore.deadline(devcore.second)
 	for {
 		status := kio.port_in[u8](dev.cmd_port)
 		if status & 0b00000001 != 0 {
@@ -156,7 +183,7 @@ fn init_ata_drive(port_index int, mut pci_device pci.PCIDevice) ?&ATADrive {
 		if status & 0b00001000 != 0 {
 			break
 		}
-		if timeout == 100000 {
+		if identify_wait.expired() {
 			C.kprintf(c'ata: Port %lld hanged\n', i64(port_index))
 			return none
 		}
@@ -176,7 +203,7 @@ fn init_ata_drive(port_index int, mut pci_device pci.PCIDevice) ?&ATADrive {
 	dev.stat.blksize = 512
 	dev.stat.size = dev.stat.blocks * dev.stat.blksize
 	dev.stat.rdev = resource.create_dev_id()
-	dev.stat.mode = 0o644 | stat.ifblk
+	dev.stat.mode = 0o600 | stat.ifblk
 	dev.prdt_phys = u32(u64(memory.pmm_alloc(1)))
 	dev.prdt = unsafe { &PRDT(dev.prdt_phys + higher_half) }
 	dev.prdt.buffer_phys = u32(u64(memory.pmm_alloc(lib.div_roundup[u64](ata_bytes_per_prdt,
@@ -202,7 +229,16 @@ fn (mut dev ATADrive) read(_handle voidptr, buffer voidptr, loc u64, count u64) 
 	sector_start := loc / ata_bytes_per_sector
 	sector_count := count / ata_bytes_per_sector
 
-	dev.l.acquire()
+	// Held while the drive sleeps, and looked at again with the lock: a sleep
+	// may have begun between the wait and the lock.
+	for {
+		dev.wait_awake()
+		dev.l.acquire()
+		if !dev.asleep {
+			break
+		}
+		dev.l.release()
+	}
 	defer {
 		dev.l.release()
 	}
@@ -235,15 +271,10 @@ fn (mut dev ATADrive) read(_handle voidptr, buffer voidptr, loc u64, count u64) 
 		kio.port_out[u8](dev.cmd_port, 0x25) // READ_DMA command
 		kio.port_out[u8](dev.bmr_command, 0x8 | 0x1)
 
-		for {
-			status := kio.port_in[u8](dev.cmd_port)
-			if status & 0x80 == 0 {
-				break
-			}
-			if status & 0x01 != 0 {
-				C.kprintf(c'ata: Error reading sector %llu on drive', u64(sector_loc))
-				return none
-			}
+		if !dev.finished() {
+			C.kprintf(c'ata: sector %llu: the drive reported an error or did not answer\n', u64(sector_loc))
+			errno.set(errno.eio)
+			return none
 		}
 		kio.port_out[u8](dev.bmr_command, 0)
 
@@ -262,11 +293,32 @@ fn (mut dev ATADrive) write(_handle voidptr, buffer voidptr, loc u64, count u64)
 		return none
 	}
 
+	// Held while an image of memory is being written for hibernation.
+	if !fence.before_write() {
+		errno.set(errno.eio)
+		return none
+	}
+
 	// Actually write.
 	sector_start := loc / ata_bytes_per_sector
 	sector_count := count / ata_bytes_per_sector
 
-	dev.l.acquire()
+	// Held while the drive sleeps, and looked at again with the lock: a sleep
+	// may have begun between the wait and the lock. So may an image have
+	// been taken, and the fence that holds writes gone up behind this one.
+	for {
+		dev.wait_awake()
+		dev.l.acquire()
+		if !dev.asleep && !fence.closed() {
+			break
+		}
+		dev.l.release()
+		if fence.mine() {
+			errno.set(errno.eio)
+			return none
+		}
+		fence.wait_open()
+	}
 	defer {
 		dev.l.release()
 	}
@@ -304,15 +356,10 @@ fn (mut dev ATADrive) write(_handle voidptr, buffer voidptr, loc u64, count u64)
 		kio.port_out[u8](dev.cmd_port, 0x35) // WRITE_DMA command
 		kio.port_out[u8](dev.bmr_command, 0x1)
 
-		for {
-			status := kio.port_in[u8](dev.cmd_port)
-			if status & 0x80 == 0 {
-				break
-			}
-			if status & 0x01 != 0 {
-				C.kprintf(c'ata: Error reading sector %llu on drive', u64(sector_loc))
-				return none
-			}
+		if !dev.finished() {
+			C.kprintf(c'ata: sector %llu: the drive reported an error or did not answer\n', u64(sector_loc))
+			errno.set(errno.eio)
+			return none
 		}
 		kio.port_out[u8](dev.bmr_command, 0)
 
@@ -320,15 +367,10 @@ fn (mut dev ATADrive) write(_handle voidptr, buffer voidptr, loc u64, count u64)
 		kio.port_out[u8](dev.cmd_port, 0xea) // Cache flush EXT command.
 		proc.account_disk_transfer(actual_count * ata_bytes_per_sector, true)
 		proc.account_disk_io(dev.stat.rdev, actual_count * ata_bytes_per_sector, true)
-		for {
-			status := kio.port_in[u8](dev.cmd_port)
-			if status & 0x80 == 0 {
-				break
-			}
-			if status & 0x01 != 0 {
-				C.kprintf(c'ata: Error reading sector %llu on drive', u64(sector_loc))
-				return none
-			}
+		if !dev.finished() {
+			C.kprintf(c'ata: sector %llu: the drive reported an error or did not answer\n', u64(sector_loc))
+			errno.set(errno.eio)
+			return none
 		}
 	}
 
